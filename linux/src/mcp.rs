@@ -726,6 +726,14 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 .and_then(Value::as_u64)
                 .unwrap_or(1600)
                 .clamp(200, 4096) as u32;
+            let frame_color = engine
+                .desktop_feedback
+                .as_ref()
+                .filter(|feedback| feedback.visible())
+                .map(|feedback| feedback.phase_color());
+            if let Ok(desktop) = engine.desktop_mut() {
+                desktop.set_frame_color(frame_color);
+            }
             let capture = match engine.desktop_mut().and_then(|desktop| desktop.capture()) {
                 Ok(capture) => capture,
                 Err(error) => return tool_error(&error.to_string()),

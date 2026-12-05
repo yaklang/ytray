@@ -40,7 +40,8 @@ tungstenite = "0.27"
 ureq = { version = "2.12", features = ["json"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-x11rb = { version = "0.13", features = ["xtest", "randr"] }
+x11rb = { version = "0.13", features = ["xtest", "randr", "shape"] }
+raw-window-handle = "0.6"
 xkbcommon = "0.8"
 zbus = { version = "5", features = ["blocking"] }
 

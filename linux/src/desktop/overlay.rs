@@ -196,6 +196,35 @@ pub fn pixel_position(x: f64, y: f64, scale: f64) -> (i32, i32) {
     ((x * scale).round() as i32, (y * scale).round() as i32)
 }
 
+/// Paint a full-screen feedback frame around a screenshot. The live X11
+/// border uses the same color; Wayland falls back to this annotation because
+/// its compositor does not allow global overlays.
+pub fn draw_frame(image: &mut image::RgbaImage, color: u32) {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return;
+    }
+    let rgba = [
+        ((color >> 16) & 0xff) as u8,
+        ((color >> 8) & 0xff) as u8,
+        (color & 0xff) as u8,
+        255,
+    ];
+    let thickness = 8u32.min(width / 2).min(height / 2);
+    for y in 0..thickness {
+        for x in 0..width {
+            image.put_pixel(x, y, image::Rgba(rgba));
+            image.put_pixel(x, height - 1 - y, image::Rgba(rgba));
+        }
+    }
+    for y in 0..height {
+        for x in 0..thickness {
+            image.put_pixel(x, y, image::Rgba(rgba));
+            image.put_pixel(width - 1 - x, y, image::Rgba(rgba));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

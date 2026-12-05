@@ -79,8 +79,10 @@ impl Console {
         if self.dialog.is_some() {
             root = root.child(self.render_wizard(&theme, cx));
         }
-        if let Some(feedback) = feedback.as_ref() {
-            root = root.child(self.render_desktop_feedback(feedback, &theme));
+        if !self.feedback_popup_visible {
+            if let Some(feedback) = feedback.as_ref() {
+                root = root.child(self.render_desktop_feedback(feedback, &theme));
+            }
         }
         if let Some((message, at)) = self.toast.clone() {
             if at.elapsed().as_secs() < 5 {

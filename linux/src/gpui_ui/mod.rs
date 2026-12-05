@@ -4,6 +4,7 @@
 //! runs on a worker thread, and the UI only sends actions back through a
 //! channel. No GTK types are involved.
 
+mod feedback_popup;
 mod icons;
 mod theme;
 mod tray;
@@ -16,8 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    prelude::*, px, size, App, Application, Bounds, Context, FocusHandle, KeyDownEvent,
-    SharedString, Timer, Window, WindowBounds, WindowDecorations, WindowOptions,
+    point, prelude::*, px, size, App, Application, Bounds, Context, FocusHandle, KeyDownEvent,
+    SharedString, Timer, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowKind, WindowOptions,
 };
 use uuid::Uuid;
 
@@ -359,6 +361,10 @@ pub(crate) struct Console {
     pub(crate) update: UpdateState,
     pub(crate) update_menu: bool,
     restart_path: Option<PathBuf>,
+    desktop_border: crate::desktop::border::DesktopBorder,
+    desktop_border_key: Option<(u64, u32)>,
+    feedback_popup: Option<gpui::WindowHandle<feedback_popup::FeedbackPopup>>,
+    pub(crate) feedback_popup_visible: bool,
 }
 
 impl Console {
@@ -397,6 +403,10 @@ impl Console {
             update: UpdateState::default(),
             update_menu: false,
             restart_path: None,
+            desktop_border: crate::desktop::border::DesktopBorder::new(),
+            desktop_border_key: None,
+            feedback_popup: None,
+            feedback_popup_visible: false,
         };
         icons::install(&console.data_dir);
         console.refresh();
@@ -545,6 +555,103 @@ impl Console {
                 .or_else(|| self.snapshot.instances.first())
                 .map(|instance| instance.id);
         }
+        drop(engine);
+        self.sync_desktop_border();
+    }
+
+    fn sync_feedback_popup(&mut self, cx: &mut Context<Self>) {
+        let visible = self
+            .snapshot
+            .desktop_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.visible());
+        if visible {
+            if let Some(handle) = self.feedback_popup {
+                let _ = handle.update(cx, |_, _, cx| cx.notify());
+                return;
+            }
+            let engine = self.engine.clone();
+            let popup = cx.new(|_| feedback_popup::FeedbackPopup::new(engine));
+            let display = cx.primary_display().map(|display| display.bounds());
+            let (x, y) = display
+                .map(|bounds| {
+                    (
+                        bounds.origin.x + (bounds.size.width - px(660.)) / 2.0,
+                        bounds.origin.y + px(64.),
+                    )
+                })
+                .unwrap_or((px(120.), px(64.)));
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(x, y),
+                        size(px(680.), px(200.)),
+                    ))),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some(SharedString::from("YTray Feedback")),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    kind: WindowKind::PopUp,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_decorations: Some(WindowDecorations::Client),
+                    is_movable: false,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    focus: false,
+                    show: true,
+                    ..Default::default()
+                },
+                move |window, _cx| {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    if let Ok(handle) = window.window_handle() {
+                        if let RawWindowHandle::Xlib(xlib) = handle.as_raw() {
+                            crate::desktop::border::set_x11_click_through(
+                                u32::try_from(xlib.window).unwrap_or(0),
+                            );
+                        } else if let RawWindowHandle::Xcb(xcb) = handle.as_raw() {
+                            crate::desktop::border::set_x11_click_through(xcb.window.get());
+                        }
+                    }
+                    popup
+                },
+            );
+            match opened {
+                Ok(handle) => {
+                    self.feedback_popup = Some(handle);
+                    self.feedback_popup_visible = true;
+                }
+                Err(error) => eprintln!("无法创建反馈弹窗：{error}"),
+            }
+        } else if let Some(handle) = self.feedback_popup.take() {
+            self.feedback_popup_visible = false;
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn sync_desktop_border(&mut self) {
+        let key = self
+            .snapshot
+            .desktop_feedback
+            .as_ref()
+            .filter(|feedback| feedback.visible())
+            .map(|feedback| (feedback.id, feedback.phase_color()));
+        if crate::desktop::detect_session() != crate::desktop::SessionKind::X11 {
+            return;
+        }
+        if key == self.desktop_border_key {
+            if let Some((_, color)) = key {
+                // Re-raise because a newly focused window can stack above the
+                // override-redirect strips on some window managers.
+                self.desktop_border.show(color);
+            }
+            return;
+        }
+        self.desktop_border_key = key;
+        match key {
+            Some((_, color)) => self.desktop_border.show(color),
+            None => self.desktop_border.hide(),
+        }
     }
 
     fn start_tick_thread(&self) {
@@ -557,13 +664,15 @@ impl Console {
                 loop {
                     if let Ok(mut engine) = engine.lock() {
                         engine.tick();
-                        if tick % 12 == 0 {
+                        if tick % 60 == 0 {
                             engine.tick_thumbnails();
                         }
                     }
                     let _ = tx.send(UiEvent::Refresh);
                     tick = tick.wrapping_add(1);
-                    std::thread::sleep(Duration::from_secs(1));
+                    // 200 ms keeps the X11 edge border in step with a fast
+                    // click; thumbnails still refresh once every 12 s.
+                    std::thread::sleep(Duration::from_millis(200));
                 }
             })
             .ok();
@@ -607,6 +716,7 @@ impl Console {
                     UiEvent::Refresh => {
                         let _ = this.update(cx, |console, cx| {
                             console.refresh();
+                            console.sync_feedback_popup(cx);
                             if console
                                 .toast
                                 .as_ref()

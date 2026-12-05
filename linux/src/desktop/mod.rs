@@ -1,4 +1,5 @@
 pub mod atspi;
+pub mod border;
 pub mod displayconfig;
 pub mod feedback;
 pub mod keymap;
@@ -119,6 +120,7 @@ pub struct Desktop {
     pointer: Option<(f64, f64)>,
     target: Option<overlay::Rect>,
     x11_portal_fallback: bool,
+    frame_color: Option<u32>,
 }
 
 /// Resolve the display session. SSH sessions report `tty`, so fall back to
@@ -292,6 +294,7 @@ impl Desktop {
             pointer: None,
             target: None,
             x11_portal_fallback: false,
+            frame_color: None,
         }
     }
 
@@ -421,6 +424,9 @@ impl Desktop {
                 }
                 if let Some((x, y)) = self.pointer {
                     overlay::draw_cursor(&mut rgba, x, y, self.scale);
+                }
+                if let Some(color) = self.frame_color {
+                    overlay::draw_frame(&mut rgba, color);
                 }
                 let mut annotated = Vec::new();
                 if rgba
@@ -610,6 +616,10 @@ impl Desktop {
     /// coordinate conversions.
     pub fn image_scale(&self) -> f64 {
         self.image_scale
+    }
+
+    pub fn set_frame_color(&mut self, color: Option<u32>) {
+        self.frame_color = color;
     }
 
     pub fn set_image_scale(&mut self, scale: f64) {
