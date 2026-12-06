@@ -1,14 +1,21 @@
 use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
 use crate::error::{IoContext, Result};
 use crate::models::{
     identity_color, is_executable_file, normalize_badge, BrowserInstance, BrowserKind,
-    BrowserPlugin, BrowserRuntime, InstanceStatus, LaunchMode, LaunchSettings, ProxyEndpoint,
+    BrowserPlugin, BrowserRuntime, InstanceStatus, LaunchMode, LaunchSettings, ProcessIdentity,
+    ProxyEndpoint,
 };
 use crate::paths;
 
@@ -462,7 +469,7 @@ pub fn spawn_browser(
     arguments: &[String],
     log_path: &Path,
     timezone: Option<&str>,
-) -> Result<u32> {
+) -> Result<(u32, ProcessIdentity)> {
     if !is_executable_file(executable) {
         return Err(crate::YTrayError::InvalidExecutable(
             executable.display().to_string(),
@@ -501,6 +508,13 @@ pub fn spawn_browser(
     }
     let mut child = command.spawn().ctx(executable.to_path_buf())?;
     let pid = child.id();
+    let Some(identity) = process_identity(pid) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(crate::YTrayError::LaunchFailed(format!(
+            "无法记录浏览器进程 {pid} 的身份"
+        )));
+    };
     // Browsers outlive YTray, but the parent must still reap them or the
     // process table keeps a zombie after every stop.
     std::thread::Builder::new()
@@ -509,48 +523,137 @@ pub fn spawn_browser(
             let _ = child.wait();
         })
         .ok();
-    Ok(pid)
+    Ok((pid, identity))
 }
 
 pub fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let path = PathBuf::from(format!("/proc/{pid}/stat"));
-    let Ok(contents) = fs::read_to_string(path) else {
-        return false;
-    };
-    // State is the third field, after the parenthesised command name.
-    match contents.rsplit_once(')') {
-        Some((_, rest)) => !matches!(rest.trim_start().chars().next(), Some('Z') | Some('X')),
-        None => false,
-    }
+    process_start_ticks(pid).is_some()
 }
 
-pub fn terminate(pid: u32, grace: std::time::Duration) -> bool {
-    if !process_alive(pid) {
-        return true;
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
     }
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    // The process state is field 3 and starttime is field 22.
+    fields.nth(18)?.parse().ok()
+}
+
+pub(crate) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    static BOOT_ID: OnceLock<Option<Uuid>> = OnceLock::new();
+    let boot_id = BOOT_ID.get_or_init(|| {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    });
+    Some(ProcessIdentity {
+        boot_id: *boot_id.as_ref()?,
+        start_ticks: process_start_ticks(pid)?,
+    })
+}
+
+pub(crate) fn instance_process_identity(instance: &BrowserInstance) -> Option<ProcessIdentity> {
+    let pid = instance.process_id;
+    let identity = process_identity(pid)?;
+    if let Some(expected) = instance.process_identity {
+        return (identity == expected).then_some(identity);
     }
-    let deadline = std::time::Instant::now() + grace;
-    while std::time::Instant::now() < deadline {
-        if !process_alive(pid) {
-            return true;
+
+    // Earlier states saved only the PID. Adopt a browser only if it belongs
+    // to this profile and is still the same process after reading its arguments.
+    let process_dir = PathBuf::from(format!("/proc/{pid}"));
+    if fs::metadata(&process_dir).ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let args = fs::read(process_dir.join("cmdline")).ok()?;
+    let profile_arg = [
+        b"--user-data-dir=".as_slice(),
+        instance.profile_path.as_os_str().as_bytes(),
+    ]
+    .concat();
+    let port_arg = format!("--remote-debugging-port={}", instance.debug_port);
+    let mut args = args.split(|byte| *byte == 0);
+    (args.clone().any(|arg| arg == profile_arg.as_slice())
+        && args.any(|arg| arg == port_arg.as_bytes())
+        && process_identity(pid) == Some(identity))
+    .then_some(identity)
+}
+
+pub(crate) fn terminate_instance(instance: &BrowserInstance, grace: Duration) -> Result<()> {
+    let Some(identity) = instance_process_identity(instance) else {
+        return Ok(());
+    };
+    let pid = instance.process_id;
+    let process_dir = PathBuf::from(format!("/proc/{pid}"));
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    if descriptor < 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(crate::YTrayError::io(process_dir, error))
+        };
+    }
+    // Use the descriptor for both signals so PID reuse during the grace
+    // period cannot direct SIGKILL to another process.
+    let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
+    if process_identity(pid) != Some(identity) {
+        return Ok(());
+    }
+    signal_process(&descriptor, libc::SIGTERM).ctx(&process_dir)?;
+    if wait_for_exit(&descriptor, grace).ctx(&process_dir)? {
+        return Ok(());
+    }
+    signal_process(&descriptor, libc::SIGKILL).ctx(&process_dir)?;
+    if !wait_for_exit(&descriptor, Duration::from_secs(2)).ctx(&process_dir)? {
+        return Err(crate::YTrayError::Other(format!(
+            "浏览器进程 {pid} 尚未退出"
+        )));
+    }
+    Ok(())
+}
+
+fn signal_process(descriptor: &OwnedFd, signal: libc::c_int) -> io::Result<()> {
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            descriptor.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
     }
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-    for _ in 0..25 {
-        if !process_alive(pid) {
-            return true;
+    Ok(())
+}
+
+fn wait_for_exit(descriptor: &OwnedFd, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut poll = libc::pollfd {
+        fd: descriptor.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let result = unsafe { libc::poll(&mut poll, 1, millis) };
+        if result >= 0 {
+            return Ok(result > 0);
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
-    !process_alive(pid)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -672,6 +775,7 @@ pub fn new_instance_record(
         runtime_kind: plan.runtime.kind(),
         mode,
         process_id: pid,
+        process_identity: None,
         debug_port: plan.port,
         profile_path: plan.profile.clone(),
         start_url: restore_source

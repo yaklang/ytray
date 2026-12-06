@@ -57,7 +57,7 @@ impl Page {
             Page::Overview => "运行中心",
             Page::Instances => "浏览器实例",
             Page::Environments => "浏览器环境模板",
-            Page::Runtimes => "浏览器",
+            Page::Runtimes => "浏览器来源",
             Page::Network => "网络与代理",
             Page::Plugins => "本地插件",
             Page::Mcp => "MCP 网关服务",
@@ -85,6 +85,14 @@ impl Page {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchPicker {
+    Runtime,
+    Proxy,
+    QuickTemplate,
+    WizardTemplate,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     OpenPage(Page),
@@ -94,9 +102,11 @@ pub(crate) enum Action {
     SelectTheme(usize),
     Quit,
     QuickLaunch(bool),
-    CycleQuickRuntime,
+    ToggleLaunchPicker(LaunchPicker),
+    SelectQuickTemplate(Option<Uuid>),
     SelectQuickProxy(bool),
     SelectInstanceFilter(usize),
+    SelectPlugin(Uuid),
     TogglePlugin(Uuid),
     RemovePlugin(Uuid),
     AddPlugin,
@@ -145,6 +155,7 @@ pub(crate) enum Action {
     SelectSearch,
     RestartMcp,
     OpenDataDir,
+    OpenPluginDir(Uuid),
     CopyMcpConfig,
     ToggleUpdateMenu,
     CheckUpdate,
@@ -238,6 +249,7 @@ pub(crate) struct Snapshot {
     pub templates: Vec<crate::models::BrowserTemplate>,
     pub settings: LaunchSettings,
     pub mcp: McpSettings,
+    pub mcp_running: bool,
     pub computer_use: ComputerUseSettings,
     pub desktop_feedback: Option<crate::desktop::feedback::DesktopFeedback>,
     pub autostart: bool,
@@ -254,6 +266,7 @@ impl Default for Snapshot {
             templates: Vec::new(),
             settings: LaunchSettings::default(),
             mcp: McpSettings::default(),
+            mcp_running: false,
             computer_use: ComputerUseSettings::default(),
             desktop_feedback: None,
             autostart: false,
@@ -346,6 +359,7 @@ pub(crate) struct Console {
     pub(crate) template_form: TemplateForm,
     pub(crate) selected_template: Option<Uuid>,
     pub(crate) theme_mode: ThemeMode,
+    pub(crate) ui_font: &'static str,
     pub(crate) focus: Option<Field>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) toast: Option<(String, std::time::Instant)>,
@@ -353,10 +367,13 @@ pub(crate) struct Console {
     pub(crate) input_choice: usize,
     pub(crate) screen_choice: usize,
     pub(crate) selected_instance: Option<Uuid>,
+    pub(crate) selected_plugin: Option<Uuid>,
     pub(crate) search: String,
     pub(crate) theme_menu: bool,
     pub(crate) quick_url: String,
     pub(crate) quick_use_proxy: bool,
+    pub(crate) quick_template: Option<Uuid>,
+    pub(crate) launch_picker: Option<LaunchPicker>,
     pub(crate) instance_filter: usize,
     pub(crate) update: UpdateState,
     pub(crate) update_menu: bool,
@@ -388,6 +405,7 @@ impl Console {
             template_form: TemplateForm::default(),
             selected_template: None,
             theme_mode: ThemeMode::System,
+            ui_font: Theme::ui_font(&cx.text_system().all_font_names()),
             focus: None,
             focus_handle: cx.focus_handle(),
             toast: None,
@@ -395,10 +413,13 @@ impl Console {
             input_choice: 0,
             screen_choice: 0,
             selected_instance: None,
+            selected_plugin: None,
             search: String::new(),
             theme_menu: false,
             quick_url: String::new(),
             quick_use_proxy: false,
+            quick_template: None,
+            launch_picker: None,
             instance_filter: 0,
             update: UpdateState::default(),
             update_menu: false,
@@ -410,6 +431,9 @@ impl Console {
         };
         icons::install(&console.data_dir);
         console.refresh();
+        console
+            .quick_url
+            .clone_from(&console.snapshot.settings.home_url);
         console.theme_mode = ThemeMode::from_setting(&console.snapshot.settings.theme);
         console.start_mcp_if_enabled();
         console.start_tick_thread();
@@ -502,6 +526,10 @@ impl Console {
         let Ok(engine) = self.engine.lock() else {
             return;
         };
+        if self.focus != Some(Field::QuickUrl) && self.quick_url == self.snapshot.settings.home_url
+        {
+            self.quick_url.clone_from(&engine.state.settings.home_url);
+        }
         self.snapshot = Snapshot {
             instances: engine.instances().to_vec(),
             runtimes: engine.runtimes().to_vec(),
@@ -510,6 +538,7 @@ impl Console {
             templates: engine.state.templates.clone(),
             settings: engine.state.settings.clone(),
             mcp: engine.state.mcp.clone(),
+            mcp_running: engine.mcp.running,
             computer_use: engine.state.computer_use.clone(),
             desktop_feedback: engine.desktop_feedback.clone(),
             autostart: autostart::is_enabled(),
@@ -538,8 +567,14 @@ impl Console {
             "x11" => 2,
             _ => 0,
         };
-        if self.quick_url.is_empty() {
-            self.quick_url = self.snapshot.settings.home_url.clone();
+        if self.quick_template.is_some_and(|id| {
+            !self
+                .snapshot
+                .templates
+                .iter()
+                .any(|template| template.id == id)
+        }) {
+            self.quick_template = None;
         }
         if !self.selected_instance.is_some_and(|id| {
             self.snapshot
@@ -877,7 +912,15 @@ impl Console {
             port: self.snapshot.settings.debug_port.max(1024).to_string(),
             flags: self.snapshot.settings.additional_flags.clone(),
             runtime,
-            template: 0,
+            template: self
+                .quick_template
+                .and_then(|id| {
+                    self.snapshot
+                        .templates
+                        .iter()
+                        .position(|item| item.id == id)
+                })
+                .map_or(0, |index| index + 1),
             proxy: if self.snapshot.settings.proxy_server.trim().is_empty() {
                 0
             } else {
@@ -942,6 +985,9 @@ impl Console {
     }
 
     fn on_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(action, Action::ToggleLaunchPicker(_)) && self.launch_picker.take().is_some() {
+            cx.notify();
+        }
         match action {
             Action::OpenPage(page) => {
                 self.page = page;
@@ -950,6 +996,9 @@ impl Console {
                 self.update_menu = false;
                 if page == Page::Settings {
                     self.open_settings(cx);
+                }
+                if page == Page::Mcp {
+                    self.settings.mcp_port = self.snapshot.mcp.port.to_string();
                 }
                 if page == Page::Environments && self.selected_template.is_none() {
                     if let Some(template) = self.snapshot.templates.first().cloned() {
@@ -999,29 +1048,14 @@ impl Console {
                 cx.quit();
             }
             Action::QuickLaunch(use_proxy) => self.quick_launch(use_proxy, cx),
-            Action::CycleQuickRuntime => {
-                let runtimes: Vec<BrowserRuntime> = self
-                    .snapshot
-                    .runtimes
-                    .iter()
-                    .filter(|runtime| runtime.is_executable())
-                    .cloned()
-                    .collect();
-                if runtimes.len() > 1 {
-                    let current = self
-                        .snapshot
-                        .settings
-                        .default_runtime_id
-                        .and_then(|id| runtimes.iter().position(|runtime| runtime.id == id))
-                        .unwrap_or(0);
-                    let next = runtimes[(current + 1) % runtimes.len()].id;
-                    self.spawn_task(move |engine| {
-                        engine
-                            .select_default_runtime(next)
-                            .map_err(|error| error.to_string())?;
-                        Ok("已切换浏览器运行时".into())
-                    });
-                }
+            Action::ToggleLaunchPicker(picker) => {
+                self.launch_picker = (self.launch_picker != Some(picker)).then_some(picker);
+                self.focus = None;
+                cx.notify();
+            }
+            Action::SelectQuickTemplate(template) => {
+                self.quick_template = template;
+                cx.notify();
             }
             Action::WizardNext => self.wizard_next(cx),
             Action::WizardPrev => {
@@ -1211,6 +1245,10 @@ impl Console {
                 self.instance_filter = filter;
                 cx.notify();
             }
+            Action::SelectPlugin(id) => {
+                self.selected_plugin = Some(id);
+                cx.notify();
+            }
             Action::TogglePlugin(id) => self.spawn_task(move |engine| {
                 let enabled = engine
                     .plugins()
@@ -1370,6 +1408,9 @@ impl Console {
                     .find(|preset| preset.id == id)
                     .cloned();
                 if let Some(preset) = preset {
+                    if self.page == Page::Overview {
+                        self.quick_use_proxy = true;
+                    }
                     self.settings.proxy_server = preset.server.clone();
                     self.settings.proxy_user = preset.username.clone();
                     self.settings.proxy_pass = preset.password.clone();
@@ -1442,6 +1483,13 @@ impl Console {
                 self.start_mcp(port);
                 self.refresh();
                 cx.notify();
+            }
+            Action::OpenPluginDir(id) => {
+                if let Some(plugin) = self.snapshot.plugins.iter().find(|plugin| plugin.id == id) {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(&plugin.path)
+                        .spawn();
+                }
             }
             Action::OpenDataDir => {
                 let _ = std::process::Command::new("xdg-open")
@@ -1684,8 +1732,15 @@ impl Console {
             return;
         }
         let url = self.quick_url.trim().to_string();
+        let template_id = self.quick_template;
+        self.focus = None;
         self.spawn_task(move |engine| {
             let mut settings = engine.quick_settings(use_proxy);
+            if let Some(template) =
+                template_id.and_then(|id| engine.templates().iter().find(|item| item.id == id))
+            {
+                template.apply_to(&mut settings);
+            }
             if !url.is_empty() {
                 settings.home_url = url;
             }
@@ -1871,12 +1926,7 @@ impl Console {
             .checked_sub(1)
             .and_then(|index| self.snapshot.templates.get(index))
         {
-            settings.template_name = template.name.clone();
-            settings.language = template.language.clone();
-            settings.timezone = template.timezone.clone();
-            settings.viewport_width = template.viewport_width;
-            settings.viewport_height = template.viewport_height;
-            settings.permissions = template.permissions.clone();
+            template.apply_to(&mut settings);
         } else {
             settings.template_name.clear();
         }
@@ -1917,6 +1967,10 @@ impl Console {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         if key == "escape" {
+            if self.launch_picker.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.theme_menu {
                 self.theme_menu = false;
                 cx.notify();

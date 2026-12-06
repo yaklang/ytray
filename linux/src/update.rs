@@ -197,7 +197,11 @@ pub fn validate_release(release: &LatestRelease, manifest_url: &str) -> Result<(
         return Err(YTrayError::Update("更新说明超过允许的长度".into()));
     }
     let prefix = format!("{origin}/ytray/{}/", release.version);
-    for asset in &release.assets {
+    let appimages = release
+        .assets
+        .iter()
+        .filter(|asset| asset.platform == "linux" && asset.kind == "appimage");
+    for asset in appimages.clone() {
         if asset.filename.is_empty()
             || asset.filename.len() > 200
             || asset.filename.contains('/')
@@ -212,7 +216,7 @@ pub fn validate_release(release: &LatestRelease, manifest_url: &str) -> Result<(
                 asset.filename
             )));
         }
-        if asset.platform.is_empty() || asset.architecture.is_empty() || asset.kind.is_empty() {
+        if asset.architecture.is_empty() {
             return Err(YTrayError::Update(format!(
                 "{} 的元数据无效",
                 asset.filename
@@ -239,12 +243,7 @@ pub fn validate_release(release: &LatestRelease, manifest_url: &str) -> Result<(
             )));
         }
     }
-    let appimages = release
-        .assets
-        .iter()
-        .filter(|asset| asset.platform == "linux" && asset.kind == "appimage")
-        .count();
-    if appimages > 2 {
+    if appimages.count() > 2 {
         return Err(YTrayError::Update("更新清单包含多个 Linux 安装包".into()));
     }
     Ok(())

@@ -61,6 +61,22 @@ fn appimage_update_checks_downloads_and_rolls_back() {
         "version": "0.3.6",
         "release_notes_text": "in-app update integration",
         "assets": [{
+            "platform": "darwin",
+            "architecture": "arm64",
+            "kind": "dmg",
+            "filename": "YTray-0.3.6-darwin-arm64.dmg",
+            "url": format!("{base}/ytray/0.3.6/YTray-0.3.6-darwin-arm64.dmg"),
+            "sha256": digest,
+            "size": 100
+        }, {
+            "platform": "windows",
+            "architecture": "amd64",
+            "kind": "setup",
+            "filename": "YTray-0.3.6-windows-amd64-setup.exe",
+            "url": format!("{base}/ytray/0.3.6/YTray-0.3.6-windows-amd64-setup.exe"),
+            "sha256": digest,
+            "size": 200
+        }, {
             "platform": "linux",
             "architecture": "amd64",
             "kind": "appimage",

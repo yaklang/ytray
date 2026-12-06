@@ -4,8 +4,20 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
-use gpui::{AssetSource, SharedString};
+use gpui::{AssetSource, Image, ImageFormat, SharedString};
+
+pub(super) fn app_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../packaging/icons/io.yaklang.ytray-256.png").to_vec(),
+        ))
+    })
+    .clone()
+}
 
 const NAV: &[(&str, &str)] = &[
     (

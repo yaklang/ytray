@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::theme::{Theme, ThemeMode};
-use super::{Action, Console, Page, UpdatePhase};
+use super::{Action, Console, LaunchPicker, Page, UpdatePhase};
 use crate::models::{BrowserInstance, BrowserPlugin, BrowserRuntime, InstanceStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +52,9 @@ impl Console {
             .size_full()
             .bg(theme.bg)
             .text_color(theme.text)
-            .font_family(theme.font())
+            .font_family(self.ui_font)
+            .border_1()
+            .border_color(theme.window_border)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_titlebar(&theme, cx))
@@ -108,18 +110,9 @@ impl Console {
                     .gap_2()
                     .px_4()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded(px(8.))
-                            .bg(theme.accent)
-                            .text_color(rgb(0xffffff))
-                            .text_size(px(15.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Y"),
+                        img(super::icons::app_icon())
+                            .size(px(26.))
+                            .object_fit(ObjectFit::Contain),
                     )
                     .child(
                         div()
@@ -400,9 +393,9 @@ impl Console {
             .flex()
             .items_center()
             .gap_3()
-            .h(px(44.))
+            .h(px(38.))
             .px_3()
-            .mb(px(2.))
+            .mb(px(4.))
             .rounded(px(8.))
             .cursor_pointer()
             .border_l(px(2.))
@@ -420,25 +413,13 @@ impl Console {
                     style.bg(theme.card_hover).text_color(theme.text)
                 }
             })
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.on_action(Action::OpenPage(page), window, cx)
-                }),
-            )
             .child(
                 div().w(px(18.)).flex().items_center().child(
                     svg()
                         .path(self.icon_path("nav", id))
                         .w(px(17.))
                         .h(px(17.))
-                        .text_color(if selected { accent } else { theme.secondary })
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.on_action(Action::OpenPage(page), window, cx)
-                            }),
-                        ),
+                        .text_color(if selected { accent } else { theme.secondary }),
                 ),
             )
             .child(
@@ -450,13 +431,7 @@ impl Console {
                     } else {
                         gpui::FontWeight::NORMAL
                     })
-                    .child(label.to_string())
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.on_action(Action::OpenPage(page), window, cx)
-                        }),
-                    ),
+                    .child(label.to_string()),
             )
             .when(badge > 0, |row| {
                 row.child(
@@ -471,6 +446,7 @@ impl Console {
                         .child(badge.to_string()),
                 )
             })
+            .child(self.action_overlay(format!("nav-hit-{id}"), Action::OpenPage(page), cx))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -530,10 +506,10 @@ impl Console {
     ) -> Div {
         div()
             .flex()
-            .items_start()
+            .items_center()
             .justify_between()
             .gap_4()
-            .mb_5()
+            .mb_4()
             .child(
                 div()
                     .flex()
@@ -559,45 +535,32 @@ impl Console {
 
     fn render_overview(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let running = self.running_instances();
+        let status_color = if running.is_empty() {
+            theme.muted
+        } else {
+            theme.success
+        };
+        let status = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .rounded_full()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card)
+            .px_3()
+            .py(px(5.))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(status_color))
+            .child(format!("{} 个实例运行中", running.len()));
         let header = self.render_page_header(
             Page::Overview.title().to_string(),
             Page::Overview.subtitle().to_string(),
-            div(),
+            status,
             theme,
         );
-        let status_line = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .mb_4()
-            .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(theme.success))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(format!("{} 个实例运行中", running.len())),
-            );
-        let left = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .gap_4()
-            .child(self.running_table(&running, theme, cx))
-            .child(self.recent_table(theme, cx));
-        let body = div()
-            .flex()
-            .items_start()
-            .gap_4()
-            .flex_1()
-            .min_h(px(0.))
-            .child(left)
-            .child(
-                div()
-                    .w(px(345.))
-                    .flex_shrink_0()
-                    .child(self.quick_launch_card(theme, cx)),
-            );
         div()
             .id("overview-scroll")
             .flex()
@@ -606,10 +569,18 @@ impl Console {
             .min_h(px(0.))
             .overflow_y_scroll()
             .px(px(26.))
-            .py(px(20.))
-            .child(header)
-            .child(status_line)
-            .child(body)
+            .pt(px(14.))
+            .pb(px(16.))
+            .child(header.mb_2())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.quick_launch_card(theme, cx))
+                    .child(self.running_table(&running, theme, cx))
+                    .child(self.recent_table(theme, cx)),
+            )
     }
 
     fn running_table(
@@ -618,73 +589,52 @@ impl Console {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .mb_3()
-            .child(
+        let mut table = self
+            .overview_table(
+                "运行中的实例",
+                "独立用户目录与调试端口",
+                self.pill(
+                    format!("共 {} 个实例", running.len()),
+                    theme.secondary,
+                    theme,
+                ),
+                theme,
+            )
+            .child(self.table_header(
+                &[
+                    ("实例身份", 178.),
+                    ("当前页面 / 地址", 0.),
+                    ("网络路径", 138.),
+                    ("调试端口", 84.),
+                    ("运行时长", 86.),
+                    ("快捷操作", 164.),
+                ],
+                theme,
+            ));
+        if running.is_empty() {
+            table = table.child(
                 div()
                     .flex()
+                    .flex_col()
                     .items_center()
+                    .justify_center()
+                    .h(px(118.))
                     .gap_2()
+                    .border_t_1()
+                    .border_color(theme.border)
                     .child(
                         div()
                             .text_size(px(14.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("运行中的实例"),
+                            .child("暂无运行中的隔离实例"),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.muted)
-                            .child("· 独立用户目录与调试端口"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme.secondary)
-                    .child(format!("共 {} 个实例", running.len())),
+                    .child(text_muted("选择浏览器与网络路径，即可启动实例。", theme)),
             );
-        let mut table = div().flex().flex_col();
-        table = table.child(self.table_header(
-            &[
-                ("浏览器", 54.),
-                ("实例", 70.),
-                ("页面标题 / 地址", 0.),
-                ("网络模式", 86.),
-                ("调试端口", 72.),
-                ("运行时长", 64.),
-                ("操作", 118.),
-            ],
-            theme,
-        ));
-        if running.is_empty() {
-            table =
-                table.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .h(px(150.))
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("暂无运行中的隔离实例"),
-                        )
-                        .child(div().text_size(px(11.5)).text_color(theme.muted).child(
-                            "在右侧选择直连或 HTTP 代理，点击「启动实例」创建互不串号的环境",
-                        )),
-                );
         }
         for instance in running {
             table = table.child(self.running_row(instance, theme, cx));
         }
-        self.panel(theme).child(header).child(table)
+        table
     }
 
     fn running_row(
@@ -693,91 +643,43 @@ impl Console {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (network, address) = network_label(instance);
         div()
             .id(SharedString::from(format!("running-{}", instance.id)))
             .flex()
             .items_center()
-            .h(px(62.))
+            .h(px(53.))
+            .px(px(18.))
             .border_t_1()
             .border_color(theme.border)
             .hover(move |style| style.bg(theme.card_hover))
-            .child(cell(54., self.browser_mark()))
-            .child(cell(70., self.badge(instance)))
+            .child(cell(178., self.overview_identity(instance, theme)))
+            .child(self.overview_page(instance, theme))
+            .child(cell(138., self.overview_network(instance, theme)))
+            .child(cell(84., self.overview_port(instance, theme)))
+            .child(cell(
+                86.,
+                text_muted(duration_label(instance), theme).font_family(theme.mono()),
+            ))
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .pr_2()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(instance.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .text_size(px(10.5))
-                            .text_color(theme.muted)
-                            .truncate()
-                            .child(page_url(instance)),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(86.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme.secondary)
-                            .child(network),
-                    )
-                    .when(!address.is_empty(), |column| {
-                        column.child(
-                            div()
-                                .text_size(px(9.5))
-                                .text_color(theme.muted)
-                                .truncate()
-                                .child(address),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(72.))
-                    .flex_shrink_0()
-                    .font_family(theme.mono())
-                    .text_size(px(10.5))
-                    .text_color(theme.secondary)
-                    .child(format!(":{}", instance.debug_port)),
-            )
-            .child(
-                div()
-                    .w(px(64.))
-                    .flex_shrink_0()
-                    .font_family(theme.mono())
-                    .text_size(px(10.5))
-                    .text_color(theme.secondary)
-                    .child(duration_label(instance)),
-            )
-            .child(
-                div()
-                    .w(px(118.))
+                    .w(px(164.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .gap_1()
+                    .gap_2()
                     .child(self.compact_button(
                         &format!("focus-{}", instance.id),
                         "聚焦",
                         false,
                         Action::Focus(instance.id),
+                        theme,
+                        cx,
+                    ))
+                    .child(self.compact_button(
+                        &format!("capture-{}", instance.id),
+                        "截图",
+                        false,
+                        Action::Capture(instance.id),
                         theme,
                         cx,
                     ))
@@ -794,61 +696,42 @@ impl Console {
 
     fn recent_table(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let history = self.history_instances();
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .mb_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("最近可恢复会话"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.muted)
-                            .child("· 完整保留原 Cookie、登录态与代理配置"),
-                    ),
-            )
-            .child(self.compact_button(
+        let clear = div().when(!history.is_empty(), |actions| {
+            actions.child(self.compact_button(
                 "clear-history",
                 "清除全部",
                 false,
                 Action::ClearHistory,
                 theme,
                 cx,
+            ))
+        });
+        let mut table = self
+            .overview_table("最近可恢复会话", "保留原有登录态与代理配置", clear, theme)
+            .child(self.table_header(
+                &[
+                    ("上次活跃", 90.),
+                    ("实例身份", 178.),
+                    ("最后页面 / 地址", 0.),
+                    ("网络路径", 150.),
+                    ("调试端口", 94.),
+                    ("操作", 108.),
+                ],
+                theme,
             ));
-        let mut table = div().flex().flex_col();
-        table = table.child(self.table_header(
-            &[
-                ("上次活跃", 70.),
-                ("浏览器", 54.),
-                ("实例", 64.),
-                ("最后页面 / 地址", 0.),
-                ("网络路径", 80.),
-                ("调试端口", 70.),
-                ("操作", 76.),
-            ],
-            theme,
-        ));
         if history.is_empty() {
             table = table.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .h(px(56.))
-                    .text_size(px(11.5))
-                    .text_color(theme.muted)
-                    .child("ⓘ")
-                    .child("暂无最近会话，关闭后的实例身份会自动归档在这里以便一键恢复"),
+                    .h(px(60.))
+                    .px(px(18.))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(text_muted(
+                        "已停止的实例会出现在这里，可以恢复原有会话。",
+                        theme,
+                    )),
             );
         }
         for instance in history.iter().take(4) {
@@ -856,42 +739,20 @@ impl Console {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(50.))
+                    .h(px(49.))
+                    .px(px(18.))
                     .border_t_1()
                     .border_color(theme.border)
-                    .child(cell(70., text_muted(relative_time(instance), theme)))
-                    .child(cell(54., self.browser_mark()))
-                    .child(cell(64., self.badge(instance)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .pr_2()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(instance.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(theme.muted)
-                                    .truncate()
-                                    .child(page_url(instance)),
-                            ),
-                    )
-                    .child(cell(80., text_muted(proxy_badge(instance), theme)))
+                    .child(cell(90., text_muted(relative_time(instance), theme)))
+                    .child(cell(178., self.overview_identity(instance, theme)))
+                    .child(self.overview_page(instance, theme))
+                    .child(cell(150., self.overview_network(instance, theme)))
+                    .child(cell(94., self.overview_port(instance, theme)))
                     .child(cell(
-                        70.,
-                        text_muted(format!(":{}", instance.debug_port), theme),
-                    ))
-                    .child(cell(
-                        76.,
+                        108.,
                         self.compact_button(
                             &format!("restore-{}", instance.id),
-                            "恢复",
+                            "恢复会话",
                             true,
                             Action::Restore(instance.id),
                             theme,
@@ -900,132 +761,541 @@ impl Console {
                     )),
             );
         }
-        self.panel(theme).child(header).child(table)
+        table
+    }
+
+    fn overview_table(&self, title: &str, detail: &str, trailing: Div, theme: &Theme) -> Div {
+        self.panel(theme).p_0().overflow_hidden().child(
+            div()
+                .h(px(41.))
+                .px(px(18.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(title.to_string()),
+                )
+                .child(text_muted(detail.to_string(), theme))
+                .child(div().flex_1())
+                .child(trailing),
+        )
+    }
+
+    fn overview_identity(&self, instance: &BrowserInstance, theme: &Theme) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pr_3()
+            .min_w(px(0.))
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(self.browser_mark_large().w(px(31.)).h(px(31.)))
+                    .child(
+                        self.badge(instance)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(theme.card)
+                            .text_size(px(9.)),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(instance.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme.muted)
+                            .truncate()
+                            .child(instance.runtime_name.clone()),
+                    ),
+            )
+    }
+
+    fn overview_page(&self, instance: &BrowserInstance, theme: &Theme) -> Div {
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .pr_3()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.text)
+                    .truncate()
+                    .child(page_title(instance)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(theme.muted)
+                    .truncate()
+                    .child(page_url(instance)),
+            )
+    }
+
+    fn overview_network(&self, instance: &BrowserInstance, theme: &Theme) -> Div {
+        let (network, address) = network_label(instance);
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .min_w(px(0.))
+            .pr_2()
+            .child(self.pill(
+                network,
+                if address.is_empty() {
+                    theme.secondary
+                } else {
+                    theme.accent
+                },
+                theme,
+            ))
+            .when(!address.is_empty(), |detail| {
+                detail.child(
+                    div()
+                        .max_w_full()
+                        .text_size(px(10.))
+                        .font_family(theme.mono())
+                        .text_color(theme.muted)
+                        .truncate()
+                        .child(address),
+                )
+            })
+    }
+
+    fn overview_port(&self, instance: &BrowserInstance, theme: &Theme) -> Div {
+        div()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.input)
+            .px(px(6.))
+            .text_size(px(10.))
+            .font_family(theme.mono())
+            .text_color(theme.secondary)
+            .child(format!(":{}", instance.debug_port))
     }
 
     fn quick_launch_card(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let default_runtime = self.snapshot.settings.default_runtime_id;
         let runtime = self
             .snapshot
             .runtimes
             .iter()
-            .find(|runtime| Some(runtime.id) == self.snapshot.settings.default_runtime_id)
+            .find(|runtime| runtime.is_executable() && Some(runtime.id) == default_runtime)
             .or_else(|| {
                 self.snapshot
                     .runtimes
                     .iter()
                     .find(|runtime| runtime.is_executable())
             });
-        let proxy_ready = !self.snapshot.settings.proxy_server.trim().is_empty();
-        let runtime_label = runtime
-            .map(|runtime| format!("{}  {}", runtime.display_title(), runtime.version_label()))
-            .unwrap_or_else(|| "未发现浏览器".into());
-        let mut card = self
-            .panel(theme)
+        let runtime_caption = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(self.browser_mark())
             .child(
-                div()
-                    .mb_4()
-                    .text_size(px(14.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("新建实例"),
+                div().flex_1().min_w(px(0.)).truncate().child(
+                    runtime
+                        .map(|runtime| runtime.display_title().to_string())
+                        .unwrap_or_else(|| "未发现浏览器".into()),
+                ),
             )
-            .child(self.label("浏览器", theme))
-            .child(
-                div()
-                    .id("quick-runtime")
-                    .mt_1()
-                    .mb_3()
-                    .h(px(42.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.input)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.on_action(Action::CycleQuickRuntime, window, cx)
-                        }),
-                    )
-                    .child(self.browser_mark())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_size(px(11.5))
-                            .truncate()
-                            .child(runtime_label),
-                    )
-                    .child(div().text_size(px(10.)).text_color(theme.muted).child("▾")),
+            .when_some(runtime, |caption, runtime| {
+                caption.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(theme.muted)
+                        .child(runtime.version_label().to_string()),
+                )
+            });
+        let runtime_choices = self
+            .snapshot
+            .runtimes
+            .iter()
+            .filter(|runtime| runtime.is_executable())
+            .map(|runtime| {
+                (
+                    format!("{} {}", runtime.display_title(), runtime.version_label()),
+                    Action::SelectRuntime(runtime.id),
+                    Some(runtime.id) == default_runtime,
+                )
+            })
+            .collect();
+        let proxy = self.snapshot.settings.proxy_server.trim();
+        let mut proxy_choices = Vec::new();
+        if !proxy.is_empty() {
+            proxy_choices.push((
+                format!("当前代理 · {proxy}"),
+                Action::SelectQuickProxy(true),
+                self.quick_use_proxy,
+            ));
+        }
+        proxy_choices.extend(self.snapshot.presets.iter().map(|preset| {
+            (
+                if preset.remark.is_empty() {
+                    preset.server.clone()
+                } else {
+                    format!("{} · {}", preset.remark, preset.server)
+                },
+                Action::ApplyPreset(preset.id),
+                false,
             )
-            .child(self.label("网络", theme))
+        }));
+        if proxy_choices.is_empty() {
+            proxy_choices.push(("配置代理…".into(), Action::OpenPage(Page::Network), false));
+        }
+
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .gap_3()
             .child(
                 div()
-                    .flex()
-                    .gap_2()
-                    .mt_1()
-                    .mb_3()
-                    .child(self.network_choice(
-                        "direct",
-                        "直连",
-                        "无代理",
-                        !self.quick_use_proxy,
-                        Action::SelectQuickProxy(false),
-                        theme,
-                        cx,
-                    ))
-                    .child(self.network_choice(
-                        "proxied",
-                        "HTTP 代理",
-                        if proxy_ready {
-                            self.snapshot.settings.proxy_server.clone()
-                        } else {
-                            "未配置".into()
-                        },
-                        self.quick_use_proxy,
-                        Action::SelectQuickProxy(true),
+                    .w(px(232.))
+                    .child(self.label("浏览器运行时", theme))
+                    .child(self.launch_picker(
+                        LaunchPicker::Runtime,
+                        runtime_caption,
+                        runtime_choices,
                         theme,
                         cx,
                     )),
             )
-            .child(self.label("启动地址", theme))
-            .child(self.text_field_box(
-                "quick-url",
-                &self.quick_url,
-                Field::QuickUrl,
-                38.,
-                theme,
-                cx,
-            ))
-            .child(div().mt_4().child(self.button(
-                "quick-start",
-                "启动实例",
-                true,
-                Action::QuickLaunch(self.quick_use_proxy),
-                theme,
-                cx,
-            )))
-            .child(div().mt_2().child(self.button(
-                "quick-wizard",
-                "自定义向导…",
-                false,
-                Action::NewDialog,
-                theme,
-                cx,
-            )));
-        if !proxy_ready {
-            card = card.child(
+            .child(
                 div()
-                    .mt_2()
-                    .text_size(px(10.))
-                    .text_color(theme.muted)
-                    .child("在「网络与代理」页保存预设后可选择代理启动"),
+                    .w(px(292.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(self.label("网络与代理", theme))
+                            .child(self.inline_action(
+                                "quick-network-settings",
+                                "配置代理 ›",
+                                Action::OpenPage(Page::Network),
+                                theme,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                self.button(
+                                    "quick-direct",
+                                    "直连",
+                                    false,
+                                    Action::SelectQuickProxy(false),
+                                    theme,
+                                    cx,
+                                )
+                                .border_color(if self.quick_use_proxy {
+                                    theme.border
+                                } else {
+                                    theme.accent
+                                })
+                                .text_color(
+                                    if self.quick_use_proxy {
+                                        theme.secondary
+                                    } else {
+                                        theme.accent
+                                    },
+                                ),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    self.launch_picker(
+                                        LaunchPicker::Proxy,
+                                        div()
+                                            .truncate()
+                                            .text_color(if self.quick_use_proxy {
+                                                theme.accent
+                                            } else {
+                                                theme.secondary
+                                            })
+                                            .child(if proxy.is_empty() {
+                                                "代理未配置".into()
+                                            } else {
+                                                format!("代理 {proxy}")
+                                            }),
+                                        proxy_choices,
+                                        theme,
+                                        cx,
+                                    ),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(136.))
+                    .child(self.label("起始地址", theme))
+                    .child(
+                        self.text_field_box(
+                            "quick-url",
+                            &self.quick_url,
+                            Field::QuickUrl,
+                            36.,
+                            theme,
+                            cx,
+                        )
+                        .mt_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        self.button(
+                            "quick-start",
+                            "+ 启动隔离实例",
+                            true,
+                            Action::QuickLaunch(self.quick_use_proxy),
+                            theme,
+                            cx,
+                        )
+                        .w(px(129.)),
+                    )
+                    .child(
+                        self.button(
+                            "quick-wizard",
+                            "自定义向导…",
+                            false,
+                            Action::NewDialog,
+                            theme,
+                            cx,
+                        )
+                        .w(px(96.)),
+                    ),
             );
+
+        self.panel(theme).px(px(18.)).py_3().child(controls).child(
+            div()
+                .mt_3()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            svg()
+                                .path(self.icon_path("nav", "environments"))
+                                .w(px(14.))
+                                .h(px(14.))
+                                .text_color(theme.secondary),
+                        )
+                        .child(self.label("环境模板", theme)),
+                )
+                .child(div().w(px(215.)).child(self.template_picker(
+                    LaunchPicker::QuickTemplate,
+                    0,
+                    theme,
+                    cx,
+                )))
+                .child(self.inline_action(
+                    "quick-template-editor",
+                    "管理模板 ›",
+                    Action::OpenPage(Page::Environments),
+                    theme,
+                    cx,
+                ))
+                .child(div().flex_1())
+                .child(text_muted(
+                    "独立用户目录 · 自动避让调试端口".to_string(),
+                    theme,
+                )),
+        )
+    }
+
+    fn inline_action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        action: Action,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .cursor_pointer()
+            .text_size(px(11.))
+            .text_color(theme.accent)
+            .hover(move |style| style.text_color(theme.accent_hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_action(action.clone(), window, cx);
+                }),
+            )
+            .child(label)
+    }
+
+    fn template_picker(
+        &self,
+        picker: LaunchPicker,
+        wizard_selection: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let wizard = picker == LaunchPicker::WizardTemplate;
+        let mut choices = vec![(
+            "默认启动设置".into(),
+            if wizard {
+                Action::SelectDialogTemplate(0)
+            } else {
+                Action::SelectQuickTemplate(None)
+            },
+            if wizard {
+                wizard_selection == 0
+            } else {
+                self.quick_template.is_none()
+            },
+        )];
+        choices.extend(
+            self.snapshot
+                .templates
+                .iter()
+                .enumerate()
+                .map(|(index, template)| {
+                    (
+                        template.name.clone(),
+                        if wizard {
+                            Action::SelectDialogTemplate(index + 1)
+                        } else {
+                            Action::SelectQuickTemplate(Some(template.id))
+                        },
+                        if wizard {
+                            wizard_selection == index + 1
+                        } else {
+                            self.quick_template == Some(template.id)
+                        },
+                    )
+                }),
+        );
+        let label = choices
+            .iter()
+            .find(|(_, _, selected)| *selected)
+            .map(|(label, _, _)| label.clone())
+            .unwrap_or_else(|| "默认启动设置".into());
+        self.launch_picker(picker, div().truncate().child(label), choices, theme, cx)
+    }
+
+    fn launch_picker(
+        &self,
+        picker: LaunchPicker,
+        caption: Div,
+        choices: Vec<(String, Action, bool)>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let expanded = self.launch_picker == Some(picker);
+        let mut control = div().relative().child(
+            div()
+                .id(SharedString::from(format!("launch-picker-{picker:?}")))
+                .h(px(36.))
+                .px_3()
+                .rounded_md()
+                .border_1()
+                .border_color(if expanded { theme.accent } else { theme.border })
+                .bg(theme.input)
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.))
+                .child(div().flex_1().min_w(px(0.)).child(caption))
+                .when(!choices.is_empty(), |trigger| {
+                    trigger
+                        .cursor_pointer()
+                        .hover(move |style| style.border_color(theme.secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.on_action(Action::ToggleLaunchPicker(picker), window, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.secondary)
+                                .child("⌄"),
+                        )
+                }),
+        );
+        if expanded && !choices.is_empty() {
+            let mut menu = self
+                .panel(theme)
+                .id(SharedString::from(format!("launch-menu-{picker:?}")))
+                .absolute()
+                .top(px(40.))
+                .left_0()
+                .right_0()
+                .p_1()
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .occlude();
+            for (index, (label, action, selected)) in choices.into_iter().enumerate() {
+                menu = menu.child(
+                    div()
+                        .id(index)
+                        .px_2()
+                        .py(px(7.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(if selected { theme.accent } else { theme.text })
+                        .bg(if selected {
+                            theme.accent_soft
+                        } else {
+                            theme.card
+                        })
+                        .hover(move |style| style.bg(theme.card_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.on_action(action.clone(), window, cx);
+                            }),
+                        )
+                        .truncate()
+                        .child(label),
+                );
+            }
+            control = control.child(gpui::deferred(menu).with_priority(1));
         }
-        card
+        control
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1110,7 +1380,8 @@ impl Console {
                     .items_center()
                     .gap_2()
                     .ml_2()
-                    .w(px(250.))
+                    .flex_1()
+                    .min_w(px(90.))
                     .h(px(32.))
                     .px_3()
                     .rounded_md()
@@ -1158,19 +1429,26 @@ impl Console {
                 .child(self.running_list(&running, theme, cx))
                 .child(self.history_list(&history, theme, cx))
         };
-        let left = div()
-            .flex()
-            .flex_col()
+        let left = self
+            .panel(theme)
+            .p_0()
             .flex_1()
             .min_w(px(0.))
-            .gap_3()
-            .child(filters)
+            .min_h(px(0.))
+            .child(
+                filters
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border),
+            )
             .child(
                 div()
                     .id("instances-scroll")
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
+                    .p_4()
                     .child(list),
             );
         let detail = self.render_instance_detail(theme, cx);
@@ -1505,10 +1783,22 @@ impl Console {
             .panel(theme)
             .child(
                 div()
+                    .mb_3()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("实例详情"),
+            )
+            .child(
+                div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .mb_3()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.input)
                     .child(self.browser_mark_large())
                     .child(
                         div()
@@ -1546,11 +1836,7 @@ impl Console {
         card = card
             .child(detail_row("浏览器", instance.runtime_name.clone(), theme))
             .child(detail_row("实例名称", instance.name.clone(), theme))
-            .child(detail_row(
-                "AppUserModelID",
-                format!("Profile {}", instance.dock_badge),
-                theme,
-            ))
+            .child(detail_row("身份标记", instance.dock_badge.clone(), theme))
             .child(detail_row(
                 "用户数据目录",
                 instance.profile_path.display().to_string(),
@@ -1987,7 +2273,24 @@ impl Console {
                 )),
             theme,
         );
-        let mut list = div().flex().flex_col();
+        let mut list = div().flex().flex_col().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pb_3()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("已就绪的浏览器"),
+                )
+                .child(self.pill(
+                    self.snapshot.runtimes.len().to_string(),
+                    theme.secondary,
+                    theme,
+                )),
+        );
         if self.snapshot.runtimes.is_empty() {
             list = list.child(self.empty_panel("未发现可用浏览器", theme));
         }
@@ -2000,14 +2303,19 @@ impl Console {
             .items_end()
             .gap_2()
             .mt_3()
-            .child(div().flex_1().child(self.text_field_box(
-                "runtime-path",
-                &self.settings.runtime_path,
-                Field::RuntimePath,
-                36.,
-                theme,
-                cx,
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .child(self.label("浏览器可执行文件路径", theme))
+                    .child(self.text_field_box(
+                        "runtime-path",
+                        &self.settings.runtime_path,
+                        Field::RuntimePath,
+                        36.,
+                        theme,
+                        cx,
+                    )),
+            )
             .child(self.button(
                 "add-runtime",
                 "添加路径",
@@ -2279,40 +2587,160 @@ impl Console {
     }
 
     fn render_plugins(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let selected = self
+            .selected_plugin
+            .and_then(|id| self.snapshot.plugins.iter().find(|plugin| plugin.id == id))
+            .or_else(|| self.snapshot.plugins.first());
         let header = self.render_page_header(
             Page::Plugins.title().to_string(),
             Page::Plugins.subtitle().to_string(),
-            div().child(self.count_pill(
+            self.count_pill(
                 format!("{} 个插件", self.snapshot.plugins.len()),
                 theme.secondary,
                 theme,
-            )),
+            ),
             theme,
         );
-        let mut list = div().flex().flex_col();
-        if self.snapshot.plugins.is_empty() {
-            list = list.child(self.empty_panel(
-                "尚未添加本地浏览器插件；导入已解压的扩展目录（含 manifest.json）",
+        let mut list = self
+            .panel(theme)
+            .p_0()
+            .overflow_hidden()
+            .flex_1()
+            .min_w(px(0.))
+            .child(self.table_header(
+                &[("插件名称", 0.), ("版本与协议", 140.), ("默认加载", 72.)],
                 theme,
             ));
+        if self.snapshot.plugins.is_empty() {
+            list = list.child(div().p_4().child(text_muted("尚未添加本地插件。", theme)));
         }
         for plugin in &self.snapshot.plugins {
-            list = list.child(self.plugin_row(plugin, theme, cx));
-        }
-        let add = div()
-            .flex()
-            .items_end()
-            .gap_2()
-            .mt_3()
-            .child(div().flex_1().child(self.text_field_box(
-                "plugin-path",
-                &self.settings.plugin_path,
-                Field::PluginPath,
-                36.,
+            list = list.child(self.plugin_row(
+                plugin,
+                selected.map(|item| item.id) == Some(plugin.id),
                 theme,
                 cx,
-            )))
-            .child(self.button("add-plugin", "添加插件", true, Action::AddPlugin, theme, cx));
+            ));
+        }
+        list = list.child(div().flex_1()).child(
+            div()
+                .flex()
+                .items_end()
+                .gap_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .p_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(self.label("扩展目录或 ZIP 路径", theme))
+                        .child(self.text_field_box(
+                            "plugin-path",
+                            &self.settings.plugin_path,
+                            Field::PluginPath,
+                            36.,
+                            theme,
+                            cx,
+                        )),
+                )
+                .child(self.button(
+                    "add-plugin",
+                    "+ 添加插件",
+                    true,
+                    Action::AddPlugin,
+                    theme,
+                    cx,
+                )),
+        );
+        let detail = self.panel(theme).w(px(350.)).flex_shrink_0().gap_3().child(
+            div()
+                .text_size(px(15.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("插件详情"),
+        );
+        let detail = if let Some(plugin) = selected {
+            detail
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .p_3()
+                        .rounded_md()
+                        .bg(theme.input)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(self.plugin_mark(theme))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .truncate()
+                                        .child(plugin.name.clone()),
+                                )
+                                .child(text_muted(
+                                    format!(
+                                        "v{} · Manifest V{}",
+                                        plugin.version, plugin.manifest_version
+                                    ),
+                                    theme,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(theme.input)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(self.label("扩展目录", theme))
+                        .child(
+                            div()
+                                .font_family(theme.mono())
+                                .text_size(px(11.))
+                                .text_color(theme.secondary)
+                                .truncate()
+                                .child(plugin.path.display().to_string()),
+                        ),
+                )
+                .child(text_muted(
+                    if plugin.enabled {
+                        "新建实例时默认加载此扩展。"
+                    } else {
+                        "该扩展已停止默认加载。"
+                    },
+                    theme,
+                ))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.button(
+                            "open-plugin-dir",
+                            "打开目录",
+                            false,
+                            Action::OpenPluginDir(plugin.id),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.button(
+                            "remove-plugin",
+                            "移除",
+                            false,
+                            Action::RemovePlugin(plugin.id),
+                            theme,
+                            cx,
+                        )),
+                )
+        } else {
+            detail.child(text_muted("选择插件以查看详情。", theme))
+        };
         div()
             .id("plugins-scroll")
             .flex()
@@ -2323,212 +2751,327 @@ impl Console {
             .px(px(26.))
             .py(px(20.))
             .child(header)
-            .child(self.panel(theme).child(list).child(add))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(330.))
+                    .gap_4()
+                    .child(list)
+                    .child(detail),
+            )
+    }
+
+    fn plugin_mark(&self, theme: &Theme) -> Div {
+        div()
+            .w(px(34.))
+            .h(px(34.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .bg(theme.accent_soft)
+            .child(
+                svg()
+                    .path(self.icon_path("nav", "plugins"))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .text_color(theme.accent),
+            )
     }
 
     fn plugin_row(
         &self,
         plugin: &BrowserPlugin,
+        selected: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let id = plugin.id;
         div()
-            .id(SharedString::from(format!("plugin-{}", plugin.id)))
+            .id(SharedString::from(format!("plugin-{id}")))
             .flex()
             .items_center()
-            .gap_3()
-            .py_3()
+            .pl(px(16.))
+            .pr(px(18.))
+            .py_2()
             .border_t_1()
-            .border_color(theme.border)
+            .border_l(px(2.))
+            .border_color(if selected { theme.accent } else { theme.border })
+            .bg(if selected {
+                theme.accent_soft
+            } else {
+                theme.card
+            })
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_action(Action::SelectPlugin(id), window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pr_2()
+                    .child(self.plugin_mark(theme))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(12.5))
+                            .truncate()
+                            .child(plugin.name.clone()),
+                    ),
+            )
+            .child(cell(
+                140.,
+                text_muted(
+                    format!(
+                        "v{} · Manifest V{}",
+                        plugin.version, plugin.manifest_version
+                    ),
+                    theme,
+                ),
+            ))
+            .child(cell(
+                72.,
+                self.toggle_control(plugin.enabled, Action::TogglePlugin(id), theme, cx),
+            ))
+    }
+
+    fn render_mcp(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let running = self.snapshot.mcp_running;
+        let desktop_enabled = self.snapshot.computer_use.enabled;
+        let status = self.count_pill(
+            if running {
+                "1 / 1 项服务运行中"
+            } else {
+                "0 / 1 项服务运行中"
+            }
+            .into(),
+            if running { theme.success } else { theme.muted },
+            theme,
+        );
+        let header = self.render_page_header(
+            Page::Mcp.title().to_string(),
+            Page::Mcp.subtitle().to_string(),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(status)
+                .child(self.button(
+                    "mcp-copy",
+                    "复制 MCP 配置",
+                    false,
+                    Action::CopyMcpConfig,
+                    theme,
+                    cx,
+                )),
+            theme,
+        );
+        let endpoint = format!("http://127.0.0.1:{}/mcp", self.snapshot.mcp.port);
+        let gateway = self
+            .panel(theme)
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .w(px(34.))
-                    .h(px(34.))
-                    .rounded_md()
-                    .bg(theme.accent_soft)
+                    .gap_3()
                     .child(
-                        svg()
-                            .path(self.icon_path("nav", "plugins"))
-                            .w(px(18.))
-                            .h(px(18.))
-                            .text_color(theme.accent),
-                    ),
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded_md()
+                            .bg(theme.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path(self.icon_path("nav", "mcp"))
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .text_color(theme.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("YTray 实例编排 MCP"),
+                            )
+                            .child(text_muted(
+                                "列出浏览器、创建独立会话、聚焦窗口与停止实例。",
+                                theme,
+                            )),
+                    )
+                    .child(self.toggle_control(
+                        self.snapshot.mcp.enabled,
+                        Action::ToggleMcp,
+                        theme,
+                        cx,
+                    )),
+            )
+            .child(self.tool_chips(
+                &[
+                    "list_browser_runtimes",
+                    "list_browser_instances",
+                    "open_browser_instance",
+                    "focus_browser_instance",
+                    "stop_browser_instance",
+                ],
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.input)
+                    .child(self.pill("HTTP".into(), theme.accent, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .font_family(theme.mono())
+                            .text_size(px(12.))
+                            .truncate()
+                            .child(endpoint),
+                    )
+                    .child(text_muted(
+                        if running {
+                            "运行中"
+                        } else {
+                            "等待 MCP 服务启动"
+                        },
+                        theme,
+                    )),
             )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.))
+                    .items_center()
+                    .gap_3()
+                    .child(self.label("监听端口", theme))
                     .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(plugin.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme.muted)
-                            .truncate()
-                            .child(format!(
-                                "v{} · manifest v{} · {}",
-                                plugin.version,
-                                plugin.manifest_version,
-                                plugin.path.display()
-                            )),
-                    ),
-            )
-            .child(
-                self.pill(
-                    if plugin.enabled {
-                        "默认加载"
-                    } else {
-                        "已停用"
-                    }
-                    .into(),
-                    if plugin.enabled {
-                        theme.success
-                    } else {
-                        theme.muted
-                    },
-                    theme,
-                ),
-            )
-            .child(self.compact_button(
-                &format!("toggle-plugin-{}", plugin.id),
-                if plugin.enabled { "停用" } else { "启用" },
-                false,
-                Action::TogglePlugin(plugin.id),
-                theme,
-                cx,
-            ))
-            .child(self.compact_button(
-                &format!("remove-plugin-{}", plugin.id),
-                "移除",
-                false,
-                Action::RemovePlugin(plugin.id),
-                theme,
-                cx,
-            ))
-    }
-
-    fn render_mcp(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let header = self.render_page_header(
-            Page::Mcp.title().to_string(),
-            Page::Mcp.subtitle().to_string(),
-            div().child(self.count_pill(
-                if self.snapshot.mcp.enabled {
-                    "1 / 1 项服务运行中".into()
-                } else {
-                    "0 / 1 项服务运行中".into()
-                },
-                if self.snapshot.mcp.enabled {
-                    theme.success
-                } else {
-                    theme.muted
-                },
-                theme,
-            )),
-            theme,
-        );
-        let endpoint = format!("http://127.0.0.1:{}/mcp", self.snapshot.mcp.port);
-        let card = self.section(
-            "YTray 实例编排 MCP",
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.secondary)
-                                .child("列出浏览器与实例、创建独立身份环境、恢复历史、聚焦与停止实例。"),
-                        )
-                        .child(self.toggle_control(
-                            self.snapshot.mcp.enabled,
-                            Action::ToggleMcp,
-                            theme,
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap_2()
-                        .child(
-                            div().w(px(120.)).child(self.text_field_box(
+                        div().w(px(116.)).child(
+                            self.text_field_box(
                                 "mcp-port",
                                 &self.settings.mcp_port,
                                 Field::McpPort,
-                                36.,
+                                34.,
                                 theme,
                                 cx,
+                            )
+                            .mt_0(),
+                        ),
+                    )
+                    .child(self.button(
+                        "mcp-apply",
+                        "应用端口",
+                        false,
+                        Action::RestartMcp,
+                        theme,
+                        cx,
+                    )),
+            );
+        let desktop = self
+            .panel(theme)
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        svg()
+                            .path(self.icon_path("nav", "system"))
+                            .w(px(20.))
+                            .h(px(20.))
+                            .text_color(theme.secondary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("电脑控制"),
+                            )
+                            .child(text_muted(
+                                "授权后，本机 MCP 客户端可通过上方端点操作桌面。",
+                                theme,
                             )),
-                        )
-                        .child(self.button(
-                            "mcp-apply",
-                            "应用端口",
-                            false,
-                            Action::RestartMcp,
+                    )
+                    .child(
+                        self.pill(
+                            if desktop_enabled {
+                                "已授权"
+                            } else {
+                                "未授权"
+                            }
+                            .into(),
+                            if desktop_enabled {
+                                theme.success
+                            } else {
+                                theme.muted
+                            },
                             theme,
-                            cx,
-                        ))
-                        .child(self.button(
-                            "mcp-copy",
-                            "复制 MCP 配置",
-                            true,
-                            Action::CopyMcpConfig,
-                            theme,
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(theme.muted_bg)
-                        .font_family(theme.mono())
-                        .text_size(px(11.))
-                        .text_color(theme.secondary)
-                        .child(endpoint),
-                )
-                .child(self.tool_chips(
-                    &[
-                        "list_browser_runtimes",
-                        "list_browser_instances",
-                        "open_browser_instance",
-                        "focus_browser_instance",
-                        "stop_browser_instance",
-                    ],
-                    theme,
-                ))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(theme.muted)
-                        .child("Linux 将实例编排与电脑控制合并为同一 HTTP MCP 服务；开启电脑控制后 tools/list 增加 8 个 desktop_* 工具。"),
-                ),
-            theme,
-        );
+                        ),
+                    ),
+            )
+            .child(self.tool_chips(
+                &[
+                    "desktop_list_windows",
+                    "desktop_get_state",
+                    "desktop_click",
+                    "desktop_type_text",
+                ],
+                theme,
+            ))
+            .child(div().child(self.button(
+                "mcp-desktop-settings",
+                "打开电脑控制设置",
+                false,
+                Action::OpenPage(Page::System),
+                theme,
+                cx,
+            )));
         div()
+            .id("mcp-scroll")
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
+            .overflow_y_scroll()
             .px(px(26.))
             .py(px(20.))
             .child(header)
-            .child(card)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(gateway)
+                    .child(desktop),
+            )
     }
 
     fn tool_chips(&self, tools: &[&str], theme: &Theme) -> Div {
@@ -2669,245 +3212,225 @@ impl Console {
             Page::Environments.subtitle().to_string(),
             div().child(self.button(
                 "new-environment",
-                "新建模板",
-                false,
+                "+ 新建模板",
+                true,
                 Action::NewTemplate,
                 theme,
                 cx,
             )),
             theme,
         );
-        let mut list = div().flex().flex_col().gap_2();
+        let mut list = self
+            .panel(theme)
+            .id("template-list")
+            .w(px(248.))
+            .flex_shrink_0()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("已保存的模板"),
+            );
         if self.snapshot.templates.is_empty() {
-            list = list.child(self.empty_panel("尚未保存环境模板", theme));
+            list = list.child(text_muted("尚未保存环境模板。", theme));
         }
         for template in &self.snapshot.templates {
             let selected = self.selected_template == Some(template.id);
-            let template_id = template.id;
+            let id = template.id;
             list = list.child(
                 div()
-                    .id(SharedString::from(format!("template-{}", template.id)))
-                    .relative()
+                    .id(SharedString::from(format!("template-{id}")))
+                    .h(px(42.))
+                    .px_3()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_3()
+                    .items_center()
+                    .gap_2()
                     .rounded_md()
                     .border_1()
+                    .cursor_pointer()
                     .border_color(if selected { theme.accent } else { theme.border })
                     .bg(if selected {
                         theme.accent_soft
                     } else {
                         theme.input
                     })
-                    .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            this.on_action(Action::SelectTemplate(template_id), window, cx)
+                            this.on_action(Action::SelectTemplate(id), window, cx);
                         }),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate()
                             .child(template.name.clone()),
+                    )
+                    .child(self.pill("固定".into(), theme.secondary, theme)),
+            );
+        }
+
+        let form = &self.template_form;
+        let editor = if self.selected_template.is_none()
+            && form.viewport_width.is_empty()
+            && form.name.is_empty()
+        {
+            self.panel(theme)
+                .flex_1()
+                .child(text_muted("选择左侧模板，或新建一个环境模板。", theme))
+        } else {
+            let input = |label: &str, id: &str, value: &str, field, cx: &mut Context<Self>| {
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(self.label(label, theme))
+                    .child(self.text_field_box(id, value, field, 36., theme, cx))
+            };
+            let name = self.section(
+                "基础配置",
+                input(
+                    "模板名称",
+                    "template-name",
+                    &form.name,
+                    Field::TemplateName,
+                    cx,
+                ),
+                theme,
+            );
+            let locale = self.section(
+                "地区、语言与页面视口",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(input(
+                        "地区",
+                        "template-region",
+                        &form.region,
+                        Field::TemplateRegion,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(input(
+                                "浏览器语言",
+                                "template-language",
+                                &form.language,
+                                Field::TemplateLanguage,
+                                cx,
+                            ))
+                            .child(input(
+                                "时区",
+                                "template-timezone",
+                                &form.timezone,
+                                Field::TemplateTimezone,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(theme.muted)
-                            .child(format!(
-                                "{} · {} · {}×{}",
-                                if template.region.is_empty() {
-                                    "默认地区"
-                                } else {
-                                    &template.region
-                                },
-                                if template.language.is_empty() {
-                                    "默认语言"
-                                } else {
-                                    &template.language
-                                },
-                                template.viewport_width,
-                                template.viewport_height
+                            .flex()
+                            .gap_3()
+                            .child(input(
+                                "视口宽度",
+                                "template-width",
+                                &form.viewport_width,
+                                Field::TemplateViewportWidth,
+                                cx,
+                            ))
+                            .child(input(
+                                "视口高度",
+                                "template-height",
+                                &form.viewport_height,
+                                Field::TemplateViewportHeight,
+                                cx,
                             )),
                     ),
-            );
-        }
-        let editor = if self.selected_template.is_none()
-            && self.template_form.name.trim().is_empty()
-        {
-            self.empty_panel(
-                "选择左侧模板进行编辑，或点击「新建模板」创建语言、时区、视口与权限策略。",
                 theme,
-            )
-        } else {
-            let form = &self.template_form;
+            );
+            let permissions = self.section(
+                "网站权限",
+                div().children(
+                    [
+                        ("通知", form.notifications),
+                        ("地理位置", form.geolocation),
+                        ("摄像头", form.camera),
+                        ("麦克风", form.microphone),
+                        ("剪贴板", form.clipboard),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, allowed))| {
+                        self.template_permission_row(index, label, allowed, theme, cx)
+                    }),
+                ),
+                theme,
+            );
+            let footer = self
+                .panel(theme)
+                .py_2()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .when_some(form.id, |row, id| {
+                    row.child(self.button(
+                        "apply-template",
+                        "应用为默认",
+                        false,
+                        Action::ApplyTemplate(id),
+                        theme,
+                        cx,
+                    ))
+                    .child(
+                        self.button(
+                            "delete-template",
+                            "删除模板",
+                            false,
+                            Action::DeleteTemplate(id),
+                            theme,
+                            cx,
+                        )
+                        .text_color(theme.danger),
+                    )
+                })
+                .child(self.button(
+                    "save-template",
+                    "保存模板",
+                    true,
+                    Action::SaveTemplate,
+                    theme,
+                    cx,
+                ));
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .gap_1()
                 .child(
                     div()
-                        .flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.label("模板名称", theme))
-                                .child(self.text_field_box(
-                                    "template-name",
-                                    &form.name,
-                                    Field::TemplateName,
-                                    36.,
-                                    theme,
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.label("地区", theme))
-                                .child(self.text_field_box(
-                                    "template-region",
-                                    &form.region,
-                                    Field::TemplateRegion,
-                                    36.,
-                                    theme,
-                                    cx,
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.label("语言（--lang）", theme))
-                                .child(self.text_field_box(
-                                    "template-language",
-                                    &form.language,
-                                    Field::TemplateLanguage,
-                                    36.,
-                                    theme,
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.label("时区（TZ）", theme))
-                                .child(self.text_field_box(
-                                    "template-timezone",
-                                    &form.timezone,
-                                    Field::TemplateTimezone,
-                                    36.,
-                                    theme,
-                                    cx,
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.label("窗口宽度", theme))
-                                .child(self.text_field_box(
-                                    "template-width",
-                                    &form.viewport_width,
-                                    Field::TemplateViewportWidth,
-                                    36.,
-                                    theme,
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.label("窗口高度", theme))
-                                .child(self.text_field_box(
-                                    "template-height",
-                                    &form.viewport_height,
-                                    Field::TemplateViewportHeight,
-                                    36.,
-                                    theme,
-                                    cx,
-                                )),
-                        ),
-                )
-                .child(
-                    div()
+                        .id("template-editor")
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(self.label("网站权限", theme))
-                        .child(self.template_permission_row(
-                            0,
-                            "通知",
-                            form.notifications,
-                            theme,
-                            cx,
-                        ))
-                        .child(self.template_permission_row(1, "定位", form.geolocation, theme, cx))
-                        .child(self.template_permission_row(2, "摄像头", form.camera, theme, cx))
-                        .child(self.template_permission_row(
-                            3,
-                            "麦克风",
-                            form.microphone,
-                            theme,
-                            cx,
-                        ))
-                        .child(self.template_permission_row(
-                            4,
-                            "剪贴板",
-                            form.clipboard,
-                            theme,
-                            cx,
-                        )),
+                        .gap_3()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .child(name)
+                        .child(locale)
+                        .child(permissions),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .when_some(form.id, |row, id| {
-                            row.child(self.button(
-                                "apply-template",
-                                "应用为默认 (Ctrl+Enter)",
-                                false,
-                                Action::ApplyTemplate(id),
-                                theme,
-                                cx,
-                            ))
-                            .child(self.button(
-                                "delete-template",
-                                "删除",
-                                false,
-                                Action::DeleteTemplate(id),
-                                theme,
-                                cx,
-                            ))
-                        })
-                        .child(self.button(
-                            "save-template",
-                            "保存模板 (Ctrl+S)",
-                            true,
-                            Action::SaveTemplate,
-                            theme,
-                            cx,
-                        )),
-                )
+                .child(footer)
         };
         div()
             .flex()
@@ -2923,33 +3446,8 @@ impl Console {
                     .flex_1()
                     .min_h(px(0.))
                     .gap_4()
-                    .child(
-                        div()
-                            .w(px(300.))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(format!(
-                                        "环境模板（{}）",
-                                        self.snapshot.templates.len()
-                                    )),
-                            )
-                            .child(list),
-                    )
-                    .child(
-                        div()
-                            .id("template-editor")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(editor),
-                    ),
+                    .child(list)
+                    .child(editor),
             )
     }
 
@@ -3544,7 +4042,7 @@ impl Console {
             .flex()
             .flex_col()
             .rounded_lg()
-            .bg(theme.card)
+            .bg(theme.bg)
             .border_1()
             .border_color(theme.window_border)
             .overflow_hidden()
@@ -3559,6 +4057,7 @@ impl Console {
             .items_center()
             .justify_center()
             .bg(theme.overlay())
+            .occlude()
             .child(panel)
     }
 
@@ -3579,18 +4078,9 @@ impl Console {
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(21.))
-                            .h(px(21.))
-                            .rounded(px(6.))
-                            .bg(theme.accent)
-                            .text_color(rgb(0xffffff))
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Y"),
+                        img(super::icons::app_icon())
+                            .size(px(21.))
+                            .object_fit(ObjectFit::Contain),
                     )
                     .child(
                         div()
@@ -3740,78 +4230,13 @@ impl Console {
             .min_h(px(0.))
             .mx(px(26.))
             .my_2()
-            .p_3()
+            .p(px(18.))
             .rounded_lg()
             .border_1()
             .border_color(theme.border)
-            .bg(theme.bg)
+            .bg(theme.card)
             .overflow_y_scroll()
             .child(body)
-    }
-
-    fn wizard_template_row(
-        &self,
-        index: usize,
-        title: &str,
-        detail: &str,
-        selected: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id(SharedString::from(format!("wizard-template-{index}")))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_3()
-            .h(px(36.))
-            .rounded_md()
-            .border_1()
-            .border_color(if selected { theme.accent } else { theme.border })
-            .bg(if selected {
-                theme.accent_soft
-            } else {
-                theme.input
-            })
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.on_action(Action::SelectDialogTemplate(index), window, cx)
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(title.to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(theme.muted)
-                            .child(detail.to_string()),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(14.))
-                    .h(px(14.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if selected { theme.accent } else { theme.border })
-                    .p(px(3.))
-                    .child(div().size_full().rounded_full().bg(if selected {
-                        theme.accent
-                    } else {
-                        theme.input
-                    })),
-            )
     }
 
     fn wizard_runtime_step(
@@ -3820,22 +4245,22 @@ impl Console {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let runtimes: Vec<&BrowserRuntime> = self
+        let mut list = div().flex().flex_col().gap_2();
+        for (index, runtime) in self
             .snapshot
             .runtimes
             .iter()
             .filter(|runtime| runtime.is_executable())
-            .collect();
-        let mut list = div().flex().flex_col().gap_2();
-        for (index, runtime) in runtimes.iter().enumerate() {
+            .enumerate()
+        {
             let selected = index == dialog.runtime;
             list = list.child(
                 div()
                     .id(SharedString::from(format!("wizard-runtime-{index}")))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .p_2()
+                    .gap_3()
+                    .p_3()
                     .rounded_md()
                     .border_1()
                     .border_color(if selected { theme.accent } else { theme.border })
@@ -3848,100 +4273,87 @@ impl Console {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            this.on_action(Action::SelectDialogRuntime(index), window, cx)
+                            this.on_action(Action::SelectDialogRuntime(index), window, cx);
                         }),
                     )
                     .child(self.browser_mark())
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
                             .flex_1()
+                            .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(13.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .truncate()
                                     .child(runtime.display_title().to_string()),
                             )
-                            .child(div().text_size(px(10.)).text_color(theme.muted).child(
+                            .child(text_muted(
                                 format!("{} · {}", runtime.version_label(), runtime.source.title()),
+                                theme,
                             )),
                     )
-                    .child(
-                        div()
-                            .w(px(14.))
-                            .h(px(14.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if selected { theme.accent } else { theme.border })
-                            .p(px(3.))
-                            .child(div().size_full().rounded_full().bg(if selected {
-                                theme.accent
-                            } else {
-                                theme.input
-                            })),
-                    ),
+                    .when(selected, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.accent)
+                                .child("当前选择"),
+                        )
+                    }),
             );
         }
+        let profile_root = self
+            .snapshot
+            .settings
+            .profile_root
+            .clone()
+            .unwrap_or_else(crate::paths::profiles_dir);
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.label("环境模板", theme))
-            .child({
-                let mut list = div().flex().flex_col().gap_1();
-                list = list.child(self.wizard_template_row(
-                    0,
-                    "默认启动设置",
-                    "语言、时区、视口与权限使用设置页的值",
-                    dialog.template == 0,
-                    theme,
-                    cx,
-                ));
-                for (index, template) in self.snapshot.templates.iter().enumerate() {
-                    list = list.child(self.wizard_template_row(
-                        index + 1,
-                        &template.name,
-                        &format!(
-                            "{} · {} · {}×{}",
-                            template.language,
-                            if template.timezone.is_empty() {
-                                "系统时区"
-                            } else {
-                                template.timezone.as_str()
-                            },
-                            template.viewport_width,
-                            template.viewport_height
-                        ),
-                        dialog.template == index + 1,
-                        theme,
-                        cx,
-                    ));
-                }
-                if self.snapshot.templates.is_empty() {
-                    list = list.child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(theme.muted)
-                            .child("还没有模板，可在「环境模板」页新建"),
-                    );
-                }
-                list
-            })
-            .child(self.label("选择本次使用的浏览器", theme))
-            .child(list)
-            .child(self.label("本次实例数据", theme))
             .child(
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.muted_bg)
-                    .text_size(px(10.5))
-                    .text_color(theme.secondary)
-                    .child(format!(
-                        "{}/profiles · 自动生成独立目录，不继承其他实例的 Cookie",
-                        self.data_dir.display()
+                    .w(px(320.))
+                    .child(self.label("环境模板", theme))
+                    .child(self.template_picker(
+                        LaunchPicker::WizardTemplate,
+                        dialog.template,
+                        theme,
+                        cx,
                     )),
+            )
+            .child(
+                div()
+                    .child(self.label("选择本次使用的浏览器", theme))
+                    .child(list),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.input)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.label("本次实例数据", theme))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.secondary)
+                                    .truncate()
+                                    .child(profile_root.display().to_string()),
+                            )
+                            .child(text_muted("YTray 会在该目录下创建独立浏览器配置。", theme)),
+                    ),
             )
     }
 
@@ -4584,10 +4996,11 @@ impl Console {
             .flex()
             .items_center()
             .h(px(30.))
-            .px_2()
-            .rounded_md()
+            .px(px(18.))
+            .border_t_1()
+            .border_color(theme.border)
             .bg(theme.muted_bg)
-            .text_size(px(10.))
+            .text_size(px(11.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.secondary);
         for (label, width) in columns {
@@ -4709,7 +5122,6 @@ impl Console {
         } else {
             theme.card_hover
         };
-        let action_overlay = action.clone();
         div()
             .id(SharedString::from(format!("button-{id}")))
             .relative()
@@ -4727,10 +5139,6 @@ impl Console {
             .text_size(px(12.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .hover(move |style| style.bg(hover_bg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| this.on_action(action.clone(), window, cx)),
-            )
             .child(label)
             .child(
                 div()
@@ -4742,7 +5150,7 @@ impl Console {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            this.on_action(action_overlay.clone(), window, cx)
+                            this.on_action(action.clone(), window, cx)
                         }),
                     ),
             )
@@ -5131,7 +5539,7 @@ fn page_title(instance: &BrowserInstance) -> String {
 
 fn network_label(instance: &BrowserInstance) -> (String, String) {
     if instance.settings.proxy_server.trim().is_empty() {
-        ("无代理".into(), "直连".into())
+        ("直连".into(), String::new())
     } else {
         (
             format!(
@@ -5140,14 +5548,6 @@ fn network_label(instance: &BrowserInstance) -> (String, String) {
             ),
             instance.settings.proxy_server.clone(),
         )
-    }
-}
-
-fn proxy_badge(instance: &BrowserInstance) -> String {
-    if instance.settings.proxy_server.trim().is_empty() {
-        "无代理".into()
-    } else {
-        "HTTP 代理".into()
     }
 }
 

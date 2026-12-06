@@ -164,12 +164,7 @@ impl Engine {
             .find(|template| template.id == id)
             .cloned()
             .ok_or_else(|| crate::YTrayError::Other("模板不存在".into()))?;
-        self.state.settings.template_name = template.name;
-        self.state.settings.language = template.language;
-        self.state.settings.timezone = template.timezone;
-        self.state.settings.viewport_width = template.viewport_width;
-        self.state.settings.viewport_height = template.viewport_height;
-        self.state.settings.permissions = template.permissions;
+        template.apply_to(&mut self.state.settings);
         self.save()
     }
 
@@ -603,7 +598,7 @@ impl Engine {
             restore_source.as_ref(),
             mode,
         )?;
-        let pid = launcher::spawn_browser(
+        let (pid, identity) = launcher::spawn_browser(
             &plan.runtime.executable_path,
             &plan.arguments,
             &plan.log_path,
@@ -613,7 +608,7 @@ impl Engine {
             .as_ref()
             .map(|instance| instance.name.clone())
             .unwrap_or_else(|| format!("YTray · {badge} 身份工作区"));
-        let record = launcher::new_instance_record(
+        let mut record = launcher::new_instance_record(
             &plan,
             settings,
             name,
@@ -622,6 +617,7 @@ impl Engine {
             mode,
             restore_source.as_ref(),
         );
+        record.process_identity = Some(identity);
         self.state
             .instances
             .retain(|instance| instance.id != record.id);
@@ -654,21 +650,10 @@ impl Engine {
         match result {
             Ok(()) => Ok(()),
             Err(error) => {
-                if self.state.instances.iter().any(|candidate| {
-                    candidate.id == id && candidate.status == InstanceStatus::Running
-                }) {
-                    launcher::terminate(instance.process_id, Duration::from_secs(3));
-                    if let Some(record) = self
-                        .state
-                        .instances
-                        .iter_mut()
-                        .find(|candidate| candidate.id == id)
-                    {
-                        record.status = InstanceStatus::Stopped;
-                    }
+                if let Err(cleanup_error) = self.stop(id) {
+                    crate::logging::warn(&format!("清理启动失败的浏览器实例：{cleanup_error}"));
                 }
                 self.set_error(error.to_string());
-                let _ = self.save();
                 Err(error)
             }
         }
@@ -794,9 +779,11 @@ impl Engine {
         else {
             return Err(crate::YTrayError::Other("实例不存在".into()));
         };
-        launcher::terminate(instance.process_id, Duration::from_secs(3));
+        if instance.status == InstanceStatus::Stopped {
+            return Ok(());
+        }
+        launcher::terminate_instance(&instance, Duration::from_secs(3))?;
         crate::proxy_auth::remove(instance.id, &self.application_directory);
-        let _ = crate::cdp::installed_extensions(0);
         if let Some(record) = self
             .state
             .instances
@@ -817,10 +804,13 @@ impl Engine {
             .filter(|instance| instance.status == InstanceStatus::Running)
             .map(|instance| instance.id)
             .collect();
-        for id in &running {
-            let _ = self.stop(*id);
+        let mut first_error = None;
+        for &id in &running {
+            if let Err(error) = self.stop(id) {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(running.len())
+        first_error.map_or(Ok(running.len()), Err)
     }
 
     pub fn remove_history(&mut self, id: Uuid) -> Result<()> {
@@ -982,12 +972,19 @@ impl Engine {
     fn reconcile_processes(&mut self) -> bool {
         let mut changed = false;
         for instance in self.state.instances.iter_mut() {
-            if instance.status == InstanceStatus::Running
-                && !self.launching.contains(&instance.id)
-                && !launcher::process_alive(instance.process_id)
-            {
-                instance.status = InstanceStatus::Stopped;
-                changed = true;
+            if instance.status != InstanceStatus::Running || self.launching.contains(&instance.id) {
+                continue;
+            }
+            match launcher::instance_process_identity(instance) {
+                Some(identity) if instance.process_identity.is_none() => {
+                    instance.process_identity = Some(identity);
+                    changed = true;
+                }
+                None => {
+                    instance.status = InstanceStatus::Stopped;
+                    changed = true;
+                }
+                Some(_) => {}
             }
         }
         changed
@@ -1165,6 +1162,7 @@ mod tests {
             runtime_kind: crate::models::BrowserKind::Chrome,
             mode: LaunchMode::Quick,
             process_id: 4_000_000_000,
+            process_identity: None,
             debug_port: 9222,
             profile_path: PathBuf::from("/tmp/p"),
             start_url: "about:blank".into(),
@@ -1192,6 +1190,31 @@ mod tests {
         let dir = engine.application_directory.clone();
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn stop_does_not_signal_a_pid_with_a_different_identity() {
+        let mut engine = engine("stale-pid");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut instance = sample_instance(&engine, "A");
+        instance.process_id = child.id();
+        let mut stale_identity = launcher::process_identity(child.id()).unwrap();
+        stale_identity.start_ticks += 1;
+        instance.process_identity = Some(stale_identity);
+        let id = instance.id;
+        engine.state.instances.push(instance);
+        let result = engine.stop(id);
+        let child_alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        let status = engine.state.instances[0].status;
+        std::fs::remove_dir_all(&engine.application_directory).ok();
+        result.unwrap();
+        assert!(child_alive);
+        assert_eq!(status, InstanceStatus::Stopped);
     }
 
     #[test]

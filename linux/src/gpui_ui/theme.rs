@@ -126,8 +126,18 @@ impl Theme {
         }
     }
 
-    pub fn font(&self) -> &'static str {
-        "Noto Sans"
+    pub fn ui_font(available: &[String]) -> &'static str {
+        [
+            "Noto Sans CJK SC",
+            "Noto Sans SC",
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "WenQuanYi Micro Hei",
+            "Noto Sans",
+        ]
+        .into_iter()
+        .find(|family| available.iter().any(|name| name.as_str() == *family))
+        .unwrap_or(".SystemUIFont")
     }
 
     pub fn mono(&self) -> &'static str {

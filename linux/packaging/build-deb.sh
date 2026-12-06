@@ -24,7 +24,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: Yaklang <support@yaklang.io>
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6 (>= 2.39), libx11-6, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6
+Depends: libc6 (>= 2.39), libgcc-s1, libdbus-1-3, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libfontconfig1, libfreetype6
 Recommends: google-chrome-stable | chromium
 Homepage: https://yaklang.io/ytray/
 Description: Multi-profile browser instance workbench

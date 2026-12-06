@@ -451,6 +451,15 @@ impl BrowserTemplate {
             created_at: Utc::now(),
         }
     }
+
+    pub fn apply_to(&self, settings: &mut LaunchSettings) {
+        settings.template_name.clone_from(&self.name);
+        settings.language.clone_from(&self.language);
+        settings.timezone.clone_from(&self.timezone);
+        settings.viewport_width = self.viewport_width;
+        settings.viewport_height = self.viewport_height;
+        settings.permissions = self.permissions.clone();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,6 +588,12 @@ pub enum InstanceStatus {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub boot_id: Uuid,
+    pub start_ticks: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserInstance {
     pub id: Uuid,
@@ -589,6 +604,8 @@ pub struct BrowserInstance {
     pub runtime_kind: BrowserKind,
     pub mode: LaunchMode,
     pub process_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_identity: Option<ProcessIdentity>,
     pub debug_port: u16,
     pub profile_path: PathBuf,
     pub start_url: String,
