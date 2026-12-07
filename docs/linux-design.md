@@ -534,4 +534,33 @@ cargo build --release --manifest-path linux/Cargo.toml --bin ytray
 ```
 
 AppImage：`/mnt/data/cache/ytray-appimage-cursor/YTray-0.3.5-x86_64.AppImage`
-SHA-256：`36166e12b08cac3fd0120180ad3badd8752a3515bb9d51e67e5c5326a4bb8dea`
+SHA-256：`c7eb76178aa56a65541149bb40fda825b355d5b6d5e0ce3f6be0b951bf07cf9a`
+
+### 17.9 安装引导
+
+扩展不再静默安装。GNOME Wayland 启动时先查询状态，再显示安装引导：
+
+- 未安装或文件版本不一致：标题“启用 GNOME 桌面覆盖”，说明用途、权限和注销要求；按钮“安装并启用”和“稍后”。
+- 已安装但当前 Shell 未加载：标题“重新登录后生效”，说明注销后生效；按钮“知道了”。
+- 当前 Shell 已加载：不显示引导。
+- 写入或启用失败：显示“安装失败”和通用排查提示，按钮“重试”。
+
+状态来源：
+
+```text
+~/.local/share/gnome-shell/extensions/ytray-feedback@yaklang.io/
+gsettings get org.gnome.shell enabled-extensions
+gdbus call ... org.gnome.Shell.Extensions.GetExtensionInfo ytray-feedback@yaklang.io
+```
+
+安装动作只写当前用户目录，不调用 `sudo`，不修改系统文件。用户选择“稍后”只关闭本次提示。
+首次安装仍需注销并重新登录。
+
+验证：
+- 未安装状态显示“启用 GNOME 桌面覆盖”，点击“安装并启用”后扩展目录出现。
+- 安装后重启 YTray 显示“重新登录后生效”。
+- 点击“知道了”关闭引导。
+- 截图：`/mnt/data/ytray-desktop-check/feedback/prompt-wayland-install.png`、
+  `prompt-wayland-crop.png`。
+
+最终 AppImage SHA-256：`c7eb76178aa56a65541149bb40fda825b355d5b6d5e0ce3f6be0b951bf07cf9a`。

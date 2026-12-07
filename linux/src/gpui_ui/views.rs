@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::theme::{Theme, ThemeMode};
-use super::{Action, Console, LaunchPicker, Page, UpdatePhase};
+use super::{Action, Console, GnomePromptPhase, LaunchPicker, Page, UpdatePhase};
 use crate::models::{BrowserInstance, BrowserPlugin, BrowserRuntime, InstanceStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +80,9 @@ impl Console {
         }
         if self.dialog.is_some() {
             root = root.child(self.render_wizard(&theme, cx));
+        }
+        if self.gnome_prompt.is_some() {
+            root = root.child(self.render_gnome_prompt(&theme, cx));
         }
         if !self.feedback_popup_visible {
             if let Some(feedback) = feedback.as_ref() {
@@ -4030,6 +4033,176 @@ impl Console {
             .child(main_card)
             .child(progress)
             .child(extension)
+    }
+
+    fn render_gnome_prompt(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let Some(prompt) = self.gnome_prompt.as_ref() else {
+            return div();
+        };
+        let (title, body, detail, primary_label, primary_action) = match prompt.phase {
+            GnomePromptPhase::Install => (
+                "启用 GNOME 桌面覆盖",
+                "电脑操作时，YTray 需要安装内置的 GNOME Shell 扩展，才能显示整屏边框和虚拟光标。",
+                "扩展只写入当前用户目录，不需要管理员权限。安装后需要注销并重新登录一次。",
+                "安装并启用",
+                Action::GnomeInstall,
+            ),
+            GnomePromptPhase::NeedsLogin => (
+                "重新登录后生效",
+                "GNOME 桌面覆盖已经安装，但当前 Shell 还没有加载它。",
+                "注销并重新登录后，整屏边框和光标环会自动出现。",
+                "知道了",
+                Action::GnomeDismiss,
+            ),
+            GnomePromptPhase::Failed => (
+                "安装失败",
+                "GNOME 桌面覆盖没有写入成功。",
+                prompt.detail.as_str(),
+                "重试",
+                Action::GnomeInstall,
+            ),
+        };
+        let panel = div()
+            .w(px(560.))
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(theme.bg)
+            .border_1()
+            .border_color(theme.window_border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(44.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .bg(theme.titlebar)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                img(super::icons::app_icon())
+                                    .size(px(21.))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("GNOME 桌面覆盖"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("gnome-prompt-close")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(34.))
+                            .h(px(30.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(theme.secondary)
+                            .hover(move |style| style.bg(theme.danger).text_color(rgb(0xffffff)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.gnome_prompt = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .h(px(44.))
+                            .rounded(px(12.))
+                            .bg(theme.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(20.))
+                            .text_color(theme.accent)
+                            .child("◈"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(20.))
+                            .text_color(theme.secondary)
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.card)
+                            .text_size(px(11.5))
+                            .line_height(px(18.))
+                            .text_color(theme.muted)
+                            .child(detail.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(24.))
+                    .py(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(self.button(
+                        "gnome-prompt-later",
+                        "稍后",
+                        false,
+                        Action::GnomeDismiss,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.button(
+                        "gnome-prompt-primary",
+                        primary_label,
+                        true,
+                        primary_action,
+                        theme,
+                        cx,
+                    )),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.overlay())
+            .occlude()
+            .child(panel)
     }
 
     fn render_wizard(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Div {

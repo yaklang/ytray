@@ -21,6 +21,22 @@ pub struct InstallOutcome {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayStatus {
+    /// The bundled extension files are present and current.
+    pub installed: bool,
+    /// The UUID is in the user's enabled-extensions list.
+    pub enabled: bool,
+    /// The running GNOME Shell has loaded and enabled the extension.
+    pub active: bool,
+}
+
+impl OverlayStatus {
+    pub fn needs_login(self) -> bool {
+        self.installed && self.enabled && !self.active
+    }
+}
+
 pub fn is_gnome_wayland() -> bool {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
@@ -45,16 +61,71 @@ fn runtime_file() -> Option<PathBuf> {
     Some(runtime.join("ytray/feedback.json"))
 }
 
-pub fn install_if_missing() -> InstallOutcome {
+pub fn status() -> OverlayStatus {
+    let installed = files_current();
+    let enabled = enabled_in_settings();
+    let active = enabled && installed && active_in_shell();
+    OverlayStatus {
+        installed,
+        enabled,
+        active,
+    }
+}
+
+fn files_current() -> bool {
+    let Some(root) = extension_root() else {
+        return false;
+    };
+    fs::read_to_string(root.join("metadata.json"))
+        .ok()
+        .as_deref()
+        == Some(METADATA_JSON)
+        && fs::read_to_string(root.join("extension.js"))
+            .ok()
+            .as_deref()
+            == Some(EXTENSION_JS)
+}
+
+fn enabled_in_settings() -> bool {
+    Command::new("gsettings")
+        .args(["get", "org.gnome.shell", "enabled-extensions"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).contains(UUID))
+        .unwrap_or(false)
+}
+
+fn active_in_shell() -> bool {
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.Shell.Extensions",
+            "--object-path",
+            "/org/gnome/Shell/Extensions",
+            "--method",
+            "org.gnome.Shell.Extensions.GetExtensionInfo",
+            UUID,
+        ])
+        .output()
+        .map(|output| {
+            let text = String::from_utf8_lossy(&output.stdout);
+            output.status.success()
+                && (text.contains("'state': <1>")
+                    || text.contains("'state': 1")
+                    || text.contains("'state': uint32 1"))
+        })
+        .unwrap_or(false)
+}
+
+pub fn install() -> InstallOutcome {
     let Some(root) = extension_root() else {
         return InstallOutcome::default();
     };
     let mut outcome = InstallOutcome::default();
     let metadata = root.join("metadata.json");
     let script = root.join("extension.js");
-    if fs::read_to_string(&metadata).ok().as_deref() != Some(METADATA_JSON)
-        || fs::read_to_string(&script).ok().as_deref() != Some(EXTENSION_JS)
-    {
+    if !files_current() {
         if fs::create_dir_all(&root).is_err()
             || fs::write(&metadata, METADATA_JSON).is_err()
             || fs::write(&script, EXTENSION_JS).is_err()

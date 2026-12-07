@@ -98,6 +98,8 @@ pub(crate) enum LaunchPicker {
 pub(crate) enum Action {
     OpenPage(Page),
     NewDialog,
+    GnomeInstall,
+    GnomeDismiss,
     CloseOverlay,
     ToggleThemeMenu,
     SelectTheme(usize),
@@ -348,6 +350,42 @@ pub(crate) struct SettingsForm {
     pub plugin_path: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GnomePromptPhase {
+    Install,
+    NeedsLogin,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GnomePrompt {
+    pub phase: GnomePromptPhase,
+    pub detail: String,
+}
+
+fn initial_gnome_prompt() -> Option<GnomePrompt> {
+    if !crate::desktop::gnome_overlay::is_gnome_wayland() {
+        return None;
+    }
+    let status = crate::desktop::gnome_overlay::status();
+    if status.active {
+        return None;
+    }
+    let phase = if status.needs_login() {
+        GnomePromptPhase::NeedsLogin
+    } else {
+        GnomePromptPhase::Install
+    };
+    Some(GnomePrompt {
+        phase,
+        detail: if phase == GnomePromptPhase::NeedsLogin {
+            "扩展已安装，但当前 GNOME Shell 尚未加载。".into()
+        } else {
+            String::new()
+        },
+    })
+}
+
 pub(crate) struct Console {
     engine: Arc<Mutex<Engine>>,
     mcp: Arc<Mutex<Option<McpServer>>>,
@@ -356,6 +394,7 @@ pub(crate) struct Console {
     pub(crate) snapshot: Snapshot,
     pub(crate) page: Page,
     pub(crate) dialog: Option<NewDialog>,
+    pub(crate) gnome_prompt: Option<GnomePrompt>,
     pub(crate) settings: SettingsForm,
     pub(crate) template_form: TemplateForm,
     pub(crate) selected_template: Option<Uuid>,
@@ -404,6 +443,7 @@ impl Console {
             snapshot: Snapshot::default(),
             page: Page::Overview,
             dialog: None,
+            gnome_prompt: initial_gnome_prompt(),
             settings: SettingsForm::default(),
             template_form: TemplateForm::default(),
             selected_template: None,
@@ -439,15 +479,6 @@ impl Console {
         console
             .quick_url
             .clone_from(&console.snapshot.settings.home_url);
-        if crate::desktop::gnome_overlay::is_gnome_wayland() {
-            let outcome = crate::desktop::gnome_overlay::install_if_missing();
-            if outcome.installed {
-                console.toast = Some((
-                    "GNOME 整屏覆盖已安装，注销后生效".into(),
-                    std::time::Instant::now(),
-                ));
-            }
-        }
         console.theme_mode = ThemeMode::from_setting(&console.snapshot.settings.theme);
         console.start_mcp_if_enabled();
         console.start_tick_thread();
@@ -455,6 +486,26 @@ impl Console {
         console.start_tray();
         console.start_event_loop(rx, cx);
         console
+    }
+
+    fn install_gnome_overlay(&mut self, cx: &mut Context<Self>) {
+        crate::logging::info("GNOME 覆盖：开始安装");
+        let outcome = crate::desktop::gnome_overlay::install();
+        let status = crate::desktop::gnome_overlay::status();
+        let phase = if outcome.installed || outcome.enabled || status.installed {
+            GnomePromptPhase::NeedsLogin
+        } else {
+            GnomePromptPhase::Failed
+        };
+        self.gnome_prompt = Some(GnomePrompt {
+            phase,
+            detail: if phase == GnomePromptPhase::Failed {
+                "扩展写入或启用失败。请检查 ~/.local/share/gnome-shell/extensions 的权限。".into()
+            } else {
+                "安装完成。GNOME Shell 需要重新登录后才能加载扩展。".into()
+            },
+        });
+        cx.notify();
     }
 
     fn save_template(&mut self, cx: &mut Context<Self>) {
@@ -1116,6 +1167,12 @@ impl Console {
             Action::Quit => {
                 self.shutdown();
                 cx.quit();
+            }
+            Action::GnomeInstall => self.install_gnome_overlay(cx),
+            Action::GnomeDismiss => {
+                crate::logging::info("GNOME 覆盖：提示已关闭");
+                self.gnome_prompt = None;
+                cx.notify();
             }
             Action::QuickLaunch(use_proxy) => self.quick_launch(use_proxy, cx),
             Action::ToggleLaunchPicker(picker) => {
