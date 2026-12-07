@@ -534,7 +534,7 @@ cargo build --release --manifest-path linux/Cargo.toml --bin ytray
 ```
 
 AppImage：`/mnt/data/cache/ytray-appimage-cursor/YTray-0.3.5-x86_64.AppImage`
-SHA-256：`c7eb76178aa56a65541149bb40fda825b355d5b6d5e0ce3f6be0b951bf07cf9a`
+SHA-256：`c9d09cc2e72e3e432391f8ccb37392e5c690844f0232f4968ca05e5239b18c02`
 
 ### 17.9 安装引导
 
@@ -563,4 +563,4 @@ gdbus call ... org.gnome.Shell.Extensions.GetExtensionInfo ytray-feedback@yaklan
 - 截图：`/mnt/data/ytray-desktop-check/feedback/prompt-wayland-install.png`、
   `prompt-wayland-crop.png`。
 
-最终 AppImage SHA-256：`c7eb76178aa56a65541149bb40fda825b355d5b6d5e0ce3f6be0b951bf07cf9a`。
+最终 AppImage SHA-256：`c9d09cc2e72e3e432391f8ccb37392e5c690844f0232f4968ca05e5239b18c02`。

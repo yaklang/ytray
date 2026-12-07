@@ -490,9 +490,9 @@ impl Console {
 
     fn install_gnome_overlay(&mut self, cx: &mut Context<Self>) {
         crate::logging::info("GNOME 覆盖：开始安装");
-        let outcome = crate::desktop::gnome_overlay::install();
+        let _ = crate::desktop::gnome_overlay::install();
         let status = crate::desktop::gnome_overlay::status();
-        let phase = if outcome.installed || outcome.enabled || status.installed {
+        let phase = if status.installed {
             GnomePromptPhase::NeedsLogin
         } else {
             GnomePromptPhase::Failed
