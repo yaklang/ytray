@@ -806,6 +806,12 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 &["定位", "点击"],
             );
             engine.advance_desktop_feedback(feedback, 1);
+            let image_scale = engine
+                .desktop
+                .as_ref()
+                .map(|desktop| desktop.image_scale())
+                .unwrap_or(1.0);
+            engine.set_desktop_feedback_cursor(feedback, x / image_scale, y / image_scale, "点击");
             match engine
                 .desktop_mut()
                 .and_then(|desktop| desktop.click(x, y, button, count))
@@ -838,6 +844,10 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 return tool_error("text is too long");
             }
             let characters = text.chars().count();
+            let cursor = engine
+                .desktop
+                .as_ref()
+                .and_then(|desktop| desktop.pointer());
             let feedback = engine.begin_desktop_feedback(
                 "desktop_type_text",
                 "输入文本",
@@ -846,6 +856,9 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 &["聚焦", "输入"],
             );
             engine.advance_desktop_feedback(feedback, 1);
+            if let Some((x, y)) = cursor {
+                engine.set_desktop_feedback_cursor(feedback, x, y, "输入");
+            }
             match engine
                 .desktop_mut()
                 .and_then(|desktop| desktop.type_text(text))
@@ -892,6 +905,10 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                         .join(" + ")
                 )
             };
+            let cursor = engine
+                .desktop
+                .as_ref()
+                .and_then(|desktop| desktop.pointer());
             let feedback = engine.begin_desktop_feedback(
                 "desktop_press_key",
                 "按下按键",
@@ -899,6 +916,9 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 "电脑桌面",
                 &["按键"],
             );
+            if let Some((x, y)) = cursor {
+                engine.set_desktop_feedback_cursor(feedback, x, y, "按键");
+            }
             match engine
                 .desktop_mut()
                 .and_then(|desktop| desktop.press_key(key, &modifiers))
@@ -926,6 +946,10 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 Some(value) if value != 0 => value.clamp(-20, 20) as i32 * amount,
                 _ => amount,
             };
+            let cursor = engine
+                .desktop
+                .as_ref()
+                .and_then(|desktop| desktop.pointer());
             let feedback = engine.begin_desktop_feedback(
                 "desktop_scroll",
                 "滚动页面",
@@ -937,6 +961,9 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 "电脑桌面",
                 &["滚动"],
             );
+            if let Some((x, y)) = cursor {
+                engine.set_desktop_feedback_cursor(feedback, x, y, "滚动");
+            }
             match engine.desktop_mut().and_then(|desktop| desktop.scroll(dy)) {
                 Ok(()) => {
                     engine.finish_desktop_feedback(feedback);

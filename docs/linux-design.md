@@ -446,3 +446,92 @@ Linux 实现：
 - Wayland：GNOME 没有 layer-shell，普通客户端不能放置全局覆盖层；整屏边框改为绘制在 `desktop_get_state` 截图四周。浮窗可正常显示。
 
 浮窗高度 200 逻辑像素，位于主显示器顶部居中。主窗口反馈卡在浮窗打开后隐藏。
+
+## 17. 实时虚拟光标与 GNOME 覆盖层（2026-12-07）
+
+### 17.1 目标
+
+Windows 和 macOS 在电脑操作时同时显示真实指针和虚拟标记。Linux 采用同一模型：
+真实输入设备仍由 XTest / uinput 注入，视觉层只做位置提示。不隐藏系统光标，避免恢复失败。
+
+### 17.2 反馈模型
+
+`linux/src/desktop/feedback.rs` 新增：
+
+```rust
+pub struct CursorFeedback {
+    pub x: f64,          // 逻辑坐标
+    pub y: f64,
+    pub action: String,  // 点击 / 输入 / 按键 / 滚动
+}
+```
+
+`DesktopFeedback.cursor: Option<CursorFeedback>`。`Desktop::click()` 与 `Desktop::move_to()` 记录 `pointer`；
+`desktop_type_text`、`desktop_press_key`、`desktop_scroll` 使用该指针生成标记。
+
+### 17.3 X11 实时环
+
+`linux/src/gpui_ui/cursor_overlay.rs`：180×180 透明 `WindowKind::PopUp`，中央 86px 陶土红圆环，
+内部 `➤` 箭头，填充 `#C96B50` 24% 透明度。窗口位于逻辑坐标 `(x-90, y-90)`。
+
+点击穿透由 `border::set_x11_click_through_by_title` 完成。GPUI 0.2.2 的 X11 后端没有实现
+`HasWindowHandle`，直接取原生窗口会 panic；因此创建后按窗口标题 `YTray Cursor` 在 X 服务器查找窗口，
+再设置 `XShape` 输入区域为空。`YTray Feedback` 浮窗使用同一路径。
+
+### 17.4 Wayland / GNOME Shell 扩展
+
+GNOME Wayland 没有 `wlr-layer-shell`，普通客户端不能放置全局覆盖层。YTray 内置扩展：
+
+- 源文件：`linux/gnome-extension/metadata.json`、`extension.js`
+- UUID：`ytray-feedback@yaklang.io`
+- 安装位置：`$XDG_DATA_HOME/gnome-shell/extensions/ytray-feedback@yaklang.io/`
+- 通道：`$XDG_RUNTIME_DIR/ytray/feedback.json`，临时文件 + `rename` 原子替换
+- 字段：`visible`、`phase`、`cursor{x,y,action}`
+
+扩展使用 `Main.layoutManager.addChrome(..., { affectsInputRegion: false, affectsStruts: false,
+trackFullscreen: true })` 绘制每块显示器的 3px 边框；用 `St.DrawingArea` + Cairo 绘制跟随环和箭头。
+文件监听使用 `Gio.File.monitor_file`，阶段颜色与 GPUI 浮窗一致。
+
+安装器 `linux/src/desktop/gnome_overlay.rs` 在 GNOME Wayland 启动时复制文件并尝试
+`gnome-extensions enable`。当前 Shell 尚未扫描新扩展时，追加
+`org.gnome.shell enabled-extensions`，下次登录自动启用。首次安装必须注销并重新登录；
+Wayland 会话不能原地重启 GNOME Shell。
+
+### 17.5 回退
+
+- 非 GNOME Wayland：没有全局覆盖层，保留浮动步骤弹窗和截图边框。
+- X11：实时边框、实时环、浮窗。
+- 扩展未启用：与 Wayland 回退相同；`desktop_get_state` 截图绘制阶段边框，不伪造实时效果。
+
+### 17.6 验证
+
+X11（archmini，scale 2.0，AppImage）：
+- 根窗口树含四边 `6720x16` / `16x5120`。
+- 光标窗口 `360x360`，位置 `(32,798)` 对应逻辑 `(105,489)`，即点击目标中心。
+- 浮窗 `1360x400`，失败红色边框、步骤“按键”、右上“失败”。
+- 截图：`/mnt/data/ytray-desktop-check/feedback/cursor-x11.png`、`popup-failed-final.png`。
+
+Wayland：
+- 扩展文件安装成功，`enabled-extensions` 含 UUID。
+- 嵌套 GNOME Shell 51.2 加载扩展：`state=1`、`enabled=true`、无 JS 错误。
+- 当前登录会话的扩展视觉未验证；需要注销登录后确认整屏边框和环。
+
+### 17.7 已知限制
+
+- 扩展代码运行在 GNOME Shell 进程内；扩展崩溃会影响整个 Shell。代码只做只读 JSON 和 Cairo 绘制。
+- GNOME 升级可能改变扩展 API；`metadata.json` 只声明 45–51。
+- Wayland 会话首次安装必须注销；这是 Shell 扩展加载机制的限制。
+- 截图中的环与扩展环可能同时出现；两者颜色一致，不改变操作结果。
+
+### 17.8 构建
+
+```sh
+export CARGO_TARGET_DIR=/mnt/data/cache/ytray-linux-target
+export GOCACHE=/mnt/data/cache/go-build GOMODCACHE=/mnt/data/cache/go-mod
+cargo test --manifest-path linux/Cargo.toml --no-default-features
+cargo clippy --manifest-path linux/Cargo.toml --all-targets --no-default-features -- -D warnings
+cargo build --release --manifest-path linux/Cargo.toml --bin ytray
+```
+
+AppImage：`/mnt/data/cache/ytray-appimage-cursor/YTray-0.3.5-x86_64.AppImage`
+SHA-256：`b022751a250eed15bc0751d4a1af68bef4c2ca55fbb63dc5953d1d2c6840140c`

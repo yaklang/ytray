@@ -221,6 +221,14 @@ impl Engine {
         id
     }
 
+    pub fn set_desktop_feedback_cursor(&mut self, id: u64, x: f64, y: f64, action: &str) {
+        if let Some(feedback) = self.desktop_feedback.as_mut() {
+            if feedback.id == id {
+                feedback.set_cursor(x, y, action);
+            }
+        }
+    }
+
     pub fn advance_desktop_feedback(&mut self, id: u64, step: usize) {
         if let Some(feedback) = self.desktop_feedback.as_mut() {
             if feedback.id == id {

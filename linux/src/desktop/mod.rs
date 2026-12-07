@@ -2,6 +2,7 @@ pub mod atspi;
 pub mod border;
 pub mod displayconfig;
 pub mod feedback;
+pub mod gnome_overlay;
 pub mod keymap;
 pub mod layout;
 pub mod overlay;

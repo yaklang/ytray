@@ -39,6 +39,13 @@ pub struct FeedbackStep {
     pub state: StepState,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorFeedback {
+    pub x: f64,
+    pub y: f64,
+    pub action: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopFeedback {
     pub id: u64,
@@ -51,6 +58,7 @@ pub struct DesktopFeedback {
     pub started: Instant,
     pub finished: Option<Instant>,
     pub error: Option<String>,
+    pub cursor: Option<CursorFeedback>,
 }
 
 impl DesktopFeedback {
@@ -87,7 +95,16 @@ impl DesktopFeedback {
             started: Instant::now(),
             finished: None,
             error: None,
+            cursor: None,
         }
+    }
+
+    pub fn set_cursor(&mut self, x: f64, y: f64, action: impl Into<String>) {
+        self.cursor = Some(CursorFeedback {
+            x,
+            y,
+            action: action.into(),
+        });
     }
 
     /// Finish the current step and make `index` active. Out-of-range indexes

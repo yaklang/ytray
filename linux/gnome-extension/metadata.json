@@ -1,0 +1,7 @@
+{
+  "uuid": "ytray-feedback@yaklang.io",
+  "name": "YTray Desktop Feedback",
+  "description": "Draws the YTray desktop-control screen border and pointer cue.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "version": 1
+}

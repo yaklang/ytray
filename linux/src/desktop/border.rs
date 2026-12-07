@@ -221,3 +221,43 @@ pub fn set_x11_click_through(window: u32) {
     );
     let _ = conn.flush();
 }
+
+/// Set an X11 window's input shape to empty by matching its title.
+///
+/// GPUI 0.2's X11 backend does not implement `HasWindowHandle`, so the native
+/// window id has to be found from the X server after creation.
+pub fn set_x11_click_through_by_title(title: &str) {
+    let Ok((conn, _)) = RustConnection::connect(None) else {
+        return;
+    };
+    for _ in 0..40 {
+        let Ok(tree) = conn.query_tree(conn.setup().roots[0].root) else {
+            return;
+        };
+        let Ok(tree) = tree.reply() else {
+            return;
+        };
+        for window in tree.children {
+            let wm_name = conn
+                .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .filter(|reply| reply.value == title.as_bytes())
+                .is_some();
+            if wm_name {
+                let _ = conn.shape_rectangles(
+                    SO::SET,
+                    SK::INPUT,
+                    ClipOrdering::UNSORTED,
+                    window,
+                    0,
+                    0,
+                    &[],
+                );
+                let _ = conn.flush();
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}

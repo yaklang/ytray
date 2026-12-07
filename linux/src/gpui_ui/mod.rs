@@ -4,6 +4,7 @@
 //! runs on a worker thread, and the UI only sends actions back through a
 //! channel. No GTK types are involved.
 
+mod cursor_overlay;
 mod feedback_popup;
 mod icons;
 mod theme;
@@ -382,6 +383,8 @@ pub(crate) struct Console {
     desktop_border_key: Option<(u64, u32)>,
     feedback_popup: Option<gpui::WindowHandle<feedback_popup::FeedbackPopup>>,
     pub(crate) feedback_popup_visible: bool,
+    cursor_overlay: Option<gpui::WindowHandle<cursor_overlay::CursorOverlay>>,
+    cursor_overlay_key: Option<(u64, u64, u64)>,
 }
 
 impl Console {
@@ -428,12 +431,23 @@ impl Console {
             desktop_border_key: None,
             feedback_popup: None,
             feedback_popup_visible: false,
+            cursor_overlay: None,
+            cursor_overlay_key: None,
         };
         icons::install(&console.data_dir);
         console.refresh();
         console
             .quick_url
             .clone_from(&console.snapshot.settings.home_url);
+        if crate::desktop::gnome_overlay::is_gnome_wayland() {
+            let outcome = crate::desktop::gnome_overlay::install_if_missing();
+            if outcome.installed {
+                console.toast = Some((
+                    "GNOME 整屏覆盖已安装，注销后生效".into(),
+                    std::time::Instant::now(),
+                ));
+            }
+        }
         console.theme_mode = ThemeMode::from_setting(&console.snapshot.settings.theme);
         console.start_mcp_if_enabled();
         console.start_tick_thread();
@@ -591,6 +605,9 @@ impl Console {
                 .map(|instance| instance.id);
         }
         drop(engine);
+        if crate::desktop::gnome_overlay::is_gnome_wayland() {
+            crate::desktop::gnome_overlay::publish(self.snapshot.desktop_feedback.as_ref());
+        }
         self.sync_desktop_border();
     }
 
@@ -638,16 +655,7 @@ impl Console {
                     ..Default::default()
                 },
                 move |window, _cx| {
-                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                    if let Ok(handle) = window.window_handle() {
-                        if let RawWindowHandle::Xlib(xlib) = handle.as_raw() {
-                            crate::desktop::border::set_x11_click_through(
-                                u32::try_from(xlib.window).unwrap_or(0),
-                            );
-                        } else if let RawWindowHandle::Xcb(xcb) = handle.as_raw() {
-                            crate::desktop::border::set_x11_click_through(xcb.window.get());
-                        }
-                    }
+                    window.set_window_title("YTray Feedback");
                     popup
                 },
             );
@@ -655,12 +663,73 @@ impl Console {
                 Ok(handle) => {
                     self.feedback_popup = Some(handle);
                     self.feedback_popup_visible = true;
+                    crate::desktop::border::set_x11_click_through_by_title("YTray Feedback");
                 }
                 Err(error) => eprintln!("无法创建反馈弹窗：{error}"),
             }
         } else if let Some(handle) = self.feedback_popup.take() {
             self.feedback_popup_visible = false;
             let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn sync_cursor_overlay(&mut self, cx: &mut Context<Self>) {
+        let cursor = self
+            .snapshot
+            .desktop_feedback
+            .as_ref()
+            .filter(|feedback| feedback.visible())
+            .and_then(|feedback| feedback.cursor.as_ref())
+            .map(|cursor| {
+                (
+                    cursor.x.round() as u64,
+                    cursor.y.round() as u64,
+                    self.snapshot
+                        .desktop_feedback
+                        .as_ref()
+                        .map(|feedback| feedback.id)
+                        .unwrap_or(0),
+                )
+            });
+        let active = crate::desktop::detect_session() == crate::desktop::SessionKind::X11;
+        let key = cursor.filter(|_| active);
+        if key == self.cursor_overlay_key {
+            return;
+        }
+        if let Some(handle) = self.cursor_overlay.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.cursor_overlay_key = key;
+        let Some((x, y, _)) = key else {
+            return;
+        };
+        let overlay = cx.new(|_| cursor_overlay::CursorOverlay);
+        let bounds = Bounds::new(
+            point(px(x as f32 - 90.), px(y as f32 - 90.)),
+            size(px(180.), px(180.)),
+        );
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_decorations: Some(WindowDecorations::Client),
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                focus: false,
+                show: true,
+                ..Default::default()
+            },
+            move |window, _cx| {
+                window.set_window_title("YTray Cursor");
+                overlay
+            },
+        );
+        if let Ok(handle) = opened {
+            self.cursor_overlay = Some(handle);
+            crate::desktop::border::set_x11_click_through_by_title("YTray Cursor");
         }
     }
 
@@ -752,6 +821,7 @@ impl Console {
                         let _ = this.update(cx, |console, cx| {
                             console.refresh();
                             console.sync_feedback_popup(cx);
+                            console.sync_cursor_overlay(cx);
                             if console
                                 .toast
                                 .as_ref()
