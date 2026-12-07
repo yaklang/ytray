@@ -534,4 +534,4 @@ cargo build --release --manifest-path linux/Cargo.toml --bin ytray
 ```
 
 AppImage：`/mnt/data/cache/ytray-appimage-cursor/YTray-0.3.5-x86_64.AppImage`
-SHA-256：`b022751a250eed15bc0751d4a1af68bef4c2ca55fbb63dc5953d1d2c6840140c`
+SHA-256：`2ff0b638ec9ee5552f4afe627a393832acc7b98ea23f3f8508f099167553214e`

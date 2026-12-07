@@ -227,6 +227,9 @@ pub fn set_x11_click_through(window: u32) {
 /// GPUI 0.2's X11 backend does not implement `HasWindowHandle`, so the native
 /// window id has to be found from the X server after creation.
 pub fn set_x11_click_through_by_title(title: &str) {
+    if crate::desktop::detect_session() != crate::desktop::SessionKind::X11 {
+        return;
+    }
     let Ok((conn, _)) = RustConnection::connect(None) else {
         return;
     };
