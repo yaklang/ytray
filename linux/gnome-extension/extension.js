@@ -24,11 +24,14 @@ export default class YtrayFeedbackExtension extends Extension {
         this._cursor = null;
         this._state = null;
         this._monitor = null;
-        this._file = Gio.File.new_for_path(this._feedbackPath());
+        const path = this._feedbackPath();
+        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o700);
+        this._file = Gio.File.new_for_path(path);
         this._monitorsChanged = Main.layoutManager.connect(
             'monitors-changed', () => this._rebuildBorders());
         try {
-            this._monitor = this._file.monitor_file(Gio.FileMonitorFlags.NONE, null);
+            const directory = this._file.get_parent();
+            this._monitor = directory.monitor_directory(Gio.FileMonitorFlags.NONE, null);
             this._monitor.connect('changed', () => this._load());
         } catch (_error) {
             this._monitor = null;
