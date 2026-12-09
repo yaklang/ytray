@@ -7,6 +7,7 @@ import { groupBrowserUseTab, resolveBrowserUseGroup, type BrowserUseGroup } from
 import { isWorkflowReference, pickWorkflowElement, readWorkflowPage } from './workflow';
 import { actionFrameId, beginActionEvidence, clearActionEvidence, discardActionEvidence, markActionDispatched, requestExpectation, verifyActionEvidence } from './action-evidence';
 import { listSharedFrames, resolveSharedFrame, type SharedDocument } from './frame-capture';
+import { hasSliderVerification } from './verification';
 
 declare const __YTRAY_BROWSER_PORT__: number;
 const NATIVE_HOST = 'com.yaklang.ytray_browser_use' + (__YTRAY_BROWSER_PORT__ === 51374 ? '' : `.test_${__YTRAY_BROWSER_PORT__}`);
@@ -33,6 +34,7 @@ interface SharedPage {
   workflow?: boolean;
   actionEvidence?: boolean;
   frameCapture?: boolean;
+  verificationHandoff?: boolean;
   capture?: { id: string; document: PageDocument };
   pageId?: string;
   port?: NativePort;
@@ -218,6 +220,7 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
           page.workflow = message.workflow === true;
           page.actionEvidence = page.workflow && message.action_evidence === true;
           page.frameCapture = page.actionEvidence && message.frame_capture === true;
+          page.verificationHandoff = message.verification_handoff === true;
           page.connected = true;
           shareChanged(tabId);
           complete();
@@ -233,6 +236,7 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
           workflow: true,
           action_evidence: true,
           frame_capture: true,
+          verification_handoff: true,
           host_port: __YTRAY_BROWSER_PORT__,
           instance_id: identity && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identity.instanceId)
             ? identity.instanceId.toLowerCase() : instanceId,
@@ -488,8 +492,21 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       throw new ExtensionError('stale_document', '网页已更新，请重新观察');
     }
     assertBrowserAccessPolicy((await getEnterprisePolicy()).policy, { origin: new URL(document.url).origin });
+    const mutation = method === 'click' || method === 'type' || method === 'scroll';
+    if (mutation) {
+      const { handoff } = await getState();
+      if (handoff?.state === 'waiting_for_user' && handoff.target.tabId === page.tabId) {
+        throw new ExtensionError('agent_paused', 'Agent 正在等待用户完成接管步骤');
+      }
+    }
     requireCurrentPage(page, document);
-    if (method === 'clear_feedback') {
+    const verify = method === 'check_verification';
+    const guarded = page.verificationHandoff && (verify || mutation || method === 'observe' || method === 'observe_selection');
+    const verification = guarded && await hasSliderVerification(document);
+    requireCurrentPage(page, document);
+    if (verification || verify) {
+      result = verification ? { verification_required: 'slider' } : {};
+    } else if (method === 'clear_feedback') {
       await clearActionFeedback(document.target, 'ISOLATED');
       requireCurrentPage(page, document);
       result = { status: 'cleared' };
@@ -617,6 +634,14 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       }, observing, target.target.frameId === 0 ? actionId : undefined, beforeClick);
       if (receiptId && dispatchedAt !== undefined) markActionDispatched(receiptId, dispatchedAt);
       result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl) } : action;
+      if (guarded && method === 'click' && !backgroundUrl && !page.navigating && page.document === document) {
+        const signIn = 'label' in action && /登\s*[录錄入]|\bsign\s*in\b|\blog\s*in\b/i.test(action.label || '');
+        // Some login dialogs render after the submit callback has returned.
+        const challenge = await hasSliderVerification(document, signIn ? 4_000 : 0).catch(() => false);
+        if (challenge && page.document === document && !page.navigating) {
+          result = { ...result, verification_required: 'slider' };
+        }
+      }
     } else {
       throw new ExtensionError('invalid_arguments', '页面操作或参数无效');
     }

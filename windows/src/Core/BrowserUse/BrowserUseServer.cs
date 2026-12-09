@@ -40,6 +40,7 @@ namespace YTray.Core.BrowserUse
         private readonly ConcurrentDictionary<string, BrowserUseSession> _sessions = new ConcurrentDictionary<string, BrowserUseSession>();
         private readonly ConcurrentDictionary<Guid, BrowserUseInstanceConnection> _instances = new ConcurrentDictionary<Guid, BrowserUseInstanceConnection>();
         private readonly BrowserUseWorkflow _workflow = new BrowserUseWorkflow();
+        private readonly BrowserUseElicitation _elicitation = new BrowserUseElicitation();
         private readonly TcpListener _listener;
         private readonly BrowserUseNativeHost? _host;
         private readonly string _authorization;
@@ -118,8 +119,9 @@ namespace YTray.Core.BrowserUse
                     var stream = client.GetStream();
                     var request = await ControlGateway.ReadAsync(stream, deadline.Token).ConfigureAwait(false);
                     deadline.CancelAfter(TimeSpan.FromSeconds(70));
-                    var result = await HandleRequestAsync(request, deadline.Token).ConfigureAwait(false);
-                    await ControlGateway.WriteAsync(stream, result, deadline.Token).ConfigureAwait(false);
+                    var result = await HandleRequestAsync(stream, request, deadline).ConfigureAwait(false);
+                    if (result != null)
+                        await ControlGateway.WriteAsync(stream, result, deadline.Token).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is IOException || error is ObjectDisposedException || error is OperationCanceledException) { }
                 catch (Exception error) { DiagnosticLog.Error("browser-use.http.request", error); }
@@ -241,16 +243,24 @@ namespace YTray.Core.BrowserUse
             }
         }
 
-        internal async Task<HttpResponse> HandleRequestAsync(HttpRequest request, CancellationToken cancellation)
+        private async Task<HttpResponse?> HandleRequestAsync(Stream stream, HttpRequest request, CancellationTokenSource deadline)
         {
+            var cancellation = deadline.Token;
             if (request.Path != Path) return new HttpResponse(404, "");
             var host = new Uri(Endpoint).Authority;
             if (!string.Equals(request.Header("Host"), host, StringComparison.OrdinalIgnoreCase) || request.Header("Origin") != null)
                 return new HttpResponse(403, "");
             if (!ControlJson.EqualSecret(request.Header("Authorization") ?? "", _authorization))
                 return new HttpResponse(401, "", new System.Collections.Generic.Dictionary<string, string> { ["WWW-Authenticate"] = "Bearer" });
+            var session = request.Header(BrowserUseElicitation.SessionHeader);
+            if (session != null && !_elicitation.TouchSession(session)) return new HttpResponse(404, "");
+            if (request.Method == "DELETE" && session != null)
+            {
+                _elicitation.CloseSession(session);
+                return new HttpResponse(200, "");
+            }
             if (request.Method != "POST")
-                return new HttpResponse(405, "", new System.Collections.Generic.Dictionary<string, string> { ["Allow"] = "POST" });
+                return new HttpResponse(405, "", new System.Collections.Generic.Dictionary<string, string> { ["Allow"] = "POST, DELETE" });
             var mediaType = request.Header("Content-Type")?.Split(';')[0].Trim();
             if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
                 return new HttpResponse(415, "");
@@ -259,37 +269,142 @@ namespace YTray.Core.BrowserUse
             try { rpc = JObject.Parse(request.Body); }
             catch (JsonException) { return Error(null, -32700, "Parse error", 400); }
             var id = rpc["id"];
-            if ((string?)rpc["jsonrpc"] != "2.0" || rpc["method"]?.Type != JTokenType.String
+            if (rpc["jsonrpc"]?.Type != JTokenType.String || (string?)rpc["jsonrpc"] != "2.0"
                 || (id != null && id.Type != JTokenType.String && id.Type != JTokenType.Integer))
                 return Error(null, -32600, "Invalid request", 400);
-            if (id == null) return new HttpResponse(202, "");
-            var method = (string)rpc["method"]!;
+            var method = rpc["method"]?.Type == JTokenType.String ? (string?)rpc["method"] : null;
             var protocol = request.Header("MCP-Protocol-Version");
             if (method != "initialize" && protocol != null && !ProtocolVersions.Contains(protocol))
                 return Error(id, -32600, "Unsupported MCP protocol version", 400);
+            if (method == null)
+                return rpc["method"] == null && _elicitation.Receive(session, rpc) ? new HttpResponse(202, "")
+                    : Error(null, -32600, "Invalid or expired MCP response", 400);
+            if (id == null) return new HttpResponse(202, "");
             if (rpc["params"] != null && !(rpc["params"] is JObject))
                 return Error(id, -32602, "params must be an object");
             var parameters = rpc["params"] as JObject ?? new JObject();
+            string? newSession = null;
             JObject result;
             switch (method)
             {
                 case "initialize":
                     var requested = parameters["protocolVersion"]?.Type == JTokenType.String
                         ? (string?)parameters["protocolVersion"] : null;
+                    var negotiated = requested != null && ProtocolVersions.Contains(requested) ? requested : ProtocolVersions[0];
                     result = new JObject
                     {
-                        ["protocolVersion"] = requested != null && ProtocolVersions.Contains(requested) ? requested : ProtocolVersions[0],
+                        ["protocolVersion"] = negotiated,
                         ["capabilities"] = new JObject { ["tools"] = new JObject() },
                         ["serverInfo"] = new JObject { ["name"] = "ytray-browser", ["version"] = YTrayBuildInfo.Version },
                         ["instructions"] = "Open a background tab with browser_open and reuse its group_id for the task. Observe with browser_observe, using a listed frame_id for an embedded document or browser_observe_selection for a user-selected element. Re-observe after navigation or a stale node. For submissions, use browser_click with expect containing require_readback=true, the expected new text or URL, and the request method and path when known. If the outcome is observed or unverified, open a fresh read-only result page in this task and pass its open action_id as readback_action_id to browser_verify_action with the expected saved record text. Check the result before proceeding. Never repeat a submission just because verification timed out. Use browser_request_handoff and browser_wait_handoff for manual steps. Observe again after resume. Call browser_focus only when the user asks for foreground activation.",
                     };
+                    result["instructions"] = (string?)result["instructions"] + " " + BrowserUseTools.HandoffInstructions;
+                    if (parameters["capabilities"] is JObject capabilities)
+                        newSession = _elicitation.OpenSession(capabilities, negotiated);
                     break;
                 case "ping": result = new JObject(); break;
                 case "tools/list": result = new JObject { ["tools"] = BrowserUseTools.Definitions.DeepClone() }; break;
-                case "tools/call": result = await CallToolAsync(parameters, cancellation).ConfigureAwait(false); break;
+                case "tools/call":
+                    result = await CallToolAsync(parameters, cancellation).ConfigureAwait(false);
+                    if (parameters["name"]?.Type == JTokenType.String && BrowserUseTools.AllowsHandoffPrompt((string?)parameters["name"])
+                        && result["structuredContent"] is JObject handoff && handoff["handoff_id"]?.Type == JTokenType.String)
+                    {
+                        if (await TryWriteHandoffPromptAsync(stream, request, id, handoff, deadline).ConfigureAwait(false))
+                            return null;
+                        result = BrowserUseTools.HandoffResult(handoff);
+                    }
+                    break;
                 default: return Error(id, -32601, "Method not found");
             }
-            return Json(new JObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result });
+            var response = Json(RpcResult(id, result));
+            if (newSession != null) response.Headers[BrowserUseElicitation.SessionHeader] = newSession;
+            return response;
+        }
+
+        private async Task<bool> TryWriteHandoffPromptAsync(Stream stream, HttpRequest request, JToken callId, JObject handoff, CancellationTokenSource deadline)
+        {
+            var cancellation = deadline.Token;
+            var id = handoff.Value<string>("handoff_id")!;
+            if (_workflow.GetHandoffSignals(id) is not { } signals) return false;
+            using var prompt = _elicitation.TryBegin(request.Header(BrowserUseElicitation.SessionHeader), request.Header("Accept"), id);
+            if (prompt == null) return false;
+
+            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            var disconnected = WaitForDisconnectAsync(stream, waiting.Token);
+            try
+            {
+                await Task.WhenAny(signals.Ready, prompt.Reply.Task, disconnected).ConfigureAwait(false);
+                cancellation.ThrowIfCancellationRequested();
+                if (!signals.Ready.IsCompleted || prompt.Reply.Task.IsCompleted || disconnected.IsCompleted) return false;
+                handoff["state"] = "waiting_for_user";
+                if (signals.Resumed.IsCompleted)
+                {
+                    SetHandoffResumed(handoff);
+                    return false;
+                }
+
+                await BrowserUseElicitation.SendAsync(stream, prompt, handoff, cancellation).ConfigureAwait(false);
+                handoff["elicitation_sent"] = true;
+                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                var settled = Task.WhenAny(signals.Resumed, prompt.Reply.Task, disconnected);
+                while (!settled.IsCompleted)
+                {
+                    var heartbeat = Task.Delay(TimeSpan.FromSeconds(15), waiting.Token);
+                    if (await Task.WhenAny(settled, heartbeat).ConfigureAwait(false) == settled) break;
+                    cancellation.ThrowIfCancellationRequested();
+                    await BrowserUseElicitation.KeepAliveAsync(stream, cancellation).ConfigureAwait(false);
+                }
+
+                cancellation.ThrowIfCancellationRequested();
+                var completed = await settled.ConfigureAwait(false);
+                if (completed == disconnected) return true;
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                if (completed == prompt.Reply.Task && await prompt.Reply.Task.ConfigureAwait(false))
+                    await ResumeConfirmedHandoffAsync(id, handoff, cancellation).ConfigureAwait(false);
+                if (signals.Resumed.IsCompleted) SetHandoffResumed(handoff);
+                await BrowserUseElicitation.WriteEventAsync(stream, RpcResult(callId, BrowserUseTools.HandoffResult(handoff)), cancellation)
+                    .ConfigureAwait(false);
+                return true;
+            }
+            finally { waiting.Cancel(); }
+        }
+
+        private static async Task WaitForDisconnectAsync(Stream stream, CancellationToken cancellation)
+        {
+            try { await stream.ReadAsync(new byte[1], 0, 1, cancellation).ConfigureAwait(false); }
+            catch (Exception error) when (error is IOException || error is ObjectDisposedException || error is OperationCanceledException) { }
+        }
+
+        private async Task ResumeConfirmedHandoffAsync(string id, JObject handoff, CancellationToken cancellation)
+        {
+            try
+            {
+                if ((string?)handoff["reason"] == "verification"
+                    && _sessions.TryGetValue(_workflow.GetHandoffPage(id), out var page)
+                    && page.IsConnected && page.SupportsVerificationHandoff
+                    && await HasVerificationAsync(page, cancellation).ConfigureAwait(false))
+                {
+                    handoff["user_message"] = "原标签页仍在等待滑块验证。完成验证后可以继续原任务。";
+                    return;
+                }
+                ResumeHandoff(id);
+                SetHandoffResumed(handoff);
+            }
+            catch (BrowserUseException error)
+            {
+                handoff["code"] = error.Code;
+                handoff["message"] = error.Message;
+                handoff["state"] = "resume_failed";
+                handoff["user_message"] = "原浏览器标签页已无法继续，请重新选择目标页面。";
+            }
+        }
+
+        private static void SetHandoffResumed(JObject handoff)
+        {
+            handoff["state"] = "resumed";
+            handoff["requires_user_action"] = false;
+            handoff.Remove("code");
+            handoff.Remove("user_message");
         }
 
         private async Task<JObject> CallToolAsync(JObject parameters, CancellationToken cancellation)
@@ -354,37 +469,58 @@ namespace YTray.Core.BrowserUse
                     using var reading = _workflow.Enter(selected.WorkflowScope);
                     var observation = await selected.CallAsync(method, arguments, cancellation).ConfigureAwait(false);
                     observation["page_id"] = selected.Id;
-                    return BrowserUseTools.Result(observation);
+                    return PageResult(selected, observation);
                 }
                 var session = FindPage((string)arguments["page_id"]!);
                 if (method == "request_handoff")
                 {
-                    var handoff = _workflow.RequestHandoff(session, (string)arguments["reason"]!);
+                    var handoff = _workflow.RequestHandoff(session, (string)arguments["reason"]!, (string?)arguments["challenge"]);
                     handoff["handoff_id"] = handoff["id"]!.DeepClone();
-                    return BrowserUseTools.Result(handoff);
+                    return BrowserUseTools.HandoffResult(handoff);
                 }
                 if (method == "observe" && (int?)arguments["frame_id"] > 0 && !session.SupportsFrameCapture)
                     throw new BrowserUseException("extension_update_required", "Update the browser extension to observe frames.");
                 if (method is "click" or "type" or "scroll")
                 {
-                    var action = await RunPageActionAsync(session, method, arguments, cancellation).ConfigureAwait(false);
-                    action["page_id"] = session.Id;
-                    return BrowserUseTools.Result(action, action["code"] != null);
+                    return await RunPageActionAsync(session, method, arguments, cancellation).ConfigureAwait(false);
                 }
                 using var availability = _workflow.Enter(session.WorkflowScope);
                 var result = method == "focus"
                     ? await FocusPageAsync(session, arguments, cancellation).ConfigureAwait(false)
                     : await session.CallAsync(method, arguments, cancellation).ConfigureAwait(false);
                 result["page_id"] = session.Id;
-                return BrowserUseTools.Result(result);
+                return PageResult(session, result);
             }
             catch (BrowserUseException error)
             {
+                if (error.HandoffId != null && parameters["name"]?.Type == JTokenType.String
+                    && BrowserUseTools.AllowsHandoffPrompt((string?)parameters["name"]) && _workflow.FindHandoff(error.HandoffId) is JObject handoff)
+                {
+                    handoff["handoff_id"] = error.HandoffId;
+                    handoff["code"] = error.Code;
+                    return BrowserUseTools.HandoffResult(handoff);
+                }
                 var failure = new JObject { ["code"] = error.Code, ["message"] = error.Message };
                 if (error.InstanceId is Guid instanceId) failure["instance_id"] = instanceId.ToString("D");
                 if (error.HandoffId != null) failure["handoff_id"] = error.HandoffId;
                 return BrowserUseTools.Result(failure, true);
             }
+        }
+
+        private static async Task<bool> HasVerificationAsync(BrowserUseSession page, CancellationToken cancellation) =>
+            (string?)(await page.CallAsync("check_verification", new JObject(), cancellation).ConfigureAwait(false))["verification_required"] == "slider";
+
+        private JObject PageResult(BrowserUseSession page, JObject result)
+        {
+            result["page_id"] = page.Id;
+            if (!page.SupportsVerificationHandoff || (string?)result["verification_required"] != "slider")
+                return BrowserUseTools.Result(result, result["code"] != null);
+            var handoff = _workflow.RequestHandoff(page, "verification", "slider");
+            handoff["handoff_id"] = handoff["id"]!.DeepClone();
+            if (result["status"] != null || result["group_id"] != null)
+                handoff["action_dispatched"] = true;
+            if (result["action_id"] != null) handoff["action_id"] = result["action_id"]!.DeepClone();
+            return BrowserUseTools.HandoffResult(handoff);
         }
 
         private BrowserUseSession FindPage(string id) => _sessions.TryGetValue(id, out var page) && page.IsConnected
@@ -412,12 +548,17 @@ namespace YTray.Core.BrowserUse
                 try
                 {
                     result = await page.CallAsync(method, arguments, cancellation).ConfigureAwait(false);
-                    _workflow.Complete(action, result, null, verifying: expected != null);
+                    var blocked = (string?)result["verification_required"] == "slider";
+                    _workflow.Complete(action, result, blocked && result["status"] == null ? "verification_required" : null,
+                        verifying: expected != null && !blocked);
+                    result.Remove("preview_ready");
+                    result["action_id"] = action.Id;
+                    if (blocked) return PageResult(page, result);
                 }
                 catch (BrowserUseException error) when (expected != null && error.Code is ("action_unconfirmed" or "page_timeout" or "page_disconnected"))
                 {
                     _workflow.Complete(action, null, error.Code);
-                    return IncompleteVerification(action, error);
+                    return PageResult(page, IncompleteVerification(action, error));
                 }
                 catch (Exception error)
                 {
@@ -425,9 +566,7 @@ namespace YTray.Core.BrowserUse
                     throw;
                 }
             }
-            result.Remove("preview_ready");
-            result["action_id"] = action.Id;
-            if (expected == null) return result;
+            if (expected == null) return PageResult(page, result);
 
             expected["action_id"] = action.Id;
             JObject verification;
@@ -440,7 +579,7 @@ namespace YTray.Core.BrowserUse
             }
             foreach (var property in verification.Properties())
                 result[property.Name] = property.Value.DeepClone();
-            return result;
+            return PageResult(page, result);
         }
 
         private async Task<JObject> VerifyActionAsync(JObject arguments, CancellationToken cancellation)
@@ -717,6 +856,9 @@ namespace YTray.Core.BrowserUse
                 ["jsonrpc"] = "2.0", ["id"] = id?.DeepClone(),
                 ["error"] = new JObject { ["code"] = code, ["message"] = message },
             }, status);
+
+        private static JObject RpcResult(JToken id, JObject result) =>
+            new JObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result };
 
         private static HttpResponse Json(JObject value, int status = 200) =>
             new HttpResponse(status, value.ToString(Formatting.None),

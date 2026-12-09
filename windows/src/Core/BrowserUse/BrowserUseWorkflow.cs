@@ -55,15 +55,26 @@ namespace YTray.Core.BrowserUse
             internal string Scope { get; }
             internal string PageId { get; }
             internal JObject Entry { get; }
+            internal TaskCompletionSource<bool> Ready { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             internal TaskCompletionSource<bool> Resumed { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            internal Handoff(BrowserUseSession page, string reason)
+            internal Handoff(BrowserUseSession page, string reason, string? challenge)
             {
                 Scope = page.WorkflowScope;
                 PageId = page.Id;
                 Entry = Summary(page);
                 Entry["id"] = Id;
                 Entry["reason"] = reason;
+                if (challenge != null) Entry["challenge"] = challenge;
+                Entry["requires_user_action"] = true;
+                Entry["user_message"] = (reason, challenge) switch
+                {
+                    ("verification", "slider") => "YTray 请求你完成登录滑块验证",
+                    ("verification", _) => "YTray 请求你完成网页验证",
+                    ("sign_in", _) => "YTray 请求你完成网站登录",
+                    _ => "YTray 请求你接管浏览器",
+                };
+                Entry["site"] = new Uri(page.Origin).Authority;
             }
         }
 
@@ -89,7 +100,11 @@ namespace YTray.Core.BrowserUse
             {
                 lock (_gate)
                 {
-                    if (_active[scope] == 1) _active.Remove(scope);
+                    if (_active[scope] == 1)
+                    {
+                        _active.Remove(scope);
+                        if (_handoffs.TryGetValue(scope, out var handoff)) handoff.Ready.TrySetResult(true);
+                    }
                     else _active[scope]--;
                 }
             });
@@ -151,7 +166,7 @@ namespace YTray.Core.BrowserUse
             lock (_gate) return action.ReadbackAllowedTick is long allowed && readback.Method == "open" && readback.StartedTick > allowed;
         }
 
-        internal JObject RequestHandoff(BrowserUseSession page, string reason)
+        internal JObject RequestHandoff(BrowserUseSession page, string reason, string? challenge = null)
         {
             lock (_gate)
             {
@@ -159,8 +174,9 @@ namespace YTray.Core.BrowserUse
                 {
                     if (_handoffs.Count >= 32)
                         throw new BrowserUseException("handoff_limit", "Resume an existing browser handoff before starting another.");
-                    handoff = new Handoff(page, reason);
+                    handoff = new Handoff(page, reason, challenge);
                     _handoffs.Add(handoff.Scope, handoff);
+                    if (!_active.ContainsKey(handoff.Scope)) handoff.Ready.TrySetResult(true);
                 }
                 return Describe(handoff);
             }
@@ -171,13 +187,39 @@ namespace YTray.Core.BrowserUse
             lock (_gate) return ReadyHandoff(id).PageId;
         }
 
+        internal JObject? FindHandoff(string id)
+        {
+            lock (_gate)
+            {
+                var handoff = _handoffs.Values.FirstOrDefault(item => item.Id == id);
+                return handoff == null ? null : Describe(handoff);
+            }
+        }
+
+        internal (Task Ready, Task Resumed)? GetHandoffSignals(string id)
+        {
+            lock (_gate)
+            {
+                var handoff = _handoffs.Values.FirstOrDefault(item => item.Id == id);
+                if (handoff != null) return (handoff.Ready.Task, handoff.Resumed.Task);
+                return _resumed.Any(item => item.Id == id) ? (Task.CompletedTask, Task.CompletedTask) : null;
+            }
+        }
+
         internal void Resume(string id, IEnumerable<BrowserUseSession> sessions)
         {
             lock (_gate)
             {
+                if (_resumed.Any(item => item.Id == id)) return;
                 var handoff = ReadyHandoff(id);
-                foreach (var page in sessions)
-                    if (page.WorkflowScope == handoff.Scope) page.InvalidateCapture();
+                var pages = sessions.Where(page => page.WorkflowScope == handoff.Scope && page.IsConnected).ToArray();
+                if (!pages.Any(page => page.Id == handoff.PageId))
+                {
+                    _handoffs.Remove(handoff.Scope);
+                    throw new BrowserUseException("handoff_page_unavailable",
+                        "The original tab is no longer connected. Ask the user to select the tab again.", handoffId: id);
+                }
+                foreach (var page in pages) page.InvalidateCapture();
                 _handoffs.Remove(handoff.Scope);
                 _resumed.Enqueue((handoff.Id, handoff.PageId));
                 if (_resumed.Count > 32) _resumed.Dequeue();

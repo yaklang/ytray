@@ -9,6 +9,8 @@ namespace YTray.Core.BrowserUse
 {
     internal static class BrowserUseTools
     {
+        internal const string HandoffInstructions = "Use the client's structured questions when the requested site, account or record is materially ambiguous. Before an external send, purchase, deletion or permission change that the user has not explicitly authorized, name the target and effect and wait for confirmation. Recognized verification pauses browser actions and prompts the user automatically. Use browser_request_handoff for other human steps. If requires_user_action is true and elicitation_sent is absent, relay user_message through your client's interactive user prompt. Keep the task paused when the user postpones or dismisses the prompt. After state=resumed, observe the same page_id and verify the required state before continuing. Do not repeat a login submission after a handoff.";
+
         private const string Prefix = "browser_";
         private const string PageIdPattern = @"p(?:[0-9a-f]{8}-)?[1-9][0-9]{0,18}";
         private static readonly Regex PageId = new Regex("^" + PageIdPattern + "$", RegexOptions.CultureInvariant);
@@ -104,10 +106,7 @@ namespace YTray.Core.BrowserUse
             {
                 ["selection_id"] = String("Selection ID the user attached to the conversation."),
             }, true, "selection_id"),
-            Define("request_handoff", "Pause this task's tab group, or this page if ungrouped. Use for login, verification or manual steps. Wait for the user to resume in Memfit, then inspect the page again.", new JObject(Page)
-            {
-                ["reason"] = new JObject { ["type"] = "string", ["enum"] = new JArray("sign_in", "verification", "manual") },
-            }, false, "page_id", "reason"),
+            DefineHandoff(),
             Define("wait_handoff", "Wait up to twenty seconds for the user to resume a handoff in Memfit. Wait again while it is pending. Observe a fresh page when status is resumed.", new JObject
             {
                 ["handoff_id"] = String("ID returned by browser_request_handoff."),
@@ -129,6 +128,18 @@ namespace YTray.Core.BrowserUse
             },
             ["annotations"] = new JObject { ["readOnlyHint"] = readOnly, ["openWorldHint"] = true },
         };
+
+        internal static bool AllowsHandoffPrompt(string? name) => name is "browser_request_handoff" or "browser_open"
+            or "browser_observe" or "browser_observe_selection" or "browser_click" or "browser_type" or "browser_scroll";
+
+        private static JObject DefineHandoff()
+        {
+            return Define("request_handoff", "Pause this task for the user to complete login, verification or a manual step in the browser. Use reason=verification for a slider. YTray presents a confirmation through MCP Elicitation when the client supports it. " + HandoffInstructions, new JObject(Page)
+            {
+                ["reason"] = new JObject { ["type"] = "string", ["enum"] = new JArray("sign_in", "verification", "manual") },
+                ["challenge"] = new JObject { ["type"] = "string", ["enum"] = new JArray("slider"), ["description"] = "Set when the verification visibly requires a slider." },
+            }, false, "page_id", "reason");
+        }
 
         private static JObject DefineScroll()
         {
@@ -244,6 +255,9 @@ namespace YTray.Core.BrowserUse
             {
                 if (arguments["reason"]?.Type != JTokenType.String || (string?)arguments["reason"] is not ("sign_in" or "verification" or "manual"))
                     throw new BrowserUseException("invalid_arguments", "Choose sign_in, verification or manual for the handoff reason.");
+                if (arguments["challenge"] is JToken challenge && (challenge.Type != JTokenType.String
+                    || (string?)challenge != "slider" || (string?)arguments["reason"] != "verification"))
+                    throw new BrowserUseException("invalid_arguments", "Use challenge=slider only with reason=verification.");
                 return ("request_handoff", arguments);
             }
             if (name == Prefix + "observe" && arguments["frame_id"] is JToken frame
@@ -303,6 +317,18 @@ namespace YTray.Core.BrowserUse
                 return false;
             return path.Length is > 0 and <= 512 && path[0] == '/' && !path.StartsWith("//", StringComparison.Ordinal)
                 && !path.Any(character => char.IsWhiteSpace(character) || char.IsControl(character) || character is '?' or '#' or '\\');
+        }
+
+        internal static JObject HandoffResult(JObject handoff)
+        {
+            var result = Result(handoff, handoff["code"] != null);
+            if (handoff.Value<string>("user_message") is string message)
+                ((JArray)result["content"]!).Add(new JObject
+                {
+                    ["type"] = "text", ["text"] = message,
+                    ["annotations"] = new JObject { ["audience"] = new JArray("user", "assistant"), ["priority"] = 1 },
+                });
+            return result;
         }
 
         internal static JObject Result(JObject value, bool failed = false)

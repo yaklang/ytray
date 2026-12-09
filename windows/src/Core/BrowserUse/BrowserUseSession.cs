@@ -48,6 +48,7 @@ namespace YTray.Core.BrowserUse
         internal bool SupportsWorkflow { get; }
         internal bool SupportsActionEvidence { get; }
         internal bool SupportsFrameCapture { get; }
+        internal bool SupportsVerificationHandoff { get; }
         internal string WorkflowScope { get; }
         internal long DocumentVersion { get { lock (_gate) return _documentVersion; } }
         private JObject _info;
@@ -67,6 +68,7 @@ namespace YTray.Core.BrowserUse
             SupportsWorkflow = share["workflow"]?.Type == JTokenType.Boolean && share.Value<bool>("workflow");
             SupportsActionEvidence = SupportsWorkflow && share["action_evidence"]?.Type == JTokenType.Boolean && share.Value<bool>("action_evidence");
             SupportsFrameCapture = SupportsActionEvidence && share["frame_capture"]?.Type == JTokenType.Boolean && share.Value<bool>("frame_capture");
+            SupportsVerificationHandoff = SupportsWorkflow && share["verification_handoff"]?.Type == JTokenType.Boolean && share.Value<bool>("verification_handoff");
             var ticket = share["managed_ticket"];
             _managed = ticket != null;
             if (_managed && (ticket?.Type != JTokenType.String || enrollment?.Accepts(instance, (string?)ticket) != true))
@@ -115,6 +117,7 @@ namespace YTray.Core.BrowserUse
             if (SupportsWorkflow) ready["workflow"] = true;
             if (SupportsActionEvidence) ready["action_evidence"] = true;
             if (SupportsFrameCapture) ready["frame_capture"] = true;
+            if (SupportsVerificationHandoff) ready["verification_handoff"] = true;
             await BrowserUseWire.WriteAsync(_pipe, ready, cancellation).ConfigureAwait(false);
             _ready.TrySetResult(true);
         }

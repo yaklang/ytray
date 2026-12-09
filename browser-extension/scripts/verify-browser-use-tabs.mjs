@@ -50,6 +50,7 @@ try {
             queueMicrotask(() => send({
               type: 'ready', version: 1, page_id: key, workflow: true, action_evidence: message.action_evidence === true,
               frame_capture: message.frame_capture === true,
+              verification_handoff: message.verification_handoff === true,
             }));
           }
           if (message.type === 'response') replies.get(message.id)?.(message);
@@ -137,6 +138,29 @@ try {
   assert.equal(await target.locator('#apply').getAttribute('data-clicks'), '1');
   assert.equal(await secondTab.locator('#apply').getAttribute('data-clicks'), null);
   assert.equal(await active(), foregroundId);
+
+  await secondTab.evaluate(() => {
+    const form = document.createElement('section');
+    form.id = 'verification-fixture';
+    const button = document.createElement('button');
+    button.textContent = '登录';
+    const challenge = document.createElement('p');
+    challenge.textContent = '请拖动滑块完成拼图';
+    challenge.hidden = true;
+    button.addEventListener('click', () => setTimeout(() => { challenge.hidden = false; }, 100));
+    form.append(button, challenge);
+    document.querySelector('main').append(form);
+  });
+  const login = await call(second.page_id, 'observe', { capture_id: randomUUID() });
+  assert.equal(login.verification_required, undefined);
+  const guarded = await call(second.page_id, 'click', {
+    capture_id: login.capture_id, node_id: login.nodes.find((node) => node.label === '登录').node_id,
+  });
+  assert.equal(guarded.verification_required, 'slider');
+  assert.equal((await call(second.page_id, 'scroll', { delta_y: 100 })).verification_required, 'slider');
+  assert.equal(await active(), foregroundId);
+  await secondTab.locator('#verification-fixture').evaluate((form) => form.remove());
+  assert.equal((await call(second.page_id, 'check_verification', {})).verification_required, undefined);
 
   const blank = await context.newPage();
   await blank.bringToFront();
