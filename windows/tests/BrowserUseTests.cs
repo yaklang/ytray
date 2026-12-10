@@ -354,7 +354,7 @@ namespace YTray.Tests
         }
 
         [TestMethod]
-        public void BrowserOpenRequiresExactlyOneExplicitTargetAndAnHttpUrl()
+        public void BrowserOpenAcceptsAutomaticOrExplicitSelectionAndRequiresAnHttpUrl()
         {
             var target = Guid.NewGuid().ToString("D");
             const string url = "https://example.test/";
@@ -362,6 +362,8 @@ namespace YTray.Tests
             {
                 ["name"] = "browser_open", ["arguments"] = args,
             });
+            Assert.AreEqual("open", Parse(new JObject { ["url"] = url }).Method);
+            Assert.AreEqual("open", Parse(new JObject { ["url"] = url, ["group_name"] = "Task" }).Method);
             Assert.AreEqual("open", Parse(new JObject { ["url"] = url, ["instance_id"] = target }).Method);
             Assert.AreEqual("open", Parse(new JObject { ["url"] = url, ["runtime_id"] = target, ["use_proxy"] = true }).Method);
             Assert.AreEqual("open", Parse(new JObject { ["url"] = url, ["runtime_id"] = target, ["background"] = true }).Method);
@@ -370,7 +372,9 @@ namespace YTray.Tests
             Assert.AreEqual("Task", background.Arguments.Value<string>("group_name"));
             foreach (var invalid in new[]
             {
-                new JObject { ["url"] = url },
+                new JObject(),
+                new JObject { ["url"] = url, ["group_id"] = target },
+                new JObject { ["url"] = url, ["use_proxy"] = true },
                 new JObject { ["url"] = url, ["instance_id"] = target, ["runtime_id"] = target },
                 new JObject { ["url"] = url, ["instance_id"] = target, ["use_proxy"] = true },
                 new JObject { ["url"] = url, ["instance_id"] = "A" },
