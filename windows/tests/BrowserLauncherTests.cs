@@ -20,6 +20,8 @@ namespace YTray.Tests
     [TestClass]
     public class BrowserLauncherTests
     {
+        private const string BundledExtensionKey = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1bj9d0jEOY87aT9nk4Ov7svZVnrFPD0dJsS39exzqMIJGMkGmqQ7J4TfFLlAV3Ckm9uszkMyw1oKKM/5ejd662B2uTcolHcSzmEVKLTGLvwUylWE6YJWcb3b5G88bzkcQepnNdz3gg3JvMhwPBNMk4qeSAHtX7u6S5zjoX4AyvQg5/qs29zViUTZoPcSEprJidaMilKwGxsJ5VpgtUXCE7JoKgadm/CK4iwJF5yCmKrkCi6xFwrt/qfrLAd6qXae7d5PDztxNyU+KSHX6FUHFfvJx9cmeIjIIJiZ35RHV78oT2beATSrU70uxg6in2JMy0z9SnpoV4euJ4Xyh6f/cwIDAQAB";
+
         [TestMethod]
         public void StoppedAndReplacedLaunchesCannotResumeOldBrowserInitialization()
         {
@@ -564,7 +566,6 @@ namespace YTray.Tests
         [TestMethod]
         public void ToolbarPinsUseChromiumIdsAndPreserveUnrelatedPreferences()
         {
-            const string key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1bj9d0jEOY87aT9nk4Ov7svZVnrFPD0dJsS39exzqMIJGMkGmqQ7J4TfFLlAV3Ckm9uszkMyw1oKKM/5ejd662B2uTcolHcSzmEVKLTGLvwUylWE6YJWcb3b5G88bzkcQepnNdz3gg3JvMhwPBNMk4qeSAHtX7u6S5zjoX4AyvQg5/qs29zViUTZoPcSEprJidaMilKwGxsJ5VpgtUXCE7JoKgadm/CK4iwJF5yCmKrkCi6xFwrt/qfrLAd6qXae7d5PDztxNyU+KSHX6FUHFfvJx9cmeIjIIJiZ35RHV78oT2beATSrU70uxg6in2JMy0z9SnpoV4euJ4Xyh6f/cwIDAQAB";
             var root = Path.Combine(Path.GetTempPath(), "YTrayPinTests", Guid.NewGuid().ToString("N"));
             var extension = Path.Combine(root, "extension");
             var profile = Path.Combine(root, "profile");
@@ -574,7 +575,7 @@ namespace YTray.Tests
                 Directory.CreateDirectory(extension);
                 Directory.CreateDirectory(Path.GetDirectoryName(preferences));
                 File.WriteAllText(Path.Combine(extension, "manifest.json"),
-                    $"{{\"name\":\"Pinned\",\"version\":\"1\",\"manifest_version\":3,\"key\":\"{key}\"}}");
+                    $"{{\"name\":\"Pinned\",\"version\":\"1\",\"manifest_version\":3,\"key\":\"{BundledExtensionKey}\"}}");
                 File.WriteAllText(preferences,
                     "{\"browser\":{\"check_default_browser\":false},\"extensions\":{\"pinned_extensions\":[\"unrelated\"]}}");
                 var plugin = new BrowserPlugin { Path = extension, PinToToolbar = true };
@@ -597,6 +598,40 @@ namespace YTray.Tests
             finally
             {
                 if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [TestMethod]
+        public void ManagedBrowserPreservesConfiguredFeaturesWhenEnablingBackgroundPreviews()
+        {
+            var extension = Path.Combine(Path.GetTempPath(), "ytray-preview-flags-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(extension);
+            try
+            {
+                File.WriteAllText(Path.Combine(extension, "manifest.json"), new JObject
+                {
+                    ["key"] = BundledExtensionKey,
+                }.ToString());
+                var plugins = new List<BrowserPlugin> { new BrowserPlugin { Name = ExtensionInstaller.ExtensionName, Path = extension } };
+                var settings = new LaunchSettings { AdditionalFlags = "--enable-features=ExistingFeature<Trial\n--disable-features=OtherFeature" };
+                var instanceId = Guid.NewGuid();
+                List<string> Arguments(LaunchMode mode) => BrowserLauncher.BuildArguments(mode, settings, "/tmp/profile", 9667,
+                    plugins, BrowserKind.ChromeForTesting, managedInstanceId: instanceId, deferExtensionStartup: true);
+
+                var args = Arguments(LaunchMode.Quick);
+                Assert.AreEqual("--enable-features=ExistingFeature<Trial,CDPScreenshotNewSurface",
+                    args.Single(argument => argument.StartsWith("--enable-features=", StringComparison.Ordinal)));
+                Assert.IsTrue(args.Contains("--disable-features=OtherFeature"));
+                Assert.IsFalse(Arguments(LaunchMode.Isolated).Any(argument => argument.Contains("CDPScreenshotNewSurface")));
+
+                const string configured = "--enable-features=CDPScreenshotNewSurface<PreviewTrial";
+                settings.AdditionalFlags = configured;
+                Assert.AreEqual(configured, Arguments(LaunchMode.Quick)
+                    .Single(argument => argument.StartsWith("--enable-features=", StringComparison.Ordinal)));
+            }
+            finally
+            {
+                Directory.Delete(extension, true);
             }
         }
 
