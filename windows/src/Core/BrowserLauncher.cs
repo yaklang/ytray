@@ -126,18 +126,21 @@ namespace YTray.Core
             // Chromium can retain a stale native occlusion result after YTray moves
             // a managed window to the foreground. Browser Use confirms foreground
             // and tab selection separately for profiles it creates.
-            const string option = "--disable-features=";
-            const string occlusion = "CalculateNativeWinOcclusion";
             var lines = flags.Split('\n').Select(line => line.Trim()).Where(line => line.Length != 0).ToList();
-            var index = lines.FindLastIndex(line => line.StartsWith(option, StringComparison.Ordinal));
-            if (index < 0) lines.Add(option + occlusion);
+            AddChromiumFeature(lines, "--disable-features=", "CalculateNativeWinOcclusion");
+            return string.Join("\n", lines);
+        }
+
+        private static void AddChromiumFeature(List<string> arguments, string option, string feature)
+        {
+            var index = arguments.FindLastIndex(argument => argument.StartsWith(option, StringComparison.Ordinal));
+            if (index < 0) arguments.Add(option + feature);
             else
             {
-                var disabled = lines[index].Substring(option.Length).Split(',');
-                if (!disabled.Contains(occlusion, StringComparer.Ordinal))
-                    lines[index] = option + string.Join(",", disabled.Append(occlusion).Where(feature => feature.Length != 0));
+                var features = arguments[index].Substring(option.Length).Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+                if (!features.Any(value => value.Split('<', ':')[0] == feature))
+                    arguments[index] = option + string.Join(",", features.Append(feature));
             }
-            return string.Join("\n", lines);
         }
 
         public static List<string> BuildArguments(LaunchMode mode, LaunchSettings settings,
@@ -230,16 +233,22 @@ namespace YTray.Core
             var target = (settings.HomeURL ?? "").Trim();
             if (string.IsNullOrEmpty(target) || (!target.StartsWith("chrome://") && !Uri.IsWellFormedUriString(target, UriKind.Absolute)))
                 throw new YTrayException(YTrayError.InvalidURL, target);
+            var managedExtensionId = plugins
+                .Where(plugin => plugin.Enabled && plugin.Name == ExtensionInstaller.ExtensionName)
+                .Select(ExtensionInstaller.ChromiumExtensionId)
+                .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
+            if (mode != LaunchMode.Isolated && managedInstanceId.HasValue
+                && "chrome-extension://" + managedExtensionId + "/" == BrowserUse.BrowserUseNativeHost.AllowedOrigin)
+            {
+                // Chromium's legacy screenshot path can stall waiting for a hidden tab.
+                AddChromiumFeature(arguments, "--enable-features=", "CDPScreenshotNewSurface");
+            }
             if (deferExtensionStartup)
             {
                 if (restoreLastSession) arguments.Add("--restore-last-session");
                 arguments.Add("about:blank");
                 return arguments;
             }
-            var managedExtensionId = plugins
-                .Where(plugin => plugin.Enabled && plugin.Name == ExtensionInstaller.ExtensionName)
-                .Select(ExtensionInstaller.ChromiumExtensionId)
-                .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
             var managedExtensionLoaded = mode != LaunchMode.Isolated && managedInstanceId.HasValue
                 && !string.IsNullOrWhiteSpace(instanceBadge) && managedExtensionId != null;
             if (restoreLastSession)

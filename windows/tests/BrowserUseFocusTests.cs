@@ -32,7 +32,10 @@ namespace YTray.Tests
             RunScenarioAsync(useEnvironment: false, preview: false, automatic: true);
 
         [TestMethod]
-        public Task BackgroundPreviewAfterVerificationDoesNotActivateItsWindow() => RunScenarioAsync(useEnvironment: false, preview: true);
+        [DataRow(false)]
+        [DataRow(true)]
+        public Task BackgroundPreviewAfterVerificationDoesNotActivateItsWindow(bool useEnvironment) =>
+            RunScenarioAsync(useEnvironment, preview: true);
 
         [TestMethod]
         public Task EmbeddedSubmissionVerifiesAndRecoversWithoutReplaying() => RunScenarioAsync(useEnvironment: false, preview: false, embedded: true);
@@ -104,7 +107,15 @@ namespace YTray.Tests
                 <output id="optimistic"></output>
                 <label>Native note <input oninput="if (event.isTrusted) document.getElementById('trusted').textContent = this.value"></label>
                 <output id="trusted"></output>
-                <div id="zone"></div><script>document.querySelector('#zone').textContent = Intl.DateTimeFormat().resolvedOptions().timeZone;</script>
+                <div id="zone"></div><div id="visible">Visible events 0</div>
+                <script>
+                    document.querySelector('#zone').textContent = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                    if (location.search === '?second') document.querySelector('button').style.background = '#2255dd';
+                    let visibleEvents = 0;
+                    document.addEventListener('visibilitychange', () => {
+                        if (!document.hidden) document.querySelector('#visible').textContent = 'Visible events ' + ++visibleEvents;
+                    });
+                </script>
                 """, request =>
                 {
                     if (request.StartsWith("POST /verify/unavailable ", StringComparison.Ordinal))
@@ -190,6 +201,7 @@ namespace YTray.Tests
                     ["instance_id"] = instance.Id, ["url"] = origin.DirectURL + "?second", ["group_id"] = first["group_id"]!.DeepClone(),
                 });
                 Assert.AreEqual((string?)first["group_id"], (string?)second["group_id"]);
+                Assert.IsFalse(second.Value<bool>("created_instance"));
                 var pageNumber = 0;
                 foreach (var page in new[] { first, second })
                 {
@@ -213,7 +225,7 @@ namespace YTray.Tests
                         Assert.IsFalse((await Call("browser_type", type)).Value<bool>("feedback_visible"));
                         var click = await Call("browser_click", Node("Save"));
                         Assert.IsFalse(click.Value<bool>("feedback_visible"));
-                        if (i == 0 && pageNumber == 1)
+                        if (i == 0 && (pageNumber == 1 || checkPreview))
                         {
                             var actionId = click.Value<string>("action_id")!;
                             var verified = await Call("browser_verify_action", new JObject
@@ -235,17 +247,36 @@ namespace YTray.Tests
                                 var x = (int)((bounds.Value<double>("x") + bounds.Value<double>("width") / 4) * bitmap.Width);
                                 var y = (int)((bounds.Value<double>("y") + bounds.Value<double>("height") / 2) * bitmap.Height);
                                 var pixel = bitmap.GetPixel(x, y);
-                                Assert.IsTrue(pixel.R > 180 && pixel.G < 115 && pixel.B < 130,
-                                    $"The outline does not track the Save button at ({x}, {y}): {pixel}");
-                                await Task.Delay(400);
-                                Assert.IsFalse(foregroundProcesses.Contains(instance.ProcessID), "The preview unexpectedly activated the browser");
-                                return;
+                                var matchesTarget = pageNumber == 1
+                                    ? pixel.R > 180 && pixel.G < 115 && pixel.B < 130
+                                    : pixel.B > 150 && pixel.R < 100 && pixel.G < 130;
+                                Assert.IsTrue(matchesTarget, $"Preview {pageNumber} does not show its Save button at ({x}, {y}): {pixel}");
+
+                                // Moving the button beyond the viewport makes the old preview unavailable.
+                                await Call("browser_scroll", new JObject { ["page_id"] = pageId, ["delta_y"] = 2500 });
+                                var unavailable = await Assert.ThrowsExactlyAsync<BrowserUseException>(
+                                    () => server.PreviewActionAsync(actionId, CancellationToken.None));
+                                Assert.AreEqual("preview_stale", unavailable.Code);
+                                receipt = ((JArray)server.GetWorkflow()["activities"]!).Single(item => item.Value<string>("id") == actionId);
+                                Assert.AreEqual("verified", receipt.Value<string>("state"));
+
+                                state = await Observe();
+                                Assert.AreEqual("hidden", (string?)state["visibility"]);
+                                StringAssert.Contains((string)state["text"]!, "Visible events 0");
+                                StringAssert.Contains((string)state["text"]!, "Saved " + note);
+                                break;
                             }
                         }
                         await Call("browser_scroll", new JObject { ["page_id"] = pageId, ["delta_y"] = 75 });
                         state = await Observe();
                         StringAssert.Contains((string)state["text"]!, "Saved " + note);
                     }
+                }
+                if (checkPreview)
+                {
+                    await Task.Delay(400);
+                    Assert.IsFalse(foregroundProcesses.Contains(instance.ProcessID), "The preview unexpectedly activated the browser");
+                    return;
                 }
                 var source = new JObject { ["page_id"] = first["page_id"]!.DeepClone() };
                 var current = await Call("browser_observe", source);

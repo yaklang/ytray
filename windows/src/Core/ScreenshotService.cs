@@ -205,7 +205,7 @@ namespace YTray.Core
             }
             catch (Exception error) when (error is IOException or DevToolsCommandException or OperationCanceledException or System.Net.WebSockets.WebSocketException)
             {
-                throw new BrowserUse.BrowserUseException("preview_unavailable", "目标标签页当前无法生成预览。", inner: error);
+                throw new BrowserUse.BrowserUseException("preview_unavailable", "目标标签页当前无法生成预览。仍可查看操作回执。", inner: error);
             }
         }
 
