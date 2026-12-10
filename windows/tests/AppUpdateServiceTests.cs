@@ -109,9 +109,11 @@ namespace YTray.Tests
         }
 
         [TestMethod]
-        public async Task CurrentReleaseKeepsItsNotesForTheVersionPopover()
+        public async Task StableReleaseKeepsItsNotesForTheVersionPopover()
         {
-            var version = YTrayBuildInfo.Version;
+            var currentVersion = YTrayBuildInfo.Version;
+            var version = currentVersion.Split('-')[0];
+            var isUpdateAvailable = version != currentVersion;
             var architecture = Environment.Is64BitProcess ? "amd64" : "386";
             var filename = $"YTray-{version}-windows-{architecture}-setup.exe";
             var notesUrl = $"https://github.com/yaklang/ytray/releases/tag/v{version}";
@@ -128,8 +130,8 @@ namespace YTray.Tests
             {
                 await service.CheckAsync();
 
-                Assert.AreEqual(AppUpdatePhase.UpToDate, service.Phase);
-                Assert.IsFalse(service.IsUpdateAvailable);
+                Assert.AreEqual(isUpdateAvailable ? AppUpdatePhase.Available : AppUpdatePhase.UpToDate, service.Phase);
+                Assert.AreEqual(isUpdateAvailable, service.IsUpdateAvailable);
                 Assert.AreEqual("本版本说明", service.ReleaseNotesText);
                 Assert.AreEqual(notesUrl, service.ReleaseNotesUrl);
             }

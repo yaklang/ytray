@@ -238,6 +238,7 @@ jobs:
   prepare:
     name: Prepare signed update feeds
     needs: [version, macos, windows]
+    if: ${{ !contains(needs.version.outputs.version, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
