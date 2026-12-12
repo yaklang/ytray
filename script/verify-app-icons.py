@@ -167,8 +167,8 @@ def main() -> int:
     require_text(brand_component, 'vector: "/brand/ytray-vector.svg"')
     require_text(brand_component, 'flat: "/brand/ytray-flat.png"')
     require_text(brand_component, 'material: "/icon.png"')
-    require_text(ROOT / "site/src/app/manifest.ts", "/ytray/icons/icon-192.png")
-    require_text(ROOT / "site/src/app/manifest.ts", "/ytray/icons/icon-512.png")
+    require_text(SITE_APP / "manifest.ts", 'src: "/icons/icon-192.png"')
+    require_text(SITE_APP / "manifest.ts", 'src: "/icons/icon-512.png"')
 
     showcase_source = ROOT / "docs/images/v0.1.2"
     showcase_output = ROOT / "docs/images/v0.1.4"
