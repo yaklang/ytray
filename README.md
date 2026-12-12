@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://yaklang.io/ytray/">官方网站</a> ·
+  <a href="https://ytray.yaklang.com/">官方网站</a> ·
   <a href="https://github.com/yaklang/ytray/releases/latest">下载最新版</a> ·
   <a href="https://aliyun-oss.yaklang.com/ytray/latest.json">发布清单</a>
 </p>

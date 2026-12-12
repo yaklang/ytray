@@ -3,7 +3,7 @@ import { siteConfig } from "@/lib/site";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  metadataBase: new URL("https://yaklang.io"),
+  metadataBase: new URL(siteConfig.url),
   title: {
     default: siteConfig.title,
     template: "%s · YTray",
@@ -33,19 +33,19 @@ export const metadata: Metadata = {
   category: "Developer Tools",
   referrer: "origin-when-cross-origin",
   alternates: {
-    canonical: "/ytray/",
-    languages: { "zh-CN": "/ytray/" },
+    canonical: "/",
+    languages: { "zh-CN": "/" },
   },
   openGraph: {
     type: "website",
     locale: "zh_CN",
-    url: "/ytray/",
+    url: "/",
     siteName: "YTray",
     title: siteConfig.title,
     description: siteConfig.description,
     images: [
       {
-        url: "/ytray/assets/ytray-tab-quick.png",
+        url: "/assets/ytray-tab-quick.png",
         width: 1080,
         height: 748,
         alt: "YTray 为测试与研发提供浏览器身份隔离、代理与自定义启动",
@@ -56,7 +56,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: siteConfig.title,
     description: siteConfig.description,
-    images: ["/ytray/assets/ytray-tab-quick.png"],
+    images: ["/assets/ytray-tab-quick.png"],
   },
   robots: {
     index: true,
@@ -69,14 +69,14 @@ export const metadata: Metadata = {
       "max-video-preview": -1,
     },
   },
-  manifest: "/ytray/manifest.webmanifest",
+  manifest: "/manifest.webmanifest",
   icons: {
     icon: [
-      { url: "/ytray/favicon.ico", sizes: "any", type: "image/x-icon" },
-      { url: "/ytray/icon.png", sizes: "1024x1024", type: "image/png" },
+      { url: "/favicon.ico", sizes: "any", type: "image/x-icon" },
+      { url: "/icon.png", sizes: "1024x1024", type: "image/png" },
     ],
-    shortcut: "/ytray/favicon.ico",
-    apple: [{ url: "/ytray/apple-icon.png", sizes: "180x180", type: "image/png" }],
+    shortcut: "/favicon.ico",
+    apple: [{ url: "/apple-icon.png", sizes: "180x180", type: "image/png" }],
   },
 };
 

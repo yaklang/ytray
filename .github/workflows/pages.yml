@@ -55,9 +55,6 @@ jobs:
           test "$asset_count" -ge 19
       - name: Build static Next.js website
         working-directory: site
-        env:
-          YTRAY_BASE_PATH: /ytray
-          NEXT_PUBLIC_BASE_PATH: /ytray
         run: npm run build
       - name: Stamp immutable Pages artifact
         shell: bash

@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { BrandMark } from "@/components/site/brand-mark";
 
 export default function NotFound() {
@@ -8,7 +9,7 @@ export default function NotFound() {
         <p className="eyebrow">404</p>
         <h1 className="display-l mt-5">这个实例不存在。</h1>
         <p className="mt-7 text-[19px] leading-8 text-ink-muted">页面可能已经移动，或者链接少了一段路径。</p>
-        <a className="action-link mt-8" href="/ytray/">返回 YTray 首页 <span aria-hidden="true">›</span></a>
+        <Link className="action-link mt-8" href="/">返回 YTray 首页 <span aria-hidden="true">›</span></Link>
       </div>
     </main>
   );
