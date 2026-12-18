@@ -71,6 +71,13 @@ final class BrowserUseTests: XCTestCase {
         try BrowserEngineNativeHost.writeFrame(["channel": b, "type": "response", "id": id, "result": reply], to: socket)
         let result = try await read.value
         XCTAssertEqual(result["text"] as? String, "right")
+
+        // A full shutdown closes the stream directly. Sending a per-page
+        // "closed" here can race a native peer that has already exited.
+        browser.close()
+        XCTAssertFalse(browser.connected(instance))
+        let trailing = try await Task.detached { try socket.read(upToCount: 1) }.value
+        XCTAssertTrue(trailing?.isEmpty ?? true)
     }
 
     func testCancelOnlyTargetsThePendingWaitAndKeepsThePageConnected() async throws {

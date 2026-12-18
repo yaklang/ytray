@@ -51,6 +51,7 @@ interface InterruptedPage {
   document: PageDocument;
   group?: BrowserUseGroup;
   channel: string;
+  resuming?: boolean;
 }
 const interrupted = new Map<number, InterruptedPage>();
 let channels: PageChannels | undefined;
@@ -877,7 +878,10 @@ async function connectManagedTabs(): Promise<void> {
   if (instancePort && !instanceReady) return;
   if (instanceReady) {
     for (const [tabId, prior] of interrupted) {
-      if (sharedPages.has(tabId)) continue;
+      // Reserve this grant before the first await. Overlapping tab events
+      // must not treat an in-flight restore as a rejected second attempt.
+      if (prior.resuming || sharedPages.has(tabId)) continue;
+      prior.resuming = true;
       try {
         const tab = await browser.tabs.get(tabId);
         if (managed !== managedBrowser || interrupted.get(tabId) !== prior) continue;

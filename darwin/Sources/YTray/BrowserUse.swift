@@ -232,7 +232,9 @@ final class BrowserUse {
     }
 
     func close() {
-        for peer in Array(peers.values) { disconnect(peer) }
+        // The physical owner tears down all its channels. Closing children
+        // first would emit per-page notifications on a dying socket.
+        for peer in Array(peers.values) where peer.channel == nil { disconnect(peer) }
         resumable.removeAll()
         receipts.removeAll()
         finished.removeAll()

@@ -915,7 +915,22 @@ try {
     assert.equal(await worker.evaluate((id) => globalThis.browserUseFixture.ports.has(id), first.page_id), false);
     await observe(embedded.page_id);
     const previous = await hello(embedded.page_id);
-    await worker.evaluate(() => globalThis.browserUseFixture.interrupt());
+    await worker.evaluate((tabId) => {
+      const fixture = globalThis.browserUseFixture;
+      const original = chrome.webNavigation.getFrame.bind(chrome.webNavigation);
+      // Fire unrelated tab events while the old document is being checked.
+      // A second restore would collide with the first and revoke its grant.
+      fixture.resumeChecks = 0;
+      chrome.webNavigation.getFrame = async (target) => {
+        const frame = await original(target);
+        if (target.tabId === tabId && target.frameId === 0 && ++fixture.resumeChecks === 1) {
+          await chrome.tabs.create({ active: false, url: 'about:blank' });
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        return frame;
+      };
+      fixture.interrupt();
+    }, tab.id);
     await secondTab.evaluate(() => history.pushState({}, '', '?changed-during-disconnect'));
     const restored = await worker.evaluate(async (channel) => {
       const { ports, hellos } = globalThis.browserUseFixture;
@@ -925,6 +940,7 @@ try {
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }, previous.channel);
+    assert.equal(await worker.evaluate(() => globalThis.browserUseFixture.resumeChecks), 1);
     assert(restored);
     assert.notEqual(restored[0], embedded.page_id);
     assert.notEqual(restored[1].channel, previous.channel);
