@@ -18,7 +18,7 @@ namespace YTray.Native
         // kept in this worker; the host can terminate the worker on a timeout.
         private static Task<Bitmap?>? _pending;
         internal static JObject Read(WindowsControlTarget? target, Rectangle bounds, int maximum, bool preferScreen,
-            WaitHandle? cancellation, Action<string> stage)
+            WaitHandle? cancellation, Action<string> stage, Rectangle? crop = null)
         {
             if (target?.IsCaptureRestricted == true) return Unavailable("目标窗口禁止截图。");
             if (target != null && WindowsApplicationControl.IsMinimized(target.Handle))
@@ -26,23 +26,47 @@ namespace YTray.Native
             var owned = target?.IsOwned == true;
             using var image = Capture(target, bounds, owned || !preferScreen, !owned, cancellation, stage, out var source);
             if (image == null) return Unavailable();
+            return Format(image, maximum, source, crop);
+        }
+
+        internal static JObject Format(Bitmap image, int maximum, string source, Rectangle? crop)
+        {
             var scale = Math.Min(1.0, maximum / (double)Math.Max(image.Width, image.Height));
             var size = new Size(Math.Max(1, (int)Math.Round(image.Width * scale)), Math.Max(1, (int)Math.Round(image.Height * scale)));
-            using var resized = Resize(image, size);
-            using var output = new MemoryStream(); resized.Save(output, ImageFormat.Png);
-            return new JObject { ["screenshot_width"] = size.Width, ["screenshot_height"] = size.Height, ["screenshot_frame_valid"] = true,
-                ["screenshot_source"] = source, ["image"] = new JObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = Convert.ToBase64String(output.ToArray()) } };
+            // Unscaled DXGI frames already use our canonical verification format.
+            using var scaled = image.Size == size && image.PixelFormat == PixelFormat.Format24bppRgb ? null : Resize(image, size);
+            var resized = scaled ?? image;
+            // Keep the full PNG for the same click/drag verification as an
+            // uncropped read. Only the requested area leaves this worker.
+            var result = new JObject { ["screenshot_width"] = size.Width, ["screenshot_height"] = size.Height, ["screenshot_frame_valid"] = true,
+                ["screenshot_source"] = source, ["image"] = Encode(resized) };
+            if (crop is Rectangle area) {
+                using var part = resized.Clone(area, resized.PixelFormat);
+                result["image_crop"] = new JObject { ["x"] = area.X, ["y"] = area.Y, ["width"] = area.Width, ["height"] = area.Height };
+                result["_cropped_image"] = Encode(part);
+            }
+            return result;
+        }
+
+        internal static JObject Encode(Bitmap bitmap)
+        {
+            using var output = new MemoryStream();
+            bitmap.Save(output, ImageFormat.Png);
+            return new JObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = Convert.ToBase64String(output.GetBuffer(), 0, checked((int)output.Length)) };
         }
 
         internal static Bitmap? Refresh(WindowsControlTarget target, Rectangle bounds, Size size, string source, WaitHandle? cancellation)
         {
-            if (target.IsCaptureRestricted) return null;
-            using var image = Capture(target, bounds, source == "window_render", source == "screen" && !target.IsOwned, cancellation, null, out _);
-            return image == null ? null : Resize(image, size);
+            if (target.IsCaptureRestricted || source == "dxgi_screen" && !WindowUpdates.Eligible(target)) return null;
+            // Verification always reads current pixels, even after an unchanged update.
+            using var image = Capture(target, bounds, source == "window_render", (source == "screen" || source == "dxgi_screen") && !target.IsOwned,
+                cancellation, null, out _, clientOnly: source == "dxgi_screen");
+            if (image == null || source == "dxgi_screen" && !WindowUpdates.Eligible(target)) return null;
+            return Resize(image, size);
         }
 
         private static Bitmap? Capture(WindowsControlTarget? target, Rectangle bounds, bool renderWindow, bool copyScreen,
-            WaitHandle? cancellation, Action<string>? stage, out string source)
+            WaitHandle? cancellation, Action<string>? stage, out string source, bool clientOnly = false)
         {
             source = "";
             if (target != null && renderWindow) {
@@ -61,6 +85,7 @@ namespace YTray.Native
             if (!copyScreen || target != null && !CanReadScreen(target)) return null;
             var frame = bounds;
             if (target != null) {
+                if (clientOnly) frame.Intersect(ClientBounds(target.Handle, bounds));
                 var visible = WindowsControlTarget.VisibleBounds(target.Handle);
                 frame.Intersect(Rectangle.FromLTRB(visible.Left, visible.Top, visible.Right, visible.Bottom));
                 frame.Intersect(System.Windows.Forms.SystemInformation.VirtualScreen);
@@ -70,10 +95,7 @@ namespace YTray.Native
             stage?.Invoke("capture_screen");
             var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
             try {
-                using (var graphics = Graphics.FromImage(image))
-                using (WindowsActionOverlay.HideForCapture(frame)) {
-                    graphics.CopyFromScreen(frame.Left, frame.Top, frame.Left - bounds.Left, frame.Top - bounds.Top, frame.Size, CopyPixelOperation.SourceCopy);
-                }
+                CopyArea(image, bounds, frame);
                 if (target != null) {
                     target.Revalidate(requireGeometry: true);
                     if (!CanReadScreen(target)) { image.Dispose(); return null; }
@@ -81,6 +103,13 @@ namespace YTray.Native
                 source = "screen";
                 return image;
             } catch { image.Dispose(); throw; }
+        }
+
+        internal static void CopyArea(Bitmap image, Rectangle bounds, Rectangle frame)
+        {
+            using var graphics = Graphics.FromImage(image);
+            using var hidden = WindowsActionOverlay.HideForCapture(frame);
+            graphics.CopyFromScreen(frame.Left, frame.Top, frame.Left - bounds.Left, frame.Top - bounds.Top, frame.Size, CopyPixelOperation.SourceCopy);
         }
 
         private static bool CanReadScreen(WindowsControlTarget target) => target.IsDisplayed && !target.IsObscured(IntPtr.Zero);

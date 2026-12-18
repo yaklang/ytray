@@ -171,7 +171,7 @@ namespace YTray.Core.SystemControl
                 && (target == null || operation.Target is WindowsControlTarget observed
                     && observed.Pid == target.Pid && observed.Created == target.Created)) {
                 task.Observe((string?)structured["state_id"]);
-            } else if (!failed && operation.Tool == "list_windows" && string.IsNullOrEmpty((string?)arguments?["app"])
+            } else if (!failed && operation.Tool == "list_windows" && arguments?["pid"] == null && string.IsNullOrEmpty((string?)arguments?["app"])
                 && !checkpoint.Desktop && structured["windows"] is JArray windows
                 && (target == null || !windows.Any(item => item.Value<long>("window_id") == target.Handle.ToInt64()))) {
                 task.Observe(null);

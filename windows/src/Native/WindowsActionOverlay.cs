@@ -84,7 +84,7 @@ namespace YTray.Native
                     IsCurrentOperation = id => Interlocked.Read(ref _announcedOperation) == id
                 };
                 _ = window.Handle;
-                changeHook = SetWinEventHook(0x800c, 0x800e, IntPtr.Zero, changed, 0, 0, 2);
+                changeHook = SetWinEventHook(0x800a, 0x800e, IntPtr.Zero, changed, 0, 0, 2);
                 visibilityHook = SetWinEventHook(0x8001, 0x8003, IntPtr.Zero, changed, 0, 0, 2);
                 lock (_sync) {
                     if (_disposed) return;
@@ -102,6 +102,8 @@ namespace YTray.Native
         }
         internal void WatchWindowChange(WindowsControlTarget target)
         {
+            // A read-only wait can be the first operation on this worker.
+            Post(_ => { });
             var popups = new HashSet<IntPtr>(target.VisibleOwnedHandles());
             lock (_watchSync) {
                 _changed.Reset();
@@ -124,7 +126,8 @@ namespace YTray.Native
                 if (target == null || unchecked((int)(tick - _watchStarted)) < 0) return;
                 if (kind is 0x8001 or 0x8002 or 0x8003) {
                     // A destroyed HWND may have lost its owner by the time WinEvent is delivered.
-                    if (item == 0 && child == 0 && (window == target.Handle || _watchedPopups?.Contains(window) == true || target.Owns(window)))
+                    if (window == target.Handle || GetAncestor(window, 2) == target.Handle ||
+                        item == 0 && child == 0 && (_watchedPopups?.Contains(window) == true || target.Owns(window)))
                         _changed.Set();
                 } else if (window == target.Handle || GetAncestor(window, 2) == target.Handle) _changed.Set();
             }

@@ -38,8 +38,37 @@ namespace YTray.Core.SystemControl
                 ((double?)bounds["y"] ?? 0) + y * height / imageHeight, w * width / imageWidth, h * height / imageHeight);
             return new ControlRegion(screen, new JObject { ["x"] = x, ["y"] = y, ["width"] = w, ["height"] = h }, imageWidth, imageHeight);
         }
+        // The requested rectangle may cut through a pixel. Send all intersected
+        // pixels and bind actions to this exact integer origin.
+        internal System.Drawing.Rectangle PixelBounds {
+            get {
+                var x = ImageBounds.Value<double>("x"); var y = ImageBounds.Value<double>("y");
+                return System.Drawing.Rectangle.FromLTRB((int)x, (int)y,
+                    Math.Min(ImageWidth, (int)Math.Ceiling(x + ImageBounds.Value<double>("width"))),
+                    Math.Min(ImageHeight, (int)Math.Ceiling(y + ImageBounds.Value<double>("height"))));
+            }
+        }
+
+        // The controller checks all endpoints and verification rectangles in the
+        // returned image first. Only the native worker uses whole-window pixels.
+        internal static void TranslateToWindow(JObject crop, JObject args, JObject? compact)
+        {
+            var dx = crop.Value<int>("x"); var dy = crop.Value<int>("y");
+            void Shift(JObject point, string prefix = "") {
+                point[prefix + "x"] = point.Value<double>(prefix + "x") + dx;
+                point[prefix + "y"] = point.Value<double>(prefix + "y") + dy;
+            }
+            Shift(args);
+            if (args["to_x"] != null) Shift(args, "to_");
+            if (compact?["target_region"] is JObject target) Shift(target);
+            if (compact?["verify_regions"] is JArray regions)
+                foreach (JObject area in regions) Shift(area);
+        }
+
         private static bool IsFinite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
         internal bool Includes(JObject element) => TryFrame(element["frame"] as JObject, out var frame) && ScreenBounds.IntersectsWith(frame);
+        internal bool NeedsControlDetails(string role, JObject frame, bool focused) =>
+            focused || role == "Hyperlink" || !TryFrame(frame, out var bounds) || ScreenBounds.IntersectsWith(bounds);
         internal static bool TryFrame(JObject? value, out Rect frame)
         {
             frame = Rect.Empty;

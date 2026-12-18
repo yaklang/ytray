@@ -22,8 +22,10 @@ namespace YTray.Native
         private readonly WindowsActionOverlay _feedback;
         private readonly Action<string, JObject>? _notify;
         private readonly Dictionary<long, Dictionary<string, IElement>> _elements = new Dictionary<long, Dictionary<string, IElement>>();
+        private readonly WindowUpdates _updates = new WindowUpdates();
         private readonly WindowsClickVerification _clickVerification = new WindowsClickVerification();
-        private static readonly int[] Properties = { 30001, 30003, 30005, 30008, 30010, 30011, 30019, 30020, 30022, 30024, 30045, 30070, 30079, 30086, 30093 };
+        private static readonly int[] LayoutProperties = { 30001, 30003, 30005, 30008, 30010, 30011, 30022 };
+        private static readonly int[] DetailProperties = { 30019, 30045, 30070, 30079, 30086, 30093 };
         private static readonly (int Property, string Pattern)[] InspectionPatterns = {
             (30031, "Invoke"), (30034, "Scroll"), (30036, "SelectionItem"), (30040, "Text"), (30041, "Toggle"), (30043, "Value")
         };
@@ -85,6 +87,16 @@ namespace YTray.Native
                 if (target.Owner.ToInt64() != owner) throw WindowsControlTarget.PopupChanged();
                 target.RequireVisibleOwned();
             }
+            if (read && target != null && (int?)args["_wait_for_change_ms"] is int delay && delay > 0) {
+                // WinEvents are a hint only. Recheck the target before querying UIA,
+                // including on timeout or if a provider emits no events.
+                _feedback.WatchWindowChange(target);
+                try { _feedback.WaitForWindowChange(Math.Min(delay, 300), cancellation); }
+                finally { _feedback.EndWindowWatch(); }
+                ControlCancellation.Check(cancellation);
+                WindowsControlTarget.RequireDesktop();
+                target.Revalidate(requireGeometry: true);
+            }
             if (read) return Read(target, args, cancellation, Stage);
             return Act(method, target, args, cancellation, Stage);
         }
@@ -99,23 +111,30 @@ namespace YTray.Native
                 ["window_bounds"] = new JObject { ["x"] = bounds.Left, ["y"] = bounds.Top, ["width"] = bounds.Width, ["height"] = bounds.Height },
                 ["screenshot_width"] = (int)Math.Round(bounds.Width * scale), ["screenshot_height"] = (int)Math.Round(bounds.Height * scale) };
             ControlCancellation.Check(cancellation);
+            var region = args["_view_region"] is JObject requested
+                ? ControlRegion.Create(state, new JObject { ["region"] = requested }) : null;
             Dictionary<string, IElement>? lookup = null;
             if (target != null && args["include_accessibility_tree"]?.Value<bool>() != false) {
                 stage("read_controls");
-                lookup = ReadTree(target, state, args, bounds, cancellation);
+                lookup = ReadTree(target, state, args, bounds, region, cancellation);
             }
             var compact = args["_compact_observation"]?.Value<bool>() == true;
             var result = compact ? new JObject { ["content"] = new JArray(), ["structuredContent"] = state, ["isError"] = false } : ControlJson.Result(state);
             if (args["include_screenshot"]?.Value<bool>() != false
                 || args.Value<bool>("_capture_if_no_layout") && (string?)state["layout_status"] == "window_only") {
                 ControlCancellation.Check(cancellation);
+                var crop = args.Value<bool>("_crop_screenshot") ? region?.PixelBounds : null;
                 var captureClock = Stopwatch.StartNew();
                 try {
-                    var capture = WindowsNativeCapture.Read(target, bounds, maximum, args.Value<bool>("_prefer_screen_capture"), cancellation, stage);
+                    var capture = (string?)args["_update_state"] is string stateId && target != null && crop.HasValue
+                        ? _updates.Read(target, bounds, maximum, crop.Value, stateId, (string?)args["_since_state"], cancellation, stage) : null;
+                    capture ??= WindowsNativeCapture.Read(target, bounds, maximum, args.Value<bool>("_prefer_screen_capture"), cancellation, stage, crop);
                     if (capture["image"] is JObject image) {
                         if (target != null && compact && args["_inspection"]?.Value<bool>() != true)
                             result["_visual_capture_id"] = _clickVerification.Remember(target, bounds, capture, image);
-                        ((JArray)result["content"]!).Add(image);
+                        if (capture["image_delta"]?["unchanged"]?.Value<bool>() != true)
+                            ((JArray)result["content"]!).Add(crop.HasValue ? capture["_cropped_image"]! : image);
+                        capture.Remove("_cropped_image");
                         capture.Remove("image");
                     }
                     foreach (var property in capture.Properties().ToArray()) state[property.Name] = property.Value;
@@ -130,7 +149,8 @@ namespace YTray.Native
             }
             return result;
         }
-        private Dictionary<string, IElement> ReadTree(WindowsControlTarget target, JObject state, JObject args, Rectangle bounds, WaitHandle? cancellation)
+        private Dictionary<string, IElement> ReadTree(WindowsControlTarget target, JObject state, JObject args, Rectangle bounds,
+            ControlRegion? region, WaitHandle? cancellation)
         {
             var maximum = Math.Max(1, Math.Min(1000, (int?)args["max_elements"] ?? 500));
             var maxDepth = Math.Max(1, Math.Min(25, (int?)args["max_depth"] ?? 22));
@@ -138,62 +158,105 @@ namespace YTray.Native
             var elapsed = Stopwatch.StartNew();
             var sx = state.Value<double>("screenshot_width") / bounds.Width;
             var sy = state.Value<double>("screenshot_height") / bounds.Height;
-            var cache = _automation.CreateCacheRequest(); foreach (var property in Properties) cache.AddProperty(property);
+            var cache = _automation.CreateCacheRequest();
+            foreach (var property in LayoutProperties) cache.AddProperty(property);
+            foreach (var property in DetailProperties) cache.AddProperty(property);
             var inspection = args["_inspection"]?.Value<bool>() == true;
             if (inspection) {
                 cache.AddProperty(30009); // IsKeyboardFocusable
                 foreach (var pattern in InspectionPatterns) cache.AddProperty(pattern.Property);
             }
+            var depthLimited = false;
             (JArray Elements, Dictionary<string, IElement> Lookup, JObject Details) ReadView(IWalker walker, bool rawView)
             {
                 var elements = new JArray();
                 var lookup = new Dictionary<string, IElement>();
                 var details = new JObject();
-                var pending = new Stack<(IElement Element, int Depth, int Parent, bool Web)>();
+                var pending = new Stack<(IElement Element, int Depth, int Parent, bool Web, bool Follow, bool LayoutOnly)>();
+                // Batch direct children only. A subtree request can eagerly walk
+                // hidden or deeply nested UI far beyond our traversal budget.
+                ICache? children = null;
+                ICache? outside = null;
+                if (!rawView && !inspection && maximum >= 100) {
+                    try {
+                        children = cache.Clone();
+                        children.SetTreeScope(2); // TreeScope_Children, default control view.
+                        if (region != null && maximum <= 500 && args.Value<bool>("_compact_observation") && args["query"] == null) {
+                            outside = _automation.CreateCacheRequest();
+                            foreach (var property in LayoutProperties) outside.AddProperty(property);
+                            outside.SetTreeScope(2);
+                        }
+                    } catch (COMException) { children = null; }
+                }
                 try {
-                    pending.Push((_automation.ElementFromHandleBuildCache(target.Handle, cache), 0, -1, false));
+                    pending.Push((_automation.ElementFromHandleBuildCache(target.Handle, cache), 0, -1, false, false, false));
                     while (pending.Count > 0 && elements.Count < maximum && elapsed.ElapsedMilliseconds < timeout) {
                         ControlCancellation.Check(cancellation);
                         var entry = pending.Pop(); var element = entry.Element;
                         try {
-                            if (entry.Depth > 0) {
+                            if (entry.Follow) {
                                 var next = walker.NextSiblingBuildCache(element, cache);
-                                if (next != null) pending.Push((next, entry.Depth, entry.Parent, entry.Web));
+                                if (next != null) pending.Push((next, entry.Depth, entry.Parent, entry.Web, true, false));
                             }
                             var role = Role(Convert.ToInt32(element.Cached(30003)));
                             if (rawView && role == "TitleBar") continue;
+                            // A child may extend beyond its parent. Check its own
+                            // frame and retain link destinations used by deduplication.
+                            var frame = Frame(Rect(element.Cached(30001)));
+                            var layoutOnly = entry.LayoutOnly;
+                            if (layoutOnly && region!.NeedsControlDetails(role, frame, element.Cached(30008) is true)) {
+                                element = element.BuildUpdatedCache(cache);
+                                role = Role(Convert.ToInt32(element.Cached(30003)));
+                                frame = Frame(Rect(element.Cached(30001)));
+                                layoutOnly = false;
+                            }
                             var index = elements.Count; var token = string.Join(".", element.GetRuntimeId());
-                            var password = element.Cached(30019) is bool secret && secret;
                             var row = new JObject { ["element_index"] = index, ["element_token"] = token, ["role"] = role,
                                 ["label"] = Clip(element.Cached(30005) as string ?? "", 2000), ["enabled"] = element.Cached(30010) as bool? ?? true,
                                 ["focused"] = element.Cached(30008) as bool? ?? false, ["offscreen"] = element.Cached(30022) as bool? ?? false,
-                                ["frame"] = Frame(Rect(element.Cached(30001))), ["in_web_content"] = entry.Web || role == "Document" };
+                                ["frame"] = frame, ["in_web_content"] = entry.Web || role == "Document" };
                             if (entry.Parent >= 0) row["parent_index"] = entry.Parent;
-                        if (inspection) {
-                            row["focusable"] = element.Cached(30009) is true;
-                            row["patterns"] = new JArray(InspectionPatterns.Where(pattern => element.Cached(pattern.Property) is true)
-                                .Select(pattern => pattern.Pattern));
-                        }
+                            if (inspection) {
+                                row["focusable"] = element.Cached(30009) is true;
+                                row["patterns"] = new JArray(InspectionPatterns.Where(pattern => element.Cached(pattern.Property) is true)
+                                    .Select(pattern => pattern.Pattern));
+                            }
                             var automationId = element.Cached(30011) as string;
-                            if (role == "CheckBox" && element.Cached(30086) is int toggle) { row["checked"] = toggle == 1; if (toggle == 2) row["indeterminate"] = true; }
-                            if (new[] { "RadioButton", "ListItem", "TabItem", "TreeItem", "DataItem" }.Contains(role) && element.Cached(30079) is bool selected) row["selected"] = selected;
-                            if ((role == "TreeItem" || role == "ComboBox") && element.Cached(30070) is int expanded && expanded != 3) row["expanded"] = expanded == 1 || expanded == 2;
                             if (!string.IsNullOrEmpty(automationId)) {
                                 row["automation_id"] = automationId;
                                 if (string.IsNullOrEmpty((string?)row["label"])) row["label"] = automationId;
                             }
-                            var frame = (JObject)row["frame"]!;
                             row["screenshot_frame"] = new JObject { ["x"] = (frame.Value<double>("x") - bounds.X) * sx, ["y"] = (frame.Value<double>("y") - bounds.Y) * sy,
                                 ["w"] = frame.Value<double>("w") * sx, ["h"] = frame.Value<double>("h") * sy };
-                            if (!password) {
-                                var value = element.Cached(30045) as string;
-                                if (string.IsNullOrEmpty(value)) value = element.Cached(30093) as string;
-                                if (!string.IsNullOrEmpty(value)) row["value"] = Clip(value!, 2000);
-                            }
+                            if (!layoutOnly) AddDetails(element, role, row);
                             elements.Add(row); lookup[token] = element;
+                            if (entry.Depth == maxDepth) depthLimited = true;
                             if (entry.Depth < maxDepth && (!(bool)row["offscreen"]! || maximum > 500)) {
+                                var web = entry.Web || role == "Document";
+                                if (children != null) {
+                                    var previous = pending.Count;
+                                    try {
+                                        // Keep walking outside the region for stable indices,
+                                        // focus matching and action identity, without asking
+                                        // the provider for each off-region value and pattern.
+                                        var light = outside != null && ControlRegion.TryFrame(frame, out var area) && !region!.ScreenBounds.IntersectsWith(area);
+                                        var siblings = element.BuildUpdatedCache(light ? outside! : children).GetCachedChildren();
+                                        if (siblings == null) continue;
+                                        var count = siblings.Length();
+                                        var limit = Math.Min(count, maximum - elements.Count);
+                                        if (limit < count) details["truncated"] = true;
+                                        for (var i = limit - 1; i >= 0; i--) {
+                                            if (i % 32 == 0) ControlCancellation.Check(cancellation);
+                                            pending.Push((siblings.GetElement(i), entry.Depth + 1, index, web, false, light));
+                                        }
+                                        continue;
+                                    } catch (COMException) {
+                                        while (pending.Count > previous) pending.Pop();
+                                        children = null;
+                                    }
+                                }
                                 var child = walker.FirstChildBuildCache(element, cache);
-                                if (child != null) pending.Push((child, entry.Depth + 1, index, entry.Web || role == "Document"));
+                                if (child != null) pending.Push((child, entry.Depth + 1, index, web, true, false));
                             }
                         } catch (COMException) { details["truncated"] = true; }
                     }
@@ -239,10 +302,25 @@ namespace YTray.Native
             if (inspection) state["layout_source"] = usedRawView ? "raw" : "control";
             var elements = view.Elements;
             var query = (string?)args["query"];
+            // The region supplement uses the same control view. Only reuse a
+            // complete, unfiltered read, never a partial, raw or earlier tree.
+            if (args.Value<bool>("_compact_observation") && !usedRawView && !depthLimited
+                && hasLayout && state["truncated"] == null && string.IsNullOrWhiteSpace(query))
+                state["_complete_control_view"] = true;
             state["elements"] = string.IsNullOrWhiteSpace(query) ? elements : new JArray(elements.OfType<JObject>()
                 .Where(element => ((string?)element["label"] ?? "").Contains(query!, StringComparison.OrdinalIgnoreCase)
                     || ((string?)element["value"] ?? "").Contains(query!, StringComparison.OrdinalIgnoreCase)).Select(element => element.DeepClone()));
             return view.Lookup;
+        }
+        private static void AddDetails(IElement element, string role, JObject row)
+        {
+            if (role == "CheckBox" && element.Cached(30086) is int toggle) { row["checked"] = toggle == 1; if (toggle == 2) row["indeterminate"] = true; }
+            if (role is "RadioButton" or "ListItem" or "TabItem" or "TreeItem" or "DataItem" && element.Cached(30079) is bool selected) row["selected"] = selected;
+            if ((role == "TreeItem" || role == "ComboBox") && element.Cached(30070) is int expanded && expanded != 3) row["expanded"] = expanded == 1 || expanded == 2;
+            if (element.Cached(30019) is true) return;
+            var value = element.Cached(30045) as string;
+            if (string.IsNullOrEmpty(value)) value = element.Cached(30093) as string;
+            if (!string.IsNullOrEmpty(value)) row["value"] = Clip(value!, 2000);
         }
         private JObject Act(string method, WindowsControlTarget? target, JObject args, WaitHandle? cancellation, Action<string> stage)
         {
@@ -252,6 +330,7 @@ namespace YTray.Native
             var compact = args["_compact_action"] as JObject;
             var visualCaptureId = (string?)args["_verify_capture_id"];
             var focusBeforeKey = method == "press_key" && args["_focus_before_key"]?.Value<bool>() == true;
+            using var inputGuard = foreground || focusBeforeKey ? new WindowsNativeInput.ForegroundGuard() : null;
             if (!foreground && (target == null || method == "drag" || method == "press_key" && !focusBeforeKey))
                 throw new ControlException("ForegroundRequired", "此操作需要显式指定 delivery_mode 为 foreground。");
             if (method == "drag" && (target == null || target.IsOwned || visualCaptureId == null))
@@ -366,6 +445,7 @@ namespace YTray.Native
                     target.Revalidate(requireGeometry: true);
                     if (foreground) WindowsNativeInput.RequirePointerTarget(window, new NativePoint { X = point.X, Y = point.Y }, includeOwnedWindows: false);
                 }
+                inputGuard?.Check();
                 if (watch) _feedback.WatchWindowChange(target!);
                 switch (method) {
                     case "drag":
@@ -582,7 +662,10 @@ namespace YTray.Native
                 stage(step);
                 CheckFocus();
                 if (replace && text.Length == 0) WindowsNativeInput.Press(window, "backspace", Array.Empty<string>(), true, cancellation);
-                else WindowsNativeInput.Text(window, text, true, cancellation, postCharacters);
+                else WindowsNativeInput.Text(window, text, true, cancellation, postCharacters, () => {
+                    textSent = dispatched = true;
+                    CheckFocus();
+                });
                 textSent = dispatched = true;
                 if (submit) {
                     step = "submit";
@@ -616,7 +699,7 @@ namespace YTray.Native
             }
             return false;
         }
-        public void Dispose() => _feedback.Dispose();
+        public void Dispose() { _updates.Dispose(); _feedback.Dispose(); }
         private Action? FindClickAction(IElement element, WaitHandle? cancellation, bool includeAncestors)
         {
             var walker = _automation.ControlViewWalker();

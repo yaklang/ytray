@@ -145,11 +145,18 @@ namespace YTray.Tests
                 var beforeChange = await Call("get_window_state", new JObject { ["window_id"] = window, ["max_image_dimension"] = 320 });
                 using var oldFrame = ReadImage(beforeChange);
                 var oldPoint = FindColor(oldFrame, Color.FromArgb(32, 133, 92));
+                var cropped = await Call("get_window_state", new JObject {
+                    ["window_id"] = window, ["include_screenshot"] = true, ["max_image_dimension"] = 320, ["crop_screenshot"] = true,
+                    ["region"] = new JObject { ["x"] = oldPoint.X - 24, ["y"] = oldPoint.Y - 16, ["width"] = 48, ["height"] = 32 }
+                });
+                using var patch = ReadImage(cropped);
+                Assert.AreEqual(new Size(48, 32), patch.Size);
+                Assert.AreEqual(oldFrame.GetPixel(oldPoint.X, oldPoint.Y), patch.GetPixel(24, 16));
                 File.WriteAllText(fixtureState + ".change-target", "");
                 await WaitForState(fixtureState, row => row.Value<bool>("targetChanged"));
                 await Task.Delay(TimeSpan.FromSeconds(11));
-                var changed = await Call("click", new JObject { ["window_id"] = window, ["state_id"] = beforeChange["structuredContent"]!["state_id"],
-                    ["x"] = oldPoint.X, ["y"] = oldPoint.Y, ["delivery_mode"] = "foreground" });
+                var changed = await Call("click", new JObject { ["window_id"] = window, ["state_id"] = cropped["structuredContent"]!["state_id"],
+                    ["x"] = 24, ["y"] = 16, ["delivery_mode"] = "foreground" });
                 Assert.IsTrue(changed.Value<bool>("isError"));
                 var error = changed["structuredContent"]?["error"];
                 Assert.AreEqual("ViewChanged", (string?)error?["code"], (string?)changed["content"]?[0]?["text"]);
@@ -161,7 +168,7 @@ namespace YTray.Tests
                 var changedBounds = difference["changed_bounds"]!;
                 Assert.IsTrue(new Rectangle(changedBounds.Value<int>("x"), changedBounds.Value<int>("y"),
                     changedBounds.Value<int>("width"), changedBounds.Value<int>("height")).Contains(oldPoint));
-                Assert.AreNotEqual((string?)beforeChange["structuredContent"]?["state_id"], (string?)changed["structuredContent"]?["state_id"]);
+                Assert.AreNotEqual((string?)cropped["structuredContent"]?["state_id"], (string?)changed["structuredContent"]?["state_id"]);
                 using var newFrame = ReadImage(changed);
                 Assert.AreEqual(oldFrame.Size, newFrame.Size);
                 var newPoint = FindColor(newFrame, Color.FromArgb(163, 59, 52));

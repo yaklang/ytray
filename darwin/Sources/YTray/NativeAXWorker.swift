@@ -54,16 +54,19 @@ final class NativeAXWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.yaklang.ytray.native-ax", qos: .userInitiated)
     private var snapshots: [Target: Snapshot] = [:]
     private var operationGeneration: UUID?
+    private var foregroundInputGuard: DesktopInputGuard?
     init(lease: DesktopSessionLease, onAction: (@Sendable (DesktopActionCue, UUID) -> Void)? = nil) { self.lease = lease; self.onAction = onAction }
     func clear() { queue.async { self.snapshots.removeAll() } }
     @discardableResult
-    func run(_ generation: UUID, _ body: @escaping (NativeAXWorker) throws -> [String: Any]) async throws -> [String: Any] {
+    func run(_ generation: UUID, input: DesktopInputGuard? = nil, _ body: @escaping (NativeAXWorker) throws -> [String: Any]) async throws -> [String: Any] {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
                     try self.lease.check(generation)
+                    try input?.check()
                     self.operationGeneration = generation
-                    defer { self.operationGeneration = nil }
+                    self.foregroundInputGuard = input
+                    defer { self.operationGeneration = nil; self.foregroundInputGuard = nil }
                     let result = try body(self)
                     try self.lease.check(generation)
                     continuation.resume(returning: result)
@@ -146,6 +149,8 @@ final class NativeAXWorker: @unchecked Sendable {
         return try onAXThread(element) {
             guard let generation else { throw DesktopOperationError("session_ended", "没有可用的输入会话") }
             try lease.check(generation)
+            try foregroundInputGuard?.check()
+            guard AXIsProcessTrusted() else { throw DesktopOperationError("permission_denied", "辅助功能权限已撤销") }
             AXUIElementSetMessagingTimeout(element, 1.5)
             return body()
         }
@@ -373,7 +378,7 @@ final class NativeAXWorker: @unchecked Sendable {
         try perform(window.element, kAXRaiseAction)
     }
     func verifyActivatedWindow(_ target: Target, generation: UUID) throws {
-        try verifyFocus(resolve(target), generation: generation)
+        try waitForFocus(resolve(target), generation: generation)
     }
     func activateApplication(_ target: Target) throws {
         // A background agent's NSRunningApplication activation can be refused.
@@ -505,7 +510,7 @@ final class NativeAXWorker: @unchecked Sendable {
         if foreground {
             let frame: CGRect, scale: CGFloat
             if let snapshot {
-                try verifyFocus(snapshot.window, generation: generation)
+                try waitForFocus(snapshot.window, generation: generation)
                 frame = snapshot.window.frame; scale = snapshot.scale
             } else {
                 guard desktop, let capture = desktopCapture, Date().timeIntervalSince(capture.date) <= 60 else { throw DesktopOperationError("capture_required", "请先截取主显示器") }
@@ -694,15 +699,48 @@ final class NativeAXWorker: @unchecked Sendable {
         }
         throw DesktopOperationError("background_unavailable", "滚动条没有提供 AX 步进动作，需要前台滚轮输入")
     }
-    private func verifyFocus(_ window: Window, generation: UUID) throws {
+    // Keep the observer on the worker run loop for the acquisition only.
+    // Notifications can be missing or stale, so every wake must pass a fresh AX read.
+    private func waitForFocus(_ window: Window, generation: UUID, editor: AXUIElement? = nil,
+                              allowWait: Bool = true) throws {
         let application = AXUIElementCreateApplication(window.target.pid)
-        for _ in 0..<20 {
+        func matches() throws -> Bool {
             try lease.check(generation)
-            if copy(application, kAXFrontmostAttribute) as? Bool == true,
-               let focused = element(application, kAXFocusedWindowAttribute), CFEqual(focused, window.element) { return }
-            Thread.sleep(forTimeInterval: 0.025)
+            try foregroundInputGuard?.check()
+            guard AXIsProcessTrusted() else { throw DesktopOperationError("permission_denied", "辅助功能权限已撤销") }
+            guard copy(application, kAXFrontmostAttribute) as? Bool == true,
+                  let focused = element(application, kAXFocusedWindowAttribute), CFEqual(focused, window.element) else { return false }
+            guard let editor else { return true }
+            guard let field = element(application, kAXFocusedUIElementAttribute) else { return false }
+            return CFEqual(field, editor)
         }
-        throw DesktopOperationError("focus_unverified", "不能确认目标窗口已获得前台焦点，拒绝发送事件")
+        if try matches() { return }
+        let failure = DesktopOperationError("focus_unverified", "无法确认目标窗口或控件的焦点，已停止输入")
+        guard allowWait else { throw failure }
+        let deadline = ProcessInfo.processInfo.systemUptime + (editor == nil ? 0.5 : 0.25)
+        var observer: AXObserver?
+        var registered: [CFString] = []
+        let runLoop = CFRunLoopGetCurrent()
+        if AXObserverCreate(window.target.pid, { _, _, _, _ in }, &observer) == .success, let observer {
+            for name in [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification] {
+                if AXObserverAddNotification(observer, application, name as CFString, nil) == .success {
+                    registered.append(name as CFString)
+                }
+            }
+            if !registered.isEmpty { CFRunLoopAddSource(runLoop, AXObserverGetRunLoopSource(observer), .defaultMode) }
+        }
+        defer {
+            if let observer, !registered.isEmpty {
+                CFRunLoopRemoveSource(runLoop, AXObserverGetRunLoopSource(observer), .defaultMode)
+                for name in registered { AXObserverRemoveNotification(observer, application, name) }
+            }
+        }
+        while try !matches() {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw failure }
+            if registered.isEmpty { Thread.sleep(forTimeInterval: min(remaining, 0.025)) }
+            else { CFRunLoopRunInMode(.defaultMode, min(remaining, 0.05), true) }
+        }
     }
     private func foregroundInput(_ name: String, args: [String: Any], snapshot: Snapshot?, frame: CGRect, scale: CGFloat, generation: UUID,
                                  desktopCapture: DesktopCapture? = nil) throws -> [String: Any] {
@@ -711,7 +749,7 @@ final class NativeAXWorker: @unchecked Sendable {
             guard let event else { throw DesktopOperationError("event_creation_failed", "无法创建系统输入事件") }
             try lease.check(generation)
             try desktopCapture?.validatePrimaryDisplay()
-            if let snapshot { try verifyFocus(snapshot.window, generation: generation) }
+            if let snapshot { try waitForFocus(snapshot.window, generation: generation, allowWait: false) }
             if let keyboardTarget {
                 let source = snapshot.map { AXUIElementCreateApplication($0.window.target.pid) } ?? AXUIElementCreateSystemWide()
                 guard let focused = element(source, kAXFocusedUIElementAttribute), CFEqual(focused, keyboardTarget) else {
@@ -730,6 +768,8 @@ final class NativeAXWorker: @unchecked Sendable {
                     point: event.location, currentPoint: try location())
             }
             try lease.check(generation)
+            try foregroundInputGuard?.check()
+            guard AXIsProcessTrusted() else { throw DesktopOperationError("permission_denied", "辅助功能权限已撤销") }
             event.post(tap: .cghidEventTap)
         }
         func stroke(_ down: CGEvent?, _ up: CGEvent?) throws {
@@ -790,16 +830,7 @@ final class NativeAXWorker: @unchecked Sendable {
             if let snapshot, args["element_token"] != nil {
                 let node = try selected(args, snapshot: snapshot)
                 if writable(node, kAXFocusedAttribute) { try set(node, kAXFocusedAttribute, kCFBooleanTrue) }
-                let application = AXUIElementCreateApplication(snapshot.window.target.pid)
-                let deadline = ProcessInfo.processInfo.systemUptime + 0.25
-                while true {
-                    try lease.check(generation)
-                    if let focused = element(application, kAXFocusedUIElementAttribute), CFEqual(node, focused) { break }
-                    guard ProcessInfo.processInfo.systemUptime < deadline else {
-                        throw DesktopOperationError("focus_unverified", "目标文本控件尚未取得焦点，没有发送文本")
-                    }
-                    Thread.sleep(forTimeInterval: 0.01)
-                }
+                try waitForFocus(snapshot.window, generation: generation, editor: node)
             }
             if args["replace"] as? Bool == true || args["submit"] as? Bool == true {
                 let source = snapshot.map { AXUIElementCreateApplication($0.window.target.pid) } ?? AXUIElementCreateSystemWide()

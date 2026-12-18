@@ -18,19 +18,19 @@ namespace YTray.Native
     {
         private static readonly object Sync = new object();
         private static Task<JObject>? _pending;
-        internal static async Task<JObject> ReadAsync(IntPtr window, Rect? region = null, JObject[]? controls = null)
+        internal static async Task<JObject> ReadAsync(IntPtr window, Rect? region = null, JObject[]? controls = null, bool completeControlView = false)
         {
             JObject Unavailable() => region == null ? new JObject { ["status"] = "unavailable" } : new JObject { ["status"] = "unavailable", ["region_text_unavailable"] = true };
             if (region == null && !IsForeground(window)) return new JObject { ["status"] = "other_window" };
             Task<JObject> task;
             lock (Sync) {
                 if (_pending?.IsCompleted == false) return Unavailable();
-                task = _pending = Task.Run(() => Read(window, region, controls ?? Array.Empty<JObject>()));
+                task = _pending = Task.Run(() => Read(window, region, controls ?? Array.Empty<JObject>(), completeControlView));
             }
             if (await Task.WhenAny(task, Task.Delay(200)).ConfigureAwait(false) != task) return Unavailable();
             return await task.ConfigureAwait(false);
         }
-        private static JObject Read(IntPtr window, Rect? region, JObject[] controls)
+        private static JObject Read(IntPtr window, Rect? region, JObject[] controls, bool completeControlView)
         {
             var result = new JObject { ["status"] = "unavailable" };
             try {
@@ -40,8 +40,10 @@ namespace YTray.Native
             if (!IsForeground(window)) result = new JObject { ["status"] = "other_window" };
             if (region != null) try {
                 result["region_covered_controls"] = CoveredControls(window, region.Value, controls);
-                result["region_text"] = ReadRegion(window, region.Value, out var truncated);
-                if (truncated) result["region_text_truncated"] = true;
+                if (!completeControlView) {
+                    result["region_text"] = ReadRegion(window, region.Value, out var truncated);
+                    if (truncated) result["region_text_truncated"] = true;
+                }
             } catch { result["region_text_unavailable"] = true; }
             return result;
         }

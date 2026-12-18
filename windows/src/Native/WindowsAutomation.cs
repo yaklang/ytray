@@ -58,9 +58,20 @@ namespace YTray.Native
             [return: MarshalAs(UnmanagedType.Struct)] object Cached(int property);
             void GetCachedPropertyValueEx(); void GetCurrentPatternAs(); void GetCachedPatternAs();
             [return: MarshalAs(UnmanagedType.IUnknown)] object Pattern(int pattern);
+            void GetCachedPattern(); void GetCachedParent(); IElementArray? GetCachedChildren();
+        }
+        [ComImport, Guid("14314595-b4bc-4055-95f2-58f2e42c9855"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IElementArray
+        {
+            int Length();
+            IElement GetElement(int index);
         }
         [ComImport, Guid("b32a92b5-bc25-4078-9c08-d7ee95c48e03"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        internal interface ICache { void AddProperty(int property); void AddPattern(int pattern); }
+        internal interface ICache
+        {
+            void AddProperty(int property); void AddPattern(int pattern);
+            ICache Clone(); void GetTreeScope(); void SetTreeScope(int scope);
+        }
         [ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         internal interface IWalker
         {

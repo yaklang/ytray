@@ -47,6 +47,18 @@ final class DesktopSessionLease: @unchecked Sendable {
     }
 }
 
+// One foreground action, shared between the AppKit event callback and serial AX queue.
+// Only a stop flag crosses the queue boundary, never an input event.
+final class DesktopInputGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    func interrupt() { lock.lock(); stopped = true; lock.unlock() }
+    var interrupted: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    func check() throws {
+        if interrupted { throw DesktopOperationError("user_intervened", "检测到其他输入，已停止后续操作，请重新观察") }
+    }
+}
+
 enum DesktopNativeTools {
     static var definitions: [[String: Any]] {
         let integer: [String: Any] = ["type": "integer", "minimum": 1]

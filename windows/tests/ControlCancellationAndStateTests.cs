@@ -80,7 +80,9 @@ namespace YTray.Tests
                 var staleIndex = await Call(first, "click", Click(original));
                 Stale(staleIndex, original);
                 Assert.AreEqual(0, (await FixtureStateAsync(file)).Value<int>("count"));
-                Okay(await Call(first, "click", Click(staleIndex)));
+                var retry = Click(staleIndex);
+                retry["resume_from"] = staleIndex["structuredContent"]!["task"]!["checkpoint"]!["id"];
+                Okay(await Call(first, "click", retry));
                 Assert.AreEqual(1, (await FixtureStateAsync(file)).Value<int>("count"));
 
                 var imageArgs = Window(screenshot: true);
@@ -98,6 +100,7 @@ namespace YTray.Tests
                 Assert.AreEqual(1, (await FixtureStateAsync(file)).Value<int>("count"));
 
                 var pointBeforeMove = Coordinates(staleImage, beforeMove, window);
+                pointBeforeMove["resume_from"] = staleImage["structuredContent"]!["task"]!["checkpoint"]!["id"];
                 var bounds = staleImage["structuredContent"]!["window_bounds"]!;
                 Assert.IsTrue(SetWindowPos(new IntPtr(window), IntPtr.Zero, bounds.Value<int>("x") + 32, bounds.Value<int>("y") + 24, 0, 0, 0x15));
                 var moved = await Call(first, "click", pointBeforeMove);
@@ -105,7 +108,9 @@ namespace YTray.Tests
                 Assert.AreEqual(1, (await FixtureStateAsync(file)).Value<int>("count"));
                 var afterMove = await FixtureStateAsync(file, state => state["incrementBounds"]!.Value<double>("x")
                     != beforeMove["incrementBounds"]!.Value<double>("x"));
-                var clicked = await Call(first, "click", Coordinates(moved, afterMove, window));
+                var afterMoveClick = Coordinates(moved, afterMove, window);
+                afterMoveClick["resume_from"] = moved["structuredContent"]!["task"]!["checkpoint"]!["id"];
+                var clicked = await Call(first, "click", afterMoveClick);
                 Okay(clicked);
                 Assert.AreEqual(2, (await FixtureStateAsync(file)).Value<int>("count"));
 

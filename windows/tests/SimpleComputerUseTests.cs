@@ -21,6 +21,30 @@ namespace YTray.Tests
     public class SimpleComputerUseTests
     {
         [TestMethod, TestCategory("ControlProtocol")]
+        public void UserInputStopsTheNextBatchWithoutReleasingUnsentKeys()
+        {
+            uint tick = 1;
+            using (var before = new WindowsNativeInput.ForegroundGuard(() => tick)) {
+                tick++;
+                var stopped = Assert.ThrowsExactly<ControlException>(before.Check);
+                Assert.AreEqual("NotStarted", stopped.ExecutionState);
+                Assert.AreEqual("UserIntervened", stopped.Code);
+            }
+            using (var between = new WindowsNativeInput.ForegroundGuard(() => tick)) {
+                between.Check();
+                tick++;
+                between.Submitted();
+                between.Check();
+                tick++;
+                Assert.AreEqual("Unknown", Assert.ThrowsExactly<ControlException>(between.Check).ExecutionState);
+            }
+            CollectionAssert.AreEqual(new[] { 0, 1, 2, 3, 2, 1, 0 },
+                Enumerable.Range(0, 7).Select(n => WindowsNativeInput.PendingKeyUps(n, 6, false)).ToArray());
+            CollectionAssert.AreEqual(new[] { 0, 1, 0, 1, 0 },
+                Enumerable.Range(0, 5).Select(n => WindowsNativeInput.PendingKeyUps(n, 4, true)).ToArray());
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
         public void DiscoveryHasCompactActionsAndNoSessionWorkflow()
         {
             using var controller = new SystemControlController(Path.Combine(Path.GetTempPath(), "ytray-simple-schema-" + Guid.NewGuid().ToString("N")));
@@ -144,11 +168,14 @@ namespace YTray.Tests
             using var controller = new SystemControlController(root);
             try {
                 var timer = Stopwatch.StartNew();
-                while (!File.Exists(stateFile) && !fixture.HasExited && timer.ElapsedMilliseconds < 10000)
+                var window = IntPtr.Zero;
+                while (!fixture.HasExited && timer.ElapsedMilliseconds < 10000) {
+                    fixture.Refresh();
+                    window = fixture.MainWindowHandle;
+                    if (window != IntPtr.Zero && File.Exists(stateFile)) break;
                     await Task.Delay(50);
+                }
                 Assert.IsTrue(File.Exists(stateFile), "Fixture did not open");
-                fixture.Refresh();
-                var window = fixture.MainWindowHandle;
                 Assert.AreNotEqual(IntPtr.Zero, window);
                 Assert.AreNotEqual(window, GetForegroundWindow(), "The test requires a background fixture");
                 await controller.StartAsync(new ControlSessionOptions {
@@ -169,8 +196,23 @@ namespace YTray.Tests
                         ["state_id"] = observed["structuredContent"]!["state_id"], ["delivery_mode"] = "background" };
                 }
                 JObject ReadFixture() => JObject.Parse(File.ReadAllText(stateFile));
-                AssertOkay(await controller.CallAsync("click", await Target(@"\[(\d+)\] Button.*Increment")));
+                var increment = await Target(@"\[(\d+)\] Button.*Increment");
+                increment["wait_for"] = "Count: 1";
+                var counted = await controller.CallAsync("click", increment);
+                AssertOkay(counted);
+                Assert.AreEqual("ready", (string?)counted["structuredContent"]!["wait_status"]);
+                StringAssert.Contains(Text(counted), "Count: 1");
+                Assert.AreNotEqual((string?)increment["state_id"], (string?)counted["structuredContent"]!["state_id"]);
                 Assert.AreEqual(1, ReadFixture().Value<int>("count"));
+                var again = await Target(@"\[(\d+)\] Button.*Increment");
+                again["wait_for"] = "never appears";
+                var timedOut = await controller.CallAsync("click", again);
+                AssertOkay(timedOut);
+                Assert.AreEqual("timeout", (string?)timedOut["structuredContent"]!["wait_status"]);
+                Assert.AreEqual("Completed", (string?)timedOut["structuredContent"]!["execution_state"]);
+                Assert.AreEqual(false, (bool?)timedOut["structuredContent"]!["automatic_replay_allowed"]);
+                StringAssert.Contains(Text(timedOut), "Count: 2");
+                Assert.AreEqual(2, ReadFixture().Value<int>("count"));
 
                 async Task<JObject> WriteText(string text, bool replace, bool submit = false) {
                     var arguments = await Target(@"\[(\d+)\] Edit.*Message");
@@ -189,6 +231,26 @@ namespace YTray.Tests
                 Assert.AreEqual(0, ReadFixture().Value<int>("submissions"));
                 AssertOkay(await WriteText("", replace: true));
                 Assert.AreEqual("", ReadFixture().Value<string>("text"));
+                // A delayed query may publish its final probe directly. Its state
+                // and index must still resolve to the newly labelled button.
+                async Task Rename() {
+                    await Task.Delay(450);
+                    File.WriteAllText(stateFile + ".rename-button", "");
+                }
+                var rename = Rename();
+                var found = await controller.CallAsync("get_window_state", new JObject {
+                    ["window_id"] = window.ToInt64(), ["query"] = "Renamed", ["include_screenshot"] = false
+                });
+                await rename;
+                AssertOkay(found);
+                var match = System.Text.RegularExpressions.Regex.Match(Text(found), @"\[(\d+)\] Button.*Renamed");
+                Assert.IsTrue(match.Success, Text(found));
+                AssertOkay(await controller.CallAsync("click", new JObject {
+                    ["window_id"] = window.ToInt64(), ["state_id"] = found["structuredContent"]!["state_id"],
+                    ["element_index"] = int.Parse(match.Groups[1].Value), ["delivery_mode"] = "background",
+                    ["wait_for"] = "Count: 3"
+                }));
+                Assert.AreEqual(3, ReadFixture().Value<int>("count"));
                 await Task.Delay(150); // Observe feedback windows posted after the action response.
                 Assert.IsFalse(activity.Activated, "The fixture or control worker temporarily took the foreground");
                 Assert.IsFalse(activity.PointerMovedByAutomation, "Background input injected a pointer move or changed the pointer position without mouse input");

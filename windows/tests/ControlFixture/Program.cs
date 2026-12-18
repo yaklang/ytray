@@ -19,6 +19,7 @@ namespace YTray.ControlFixture
 {
     internal static class Program
     {
+        [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
         [STAThread] private static void Main(string[] args)
         {
             if (args.Length == 2 && args[1] is "--drawn-window" or "--drawn-popup") {
@@ -26,8 +27,9 @@ namespace YTray.ControlFixture
             }
             if (args.Length == 0) args = new[] { Path.Combine(Path.GetTempPath(), "ytray-launched-fixture-" + System.Diagnostics.Process.GetCurrentProcess().Id + ".json") };
             var captureWindowText = args.Length == 2 && args[1] == "--capture-window-text";
+            var takeover = args.Length == 2 && args[1] == "--takeover";
             var noActivate = args.Length == 2 && args[1] == "--no-activate";
-            if (args.Length != 1 && !captureWindowText && !noActivate) return;
+            if (args.Length != 1 && !captureWindowText && !noActivate && !takeover) return;
             var app = new Application(); var window = new Window { Title = "YTray Control Fixture", Width = 640, Height = 600, Left = 60, Top = 60, Topmost = true, ShowActivated = !noActivate };
             var blocker = Path.GetFileName(args[0]).StartsWith("blocker", StringComparison.Ordinal);
             window.Background = blocker ? System.Windows.Media.Brushes.Magenta : System.Windows.Media.Brushes.AliceBlue;
@@ -37,6 +39,23 @@ namespace YTray.ControlFixture
             var increment = new Button { Content = "Increment", Height = 44, Margin = new Thickness(0, 0, 0, 12) }; AutomationProperties.SetAutomationId(increment, "Increment"); panel.Children.Add(increment);
             var countValue = new TextBlock { Text = "Count: 0", FontSize = 20 }; AutomationProperties.SetAutomationId(countValue, "CountValue"); panel.Children.Add(countValue);
             var message = new TextBox { Height = 40, Margin = new Thickness(0, 16, 0, 12), FontSize = 18 }; AutomationProperties.SetName(message, "Message"); AutomationProperties.SetAutomationId(message, "Message"); panel.Children.Add(message);
+            if (takeover) {
+                // Change pointer position from the receiving process, after the
+                // first event of a sequence. No global hooks or user input capture.
+                void Move(int offset) {
+                    if (!window.IsActive) return;
+                    var to = countValue.PointToScreen(new Point());
+                    SetCursorPos((int)to.X + offset, (int)to.Y + 6);
+                }
+                countValue.Background = Brushes.Transparent;
+                countValue.MouseLeftButtonDown += (_, __) => countValue.CaptureMouse();
+                countValue.MouseLeftButtonUp += (_, __) => {
+                    countValue.ReleaseMouseCapture();
+                    Move(60);
+                };
+                increment.Click += (_, __) => { if (count == 0) Move(20); };
+                message.TextChanged += (_, __) => { if (message.Text.Length == 1) Move(40); };
+            }
             var list = new StackPanel(); for (var i = 0; i < 100; i++) list.Children.Add(new TextBlock { Text = "Fixture row " + i, Height = 30 });
             var scroll = new ScrollViewer { Height = 240, Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Visible }; AutomationProperties.SetAutomationId(scroll, "FixtureScroll"); panel.Children.Add(scroll);
             var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); var port = ((IPEndPoint)listener.LocalEndpoint).Port;
