@@ -19,26 +19,228 @@ namespace YTray.Tests
     [DoNotParallelize]
     public class BrowserUseTests
     {
-        [TestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task BrowserHandoffPromptsTheOwningMcpClientAndWaitsForConfirmation(bool automatic)
+        private sealed class FrameStream : MemoryStream
         {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            using var server = new BrowserUseServer(Path.GetTempPath(), "", 0);
-            using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
-            var entry = JObject.Parse(server.ConfigurationJSON)["mcpServers"]!["ytray-browser"]!;
-            client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", (string)entry["headers"]!["Authorization"]!);
-            client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json, text/event-stream");
+            internal int Writes;
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellation)
+            {
+                Writes++;
+                return base.WriteAsync(buffer, offset, count, cancellation);
+            }
+        }
 
-            async Task<HttpResponseMessage> Post(JObject message, string? session = null, bool stream = false)
+        [TestMethod]
+        public async Task NativeFramesWritePrefixAndUtf8BodyTogether()
+        {
+            using var stream = new FrameStream();
+            var first = new JObject { ["text"] = "一行📝" };
+            var second = new JObject { ["text"] = new string('x', 16384) };
+            await BrowserUseWire.WriteAsync(stream, first, CancellationToken.None);
+            Assert.AreEqual(1, stream.Writes);
+            Assert.AreEqual(Encoding.UTF8.GetByteCount(first.ToString(Formatting.None)), BitConverter.ToInt32(stream.ToArray(), 0));
+            await BrowserUseWire.WriteAsync(stream, second, CancellationToken.None);
+            var oversized = new JObject { ["text"] = new string('中', 100000) };
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                BrowserUseWire.WriteAsync(stream, oversized, CancellationToken.None));
+            Assert.AreEqual(2, stream.Writes);
+            stream.Position = 0;
+            Assert.IsTrue(JToken.DeepEquals(first, await BrowserUseWire.ReadAsync(stream, CancellationToken.None)));
+            Assert.IsTrue(JToken.DeepEquals(second, await BrowserUseWire.ReadAsync(stream, CancellationToken.None)));
+            Assert.AreEqual(stream.Length, stream.Position);
+        }
+
+        [TestMethod]
+        public async Task DefaultGroupsBelongToOneSessionAndTask()
+        {
+            var sessions = new BrowserUseElicitation();
+            var id = sessions.OpenSession(new JObject(), "2025-11-25")!;
+            var client = sessions.TouchSession(id)!;
+            Assert.IsNull(sessions.TryBegin(id, "text/event-stream", null));
+            var instance = Guid.NewGuid().ToString();
+            var created = 0;
+            async Task<JObject> Open(JObject input)
+            {
+                await Task.Yield();
+                Assert.IsNull(input["task_id"]);
+                if (input["group_id"] == null)
+                {
+                    StringAssert.StartsWith(input.Value<string>("group_name"), "YTray · ");
+                    created++;
+                }
+                return new JObject { ["instance_id"] = instance, ["group_id"] = (string?)input["group_id"] ?? Guid.NewGuid().ToString() };
+            }
+            var a = new JObject { ["task_id"] = "one" };
+            var pair = await Task.WhenAll(client.OpenAsync(a, Open, default), client.OpenAsync(a, Open, default));
+            Assert.AreEqual(1, created);
+            Assert.AreEqual(pair[0].Value<string>("group_id"), pair[1].Value<string>("group_id"));
+            await client.OpenAsync(new JObject { ["task_id"] = "two" }, Open, default);
+            await new BrowserUseClient().OpenAsync(a, Open, default);
+            Assert.AreEqual(3, created);
+            sessions.CloseSession(id);
+            Assert.IsNull(sessions.TouchSession(id));
+        }
+
+        [TestMethod]
+        public void ChangesRequireTheLastCaptureInThisSession()
+        {
+            var client = new BrowserUseClient();
+            var view = new JObject { ["page_id"] = "p1", ["capture_id"] = "p1c1", ["text"] = "old", ["nodes"] = new JArray("ok") };
+            client.Project(view, "full", null);
+            var next = new JObject(view) { ["text"] = "new", ["capture_id"] = "p1c2" };
+            client.Project(next, "changes", "p1c1");
+            Assert.AreEqual("new", (string?)next["text"]);
+            Assert.IsNull(next["nodes"]);
+            Assert.AreEqual("nodes", (string?)next["unchanged"]![0]);
+            client.Project(view, "changes", "p1c1");
+            Assert.IsTrue(view.Value<bool>("baseline_reset"));
+            new BrowserUseClient().Project(view, "changes", "p1c1");
+            Assert.IsTrue(view.Value<bool>("baseline_reset"));
+            client.Project(view, "summary", null);
+            Assert.IsNull(view["nodes"]);
+        }
+
+        [TestMethod]
+        public void SerializedObservationKeepsAnIndependentFullBaseline()
+        {
+            var client = new BrowserUseClient();
+            JObject View(string capture) => new JObject
+            {
+                ["page_id"] = "p1", ["capture_id"] = capture, ["document_scope"] = "doc",
+                ["text"] = "一行\n\"quote\" 📝", ["nodes"] = new JArray(new JObject { ["label"] = "\"},\"injected\":true" }),
+            };
+            var full = View("a");
+            client.Project(full, "full", null, takeOwnership: true);
+            var result = BrowserUseTools.Result(full, serializeObservation: true);
+            Assert.IsNull(full.Parent);
+            var wire = JObject.Parse(result.ToString(Formatting.None));
+            Assert.IsTrue(JToken.DeepEquals(full, wire["structuredContent"]));
+            Assert.IsTrue(JToken.DeepEquals(full, JObject.Parse((string)wire["content"]![0]!["text"]!)));
+            Assert.IsNull(full["document_scope"]);
+
+            foreach (var detail in new[] { "delta", "changes" })
+            {
+                var next = View("b");
+                client.Project(next, detail, detail == "delta" ? "a" : "b", takeOwnership: true);
+                Assert.IsNull(next["nodes"]);
+                Assert.AreEqual(2, next["unchanged"]!.Count());
+            }
+            foreach (var detail in new[] { "summary", "interactive" })
+            {
+                client.Project(View("c"), detail, null, takeOwnership: true);
+                var next = View("d");
+                client.Project(next, "delta", "c", takeOwnership: true);
+                Assert.IsTrue(next.Value<bool>("baseline_reset"));
+                Assert.IsNotNull(next["nodes"]);
+            }
+        }
+
+        [TestMethod]
+        public void DeltaPreservesOrderAndRejectsIncompatibleBaselines()
+        {
+            var client = new BrowserUseClient();
+            JObject View(string id, string page = "p", string document = "doc") => new JObject {
+                ["capture_id"] = id, ["page_id"] = page, ["frame_id"] = 0, ["document_scope"] = document,
+                ["url"] = "https://example.test/", ["nodes"] = new JArray(Enumerable.Range(0, 10).Select(i =>
+                    new JObject { ["label"] = "Same", ["context"] = i, ["node_id"] = "n" + i }))
+            };
+            client.Project(View("a"), "full", null);
+            client.Project(View("other", "p2"), "full", null);
+            var sparse = View("b");
+            var nodes = (JArray)sparse["nodes"]!;
+            nodes[0]!["context"] = 1;
+            nodes[1]!["context"] = 0;
+            nodes.RemoveAt(9);
+            client.Project(sparse, "delta", "a");
+            Assert.IsNull(sparse["document_scope"]);
+            Assert.IsNull(sparse["nodes"]);
+            Assert.AreEqual(9, (int)sparse["node_patch"]!["length"]!);
+            CollectionAssert.AreEqual(new[] { "0", "1" }, ((JObject)sparse["node_patch"]!["replace"]!).Properties().Select(p => p.Name).ToArray());
+            var legacy = View("c");
+            client.Project(legacy, "changes", "b");
+            Assert.IsNotNull(legacy["nodes"]);
+            var cut = View("d");
+            cut["truncated"] = true;
+            cut["nodes"]![0]!["context"] = 5;
+            client.Project(cut, "delta", "c");
+            Assert.IsNotNull(cut["nodes"]);
+            var reload = View("e", document: "new");
+            client.Project(reload, "delta", "d");
+            Assert.IsTrue(reload.Value<bool>("baseline_reset"));
+            var query = View("f", document: "new");
+            client.Project(query, "delta", "e", "query:Same");
+            Assert.IsTrue(query.Value<bool>("baseline_reset"));
+            for (int i = 0; i < 4; i++) client.Project(View("g", "tab" + i), "full", null);
+            var expired = View("h", document: "new");
+            client.Project(expired, "delta", "f", "query:Same");
+            Assert.IsTrue(expired.Value<bool>("baseline_reset"));
+        }
+
+        [TestMethod]
+        public void OnlyActionsAcceptInlineObservation()
+        {
+            var args = new JObject { ["url"] = "https://example.test/", ["observe_after"] = true, ["wait_for"] = "Ready" };
+            var call = new JObject { ["name"] = "browser_open", ["arguments"] = args };
+            Assert.IsTrue(BrowserUseTools.Parse(call).Arguments.Value<bool>("observe_after"));
+            args["observe_after"] = "yes";
+            Assert.ThrowsExactly<BrowserUseException>(() => BrowserUseTools.Parse(call));
+            args["observe_after"] = false;
+            Assert.ThrowsExactly<BrowserUseException>(() => BrowserUseTools.Parse(call));
+            args["observe_after"] = true;
+            args["wait_for"] = " ";
+            Assert.ThrowsExactly<BrowserUseException>(() => BrowserUseTools.Parse(call));
+            call["name"] = "browser_list_pages";
+            call["arguments"] = new JObject { ["observe_after"] = true };
+            Assert.ThrowsExactly<BrowserUseException>(() => BrowserUseTools.Parse(call));
+        }
+
+        [TestMethod]
+        public void ObserveAcceptsBoundedWaitTarget()
+        {
+            var args = new JObject { ["page_id"] = "p1", ["wait_for"] = "Delayed field" };
+            var call = new JObject { ["name"] = "browser_observe", ["arguments"] = args };
+            Assert.AreEqual("Delayed field", (string?)BrowserUseTools.Parse(call).Arguments["wait_for"]);
+            args["query"] = "Field";
+            Assert.ThrowsExactly<BrowserUseException>(() => BrowserUseTools.Parse(call));
+            args.Remove("wait_for");
+            Assert.AreEqual("Field", (string?)BrowserUseTools.Parse(call).Arguments["query"]);
+            foreach (var invalid in new JToken[] { " ", new string('x', 161), 123 }) {
+                args["query"] = invalid;
+                Assert.ThrowsExactly<BrowserUseException>(() => BrowserUseTools.Parse(call));
+            }
+            args.Remove("query");
+            foreach (var invalid in new JToken[] { " ", new string('x', 161), 123 }) {
+                args["wait_for"] = invalid;
+                Assert.ThrowsExactly<BrowserUseException>(() => BrowserUseTools.Parse(call));
+            }
+        }
+
+        private sealed class McpClient : IDisposable
+        {
+            internal readonly CancellationTokenSource deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            private readonly HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false });
+            private readonly BrowserUseServer server;
+
+            internal McpClient(BrowserUseServer server)
+            {
+                this.server = server;
+                var entry = JObject.Parse(server.ConfigurationJSON)["mcpServers"]!["ytray-browser"]!;
+                client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", (string)entry["headers"]!["Authorization"]!);
+                client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json, text/event-stream");
+            }
+            public void Dispose()
+            {
+                client.Dispose();
+                deadline.Dispose();
+            }
+
+            internal async Task<HttpResponseMessage> Post(JObject message, string? session = null, bool stream = false)
             {
                 using var request = new HttpRequestMessage(HttpMethod.Post, server.Endpoint) { Content = Json(message) };
                 if (session != null) request.Headers.Add("Mcp-Session-Id", session);
                 return await client.SendAsync(request,
                     stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, deadline.Token);
             }
-            async Task<string?> Connect(JObject capabilities)
+            internal async Task<string?> Connect(JObject capabilities)
             {
                 using var response = await Post(new JObject
                 {
@@ -48,12 +250,12 @@ namespace YTray.Tests
                 response.EnsureSuccessStatusCode();
                 return response.Headers.TryGetValues("Mcp-Session-Id", out var ids) ? ids.Single() : null;
             }
-            JObject Call(int id, string name, JObject arguments) => new JObject
+            internal JObject Call(int id, string name, JObject arguments) => new JObject
             {
                 ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = "tools/call",
                 ["params"] = new JObject { ["name"] = name, ["arguments"] = arguments },
             };
-            async Task<JObject> ReadEvent(StreamReader reader)
+            internal async Task<JObject> ReadEvent(StreamReader reader)
             {
                 while (true)
                 {
@@ -69,10 +271,112 @@ namespace YTray.Tests
                 Assert.AreEqual("", await reader.ReadLineAsync());
                 return JObject.Parse(data.Substring(6));
             }
+        }
 
-            Assert.IsNull(await Connect(new JObject { ["elicitation"] = new JObject { ["url"] = new JObject() } }));
-            var session = await Connect(new JObject { ["elicitation"] = new JObject { ["form"] = new JObject() } });
-            var otherSession = await Connect(new JObject { ["elicitation"] = new JObject() });
+        [TestMethod]
+        public async Task FileSharingAsksOnlyTheOwningClientBeforeReading()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "ytray-file-consent-" + Guid.NewGuid().ToString("N"));
+            var enrollment = new BrowserUseEnrollment(root);
+            var instance = Guid.NewGuid();
+            var ticket = enrollment.Issue(instance);
+            var path = Path.Combine(root, "图.png");
+            try
+            {
+                using var server = new BrowserUseServer(root, "", 0, enrollment: enrollment);
+                using var mcp = new McpClient(server);
+                var token = mcp.deadline.Token;
+                var capabilities = new JObject { ["elicitation"] = new JObject { ["form"] = new JObject() } };
+                var session = await mcp.Connect(capabilities);
+                var other = await mcp.Connect(capabilities);
+                using var host = new NamedPipeClientStream(".", BrowserUseNativeHost.PipeName(server.BoundPort), PipeDirection.InOut, PipeOptions.Asynchronous);
+                await host.ConnectAsync(5000, token);
+                await BrowserUseWire.WriteAsync(host, new JObject
+                {
+                    ["type"] = "share", ["version"] = 1, ["instance_id"] = instance.ToString("D"),
+                    ["instance_label"] = "A", ["url"] = "https://example.test/draft?private=yes", ["title"] = "Draft",
+                    ["workflow"] = true, ["action_evidence"] = true, ["verification_handoff"] = true,
+                    ["managed_ticket"] = ticket, ["file_transfer"] = true,
+                }, token);
+                var page = (await BrowserUseWire.ReadAsync(host, token)).Value<string>("page_id");
+                async Task Respond(JObject request, JObject result) => await BrowserUseWire.WriteAsync(host, new JObject
+                {
+                    ["type"] = "response", ["id"] = request["id"]!.DeepClone(), ["result"] = result,
+                }, token);
+                var observe = mcp.Post(mcp.Call(2, "browser_observe", new JObject { ["page_id"] = page }), session);
+                var capture = await BrowserUseWire.ReadAsync(host, token);
+                await Respond(capture, new JObject());
+                using var observed = await observe;
+                var args = new JObject
+                {
+                    ["page_id"] = page, ["capture_id"] = capture["params"]!["capture_id"]!.DeepClone(), ["paths"] = new JArray(path),
+                };
+                var call = mcp.Call(3, "browser_request_files", args);
+                using var unsupported = await mcp.Post(call);
+                StringAssert.Contains(await unsupported.Content.ReadAsStringAsync(), "file_approval_unavailable");
+                foreach (var allow in new[] { false, true })
+                {
+                    using var stream = await mcp.Post(call, session, true);
+                    Assert.AreEqual("text/event-stream", stream.Content.Headers.ContentType.MediaType);
+                    using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync(), Encoding.UTF8);
+                    var prompt = await mcp.ReadEvent(reader);
+                    Assert.AreEqual("elicitation/create", prompt.Value<string>("method"));
+                    var schema = prompt["params"]!["requestedSchema"]!;
+                    var description = schema.Value<string>("description")!;
+                    StringAssert.Contains(description, "https://example.test");
+                    StringAssert.Contains(description, path);
+                    Assert.IsFalse(description.Contains("private=yes"));
+                    Assert.IsNull(schema["properties"]!["file_access"]!["default"]);
+                    var reply = new JObject
+                    {
+                        ["jsonrpc"] = "2.0", ["id"] = prompt["id"]!.DeepClone(),
+                        ["result"] = new JObject { ["action"] = "accept", ["content"] = new JObject { ["confirmation"] = "已完成，继续" } },
+                    };
+                    using var wrongForm = await mcp.Post(reply, session);
+                    Assert.AreEqual(HttpStatusCode.BadRequest, wrongForm.StatusCode);
+                    reply["result"]!["content"] = new JObject { ["file_access"] = allow ? "允许本次共享" : "拒绝" };
+                    using var wrongSession = await mcp.Post(reply, other);
+                    Assert.AreEqual(HttpStatusCode.BadRequest, wrongSession.StatusCode);
+                    // The path does not even exist until we decide to approve it.
+                    if (allow) File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+                    using var answer = await mcp.Post(reply, session);
+                    Assert.AreEqual(HttpStatusCode.Accepted, answer.StatusCode);
+                    if (allow)
+                    {
+                        var chunk = await BrowserUseWire.ReadAsync(host, token);
+                        Assert.AreEqual("file_chunk", chunk.Value<string>("method"));
+                        await Respond(chunk, new JObject { ["received"] = 3 });
+                    }
+                    var result = (await mcp.ReadEvent(reader))["result"]!["structuredContent"]!;
+                    Assert.AreEqual(allow ? "prepared" : "file_access_denied", result.Value<string>(allow ? "status" : "code"));
+                    if (allow)
+                    {
+                        var assign = mcp.Call(7, "browser_set_files", new JObject
+                        {
+                            ["page_id"] = page, ["capture_id"] = args["capture_id"], ["node_id"] = "n1",
+                            ["file_ids"] = new JArray(result["files"]![0]!["file_id"]!), ["mode"] = "input",
+                        });
+                        using var denied = await mcp.Post(assign, other);
+                        StringAssert.Contains(await denied.Content.ReadAsStringAsync(), "files_expired");
+                    }
+                    using var repeated = await mcp.Post(reply, session);
+                    Assert.AreEqual(HttpStatusCode.BadRequest, repeated.StatusCode);
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task BrowserHandoffPromptsTheOwningMcpClientAndWaitsForConfirmation(bool automatic)
+        {
+            using var server = new BrowserUseServer(Path.GetTempPath(), "", 0);
+            using var mcp = new McpClient(server);
+            var deadline = mcp.deadline;
+            Assert.IsNotNull(await mcp.Connect(new JObject { ["elicitation"] = new JObject { ["url"] = new JObject() } }));
+            var session = await mcp.Connect(new JObject { ["elicitation"] = new JObject { ["form"] = new JObject() } });
+            var otherSession = await mcp.Connect(new JObject { ["elicitation"] = new JObject() });
             Assert.IsNotNull(session);
             Assert.IsNotNull(otherSession);
             Assert.AreNotEqual(session, otherSession);
@@ -100,14 +404,14 @@ namespace YTray.Tests
             string? handoffId = null;
             foreach (var confirm in new[] { false, true })
             {
-                var call = automatic ? Call(2, "browser_observe", page) : Call(2, "browser_request_handoff", handoff);
-                var pending = Post(call, session, stream: true);
+                var call = automatic ? mcp.Call(2, "browser_observe", page) : mcp.Call(2, "browser_request_handoff", handoff);
+                var pending = mcp.Post(call, session, stream: true);
                 if (automatic && handoffId == null)
                     await ReplyToPage("observe", new JObject { ["verification_required"] = "slider" });
                 using var stream = await pending;
                 Assert.AreEqual("text/event-stream", stream.Content.Headers.ContentType.MediaType);
                 using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync(), Encoding.UTF8);
-                var prompt = await ReadEvent(reader);
+                var prompt = await mcp.ReadEvent(reader);
                 Assert.AreEqual("elicitation/create", prompt.Value<string>("method"));
                 var form = prompt["params"]!;
                 var target = form["_meta"]![BrowserUseElicitation.HandoffMetadata]!.Value<string>("id");
@@ -128,21 +432,28 @@ namespace YTray.Tests
                     ["result"] = answer,
                 };
 
-                using var duplicate = await Post(Call(3, "browser_request_handoff", handoff), session);
+                using var duplicate = await mcp.Post(mcp.Call(3, "browser_request_handoff", handoff), session);
                 duplicate.EnsureSuccessStatusCode();
                 Assert.AreEqual("application/json", duplicate.Content.Headers.ContentType.MediaType);
                 var paused = JObject.Parse(await duplicate.Content.ReadAsStringAsync())["result"]!["structuredContent"]!;
                 handoffId = paused.Value<string>("handoff_id");
                 Assert.AreEqual(handoffId, target);
                 Assert.AreEqual("waiting_for_user", paused.Value<string>("state"));
-                using var blocked = await Post(Call(4, "browser_observe", page), session);
+                using var blocked = await mcp.Post(mcp.Call(4, "browser_observe", page), session);
                 var barrier = JObject.Parse(await blocked.Content.ReadAsStringAsync())["result"]!["structuredContent"]!;
                 Assert.AreEqual("handoff_required", barrier.Value<string>("code"));
-                using var wrongClient = await Post(reply, otherSession);
+                using var wrongClient = await mcp.Post(reply, otherSession);
                 Assert.AreEqual(HttpStatusCode.BadRequest, wrongClient.StatusCode);
-                var callerResult = ReadEvent(reader);
+                if (automatic && !confirm)
+                {
+                    var resume = server.ResumeHandoffAsync(target!, deadline.Token);
+                    await ReplyToPage("check_verification", new JObject { ["verification_required"] = "slider" });
+                    Assert.AreEqual("verification_pending", (await Assert.ThrowsExactlyAsync<BrowserUseException>(() => resume)).Code);
+                    Assert.AreEqual("waiting_for_user", server.GetWorkflow()["tasks"]!.Single().Value<string>("state"));
+                }
+                var callerResult = mcp.ReadEvent(reader);
                 Assert.AreNotSame(callerResult, await Task.WhenAny(callerResult, Task.Delay(100, deadline.Token)));
-                var completing = Post(reply, session);
+                var completing = mcp.Post(reply, session);
                 if (automatic && confirm) await ReplyToPage("check_verification", new JObject());
                 using var accepted = await completing;
                 Assert.AreEqual(HttpStatusCode.Accepted, accepted.StatusCode);
@@ -158,12 +469,12 @@ namespace YTray.Tests
                 // Wait for the response stream to close and release its pending prompt.
                 Assert.IsNull(await reader.ReadLineAsync());
             }
-            using var waited = await Post(Call(5, "browser_wait_handoff", new JObject { ["handoff_id"] = handoffId }), session);
+            using var waited = await mcp.Post(mcp.Call(5, "browser_wait_handoff", new JObject { ["handoff_id"] = handoffId }), session);
             var outcome = JObject.Parse(await waited.Content.ReadAsStringAsync())["result"]!["structuredContent"]!;
             Assert.AreEqual("resumed", outcome.Value<string>("status"));
             if (automatic)
             {
-                var pending = Post(Call(8, "browser_observe", page), session);
+                var pending = mcp.Post(mcp.Call(8, "browser_observe", page), session);
                 await ReplyToPage("observe", new JObject { ["title"] = "Signed in" });
                 using var resumed = await pending;
                 var observed = JObject.Parse(await resumed.Content.ReadAsStringAsync())["result"]!["structuredContent"]!;
@@ -171,18 +482,18 @@ namespace YTray.Tests
                 Assert.AreEqual("Signed in", observed.Value<string>("title"));
             }
 
-            using var disconnected = await Post(Call(6, "browser_request_handoff", handoff), session, stream: true);
+            using var disconnected = await mcp.Post(mcp.Call(6, "browser_request_handoff", handoff), session, stream: true);
             using var disconnectedReader = new StreamReader(await disconnected.Content.ReadAsStreamAsync(), Encoding.UTF8);
-            var disconnectedPrompt = await ReadEvent(disconnectedReader);
+            var disconnectedPrompt = await mcp.ReadEvent(disconnectedReader);
             host.Dispose();
             while (true)
             {
-                using var list = await Post(Call(7, "browser_list_pages", new JObject()), session);
+                using var list = await mcp.Post(mcp.Call(7, "browser_list_pages", new JObject()), session);
                 var pages = JObject.Parse(await list.Content.ReadAsStringAsync())["result"]!["structuredContent"]!["pages"]!;
                 if (!pages.HasValues) break;
                 await Task.Delay(20, deadline.Token);
             }
-            using var answered = await Post(new JObject
+            using var answered = await mcp.Post(new JObject
             {
                 ["jsonrpc"] = "2.0", ["id"] = disconnectedPrompt["id"]!.DeepClone(),
                 ["result"] = new JObject
@@ -191,7 +502,7 @@ namespace YTray.Tests
                 },
             }, session);
             Assert.AreEqual(HttpStatusCode.Accepted, answered.StatusCode);
-            var failed = (await ReadEvent(disconnectedReader))["result"]!;
+            var failed = (await mcp.ReadEvent(disconnectedReader))["result"]!;
             Assert.IsTrue(failed.Value<bool>("isError"));
             Assert.AreEqual("handoff_page_unavailable", failed["structuredContent"]!.Value<string>("code"));
             Assert.IsTrue(failed["structuredContent"]!.Value<bool>("requires_user_action"));
@@ -268,17 +579,64 @@ namespace YTray.Tests
                     var denied = await Call("browser_observe", new JObject { ["page_id"] = "p999" });
                     Assert.AreEqual(true, (bool?)denied["isError"]);
                     Assert.AreEqual("page_not_shared", (string?)denied["structuredContent"]?["code"]);
+                    Assert.IsFalse(server.GetWorkflow()["tasks"]!.HasValues);
                     var pending = Call("browser_observe", new JObject { ["page_id"] = pageId });
                     var request = await BrowserUseWire.ReadAsync(host, deadline.Token);
                     Assert.AreEqual("observe", (string?)request["method"]);
                     await BrowserUseWire.WriteAsync(host, new JObject
                     {
-                        ["type"] = "response", ["id"] = request["id"]!.DeepClone(), ["result"] = new JObject { ["title"] = "Fixture" },
+                        ["type"] = "response", ["id"] = request["id"]!.DeepClone(), ["result"] = new JObject { ["title"] = "Fixture", ["frame_id"] = 2 },
                     }, deadline.Token);
                     var observed = await pending;
                     Assert.AreEqual(false, (bool?)observed["isError"]);
                     Assert.AreEqual("Fixture", (string?)observed["structuredContent"]?["title"]);
+                    Assert.AreEqual(pageId, server.GetWorkflow()["tasks"]!.Single().Value<string>("page_id"));
                     Assert.AreEqual(false, (bool?)(await Pages()).First?["managed"]);
+
+                    var noSearch = await Call("browser_observe", new JObject { ["page_id"] = pageId, ["query"] = "Note" });
+                    Assert.AreEqual("extension_update_required", noSearch["structuredContent"]!.Value<string>("code"));
+                    var noFiles = await Call("browser_request_files", new JObject
+                    {
+                        ["page_id"] = pageId, ["capture_id"] = observed["structuredContent"]!["capture_id"]!.DeepClone(),
+                        ["paths"] = new JArray(@"C:\fixtures\cover.png"),
+                    });
+                    Assert.AreEqual("file_transfer_unavailable", noFiles["structuredContent"]!.Value<string>("code"));
+                    var oldAppend = await Call("browser_type", new JObject
+                    {
+                        ["page_id"] = pageId, ["capture_id"] = observed["structuredContent"]!["capture_id"]!.DeepClone(),
+                        ["node_id"] = "n1", ["mode"] = "append", ["text"] = "more",
+                    });
+                    Assert.AreEqual("extension_update_required", oldAppend["structuredContent"]!.Value<string>("code"));
+
+                    var apply = Call("browser_type", new JObject
+                    {
+                        ["page_id"] = pageId, ["capture_id"] = observed["structuredContent"]!["capture_id"]!.DeepClone(),
+                        ["node_id"] = "n1", ["text"] = "70", ["wait_for"] = "70%",
+                    });
+                    var input = await BrowserUseWire.ReadAsync(host, deadline.Token);
+                    Assert.AreEqual("type", input.Value<string>("method"));
+                    Assert.IsNull(input["params"]!["observe_after"]);
+                    Assert.IsNull(input["params"]!["wait_for"]);
+                    await BrowserUseWire.WriteAsync(host, new JObject
+                    {
+                        ["type"] = "response", ["id"] = input["id"]!.DeepClone(),
+                        ["result"] = new JObject { ["status"] = "applied", ["range_value"] = "70" },
+                    }, deadline.Token);
+                    var check = await BrowserUseWire.ReadAsync(host, deadline.Token);
+                    Assert.AreEqual("observe", check.Value<string>("method"));
+                    Assert.AreEqual("70%", check["params"]!.Value<string>("wait_for"));
+                    Assert.AreEqual(2, check["params"]!.Value<int>("frame_id"));
+                    await BrowserUseWire.WriteAsync(host, new JObject
+                    {
+                        ["type"] = "response", ["id"] = check["id"]!.DeepClone(),
+                        ["result"] = new JObject { ["text"] = "70%", ["wait_status"] = "ready" },
+                    }, deadline.Token);
+                    var updated = (await apply)["structuredContent"]!;
+                    Assert.AreEqual("70", updated.Value<string>("range_value"));
+                    Assert.AreEqual(input["params"]!.Value<string>("action_id"), updated.Value<string>("action_id"));
+                    Assert.AreEqual("70%", updated["observation"]!.Value<string>("text"));
+                    Assert.AreEqual(check["params"]!.Value<string>("capture_id"), updated["observation"]!.Value<string>("capture_id"));
+                    Assert.AreNotEqual(observed["structuredContent"]!.Value<string>("capture_id"), updated["observation"]!.Value<string>("capture_id"));
 
                     var scrollArgs = new JObject { ["page_id"] = pageId, ["delta_y"] = 75 };
                     var inFlight = Call("browser_scroll", scrollArgs);
@@ -291,7 +649,7 @@ namespace YTray.Tests
                     Assert.AreEqual("pausing", handoff.Value<string>("state"));
                     var handoffId = handoff.Value<string>("handoff_id")!;
                     Assert.AreEqual("handoff_pending",
-                        Assert.ThrowsExactly<BrowserUseException>(() => server.ResumeHandoff(handoffId)).Code);
+                        (await Assert.ThrowsExactlyAsync<BrowserUseException>(() => server.ResumeHandoffAsync(handoffId, deadline.Token))).Code);
                     var blocked = await Call("browser_scroll", scrollArgs);
                     Assert.AreEqual("handoff_required", blocked["structuredContent"]!.Value<string>("code"));
                     Assert.AreEqual(handoffId, blocked["structuredContent"]!.Value<string>("handoff_id"));
@@ -300,14 +658,42 @@ namespace YTray.Tests
                     {
                         ["type"] = "response", ["id"] = scroll["id"]!.DeepClone(), ["result"] = new JObject(),
                     }, deadline.Token);
-                    Assert.AreEqual(false, (bool?)(await inFlight)["isError"]);
+                    var paused = await inFlight;
+                    Assert.AreEqual(false, (bool?)paused["isError"]);
+                    Assert.AreEqual("handoff_required", paused["structuredContent"]!.Value<string>("observation_error"));
+                    Assert.AreEqual(scroll["params"]!.Value<string>("action_id"), paused["structuredContent"]!.Value<string>("action_id"));
                     Assert.AreEqual("waiting_for_user", server.GetWorkflow()["handoffs"]!.First!.Value<string>("state"));
                     var waiting = Call("browser_wait_handoff", new JObject { ["handoff_id"] = handoffId });
-                    server.ResumeHandoff(handoffId);
+                    await server.ResumeHandoffAsync(handoffId, deadline.Token);
                     Assert.AreEqual("resumed", (await waiting)["structuredContent"]!.Value<string>("status"));
 
                     var fresh = Call("browser_observe", new JObject { ["page_id"] = pageId });
                     var observing = await BrowserUseWire.ReadAsync(host, deadline.Token);
+                    await BrowserUseWire.WriteAsync(host, new JObject
+                    {
+                        ["type"] = "response", ["id"] = observing["id"]!.DeepClone(), ["result"] = new JObject(),
+                    }, deadline.Token);
+                    var originalCapture = (await fresh)["structuredContent"]!["capture_id"]!.DeepClone();
+                    var unknown = Call("browser_click", new JObject
+                    {
+                        ["page_id"] = pageId, ["capture_id"] = originalCapture, ["node_id"] = "n1", ["observe_after"] = true,
+                    });
+                    var lost = await BrowserUseWire.ReadAsync(host, deadline.Token);
+                    await BrowserUseWire.WriteAsync(host, new JObject
+                    {
+                        ["type"] = "response", ["id"] = lost["id"]!.DeepClone(),
+                        ["error"] = new JObject { ["code"] = "action_unconfirmed" },
+                    }, deadline.Token);
+                    var receipt = (await unknown)["structuredContent"]!;
+                    Assert.AreEqual("unverified", receipt.Value<string>("status"));
+                    Assert.AreEqual(lost["params"]!.Value<string>("action_id"), receipt.Value<string>("action_id"));
+                    var stale = await Call("browser_click", new JObject
+                    {
+                        ["page_id"] = pageId, ["capture_id"] = originalCapture, ["node_id"] = "n1",
+                    });
+                    Assert.AreEqual("stale_node", stale["structuredContent"]!.Value<string>("code"));
+                    fresh = Call("browser_observe", new JObject { ["page_id"] = pageId });
+                    observing = await BrowserUseWire.ReadAsync(host, deadline.Token);
                     await BrowserUseWire.WriteAsync(host, new JObject
                     {
                         ["type"] = "response", ["id"] = observing["id"]!.DeepClone(), ["result"] = new JObject(),
@@ -337,6 +723,25 @@ namespace YTray.Tests
                     Assert.AreEqual(actionId, interrupted["structuredContent"]!.Value<string>("action_id"));
                     Assert.AreEqual("unverified", interrupted["structuredContent"]!.Value<string>("status"));
                     StringAssert.Contains(interrupted["content"]!.First!.Value<string>("text")!, actionId);
+                }
+                using (var host = NewPipe())
+                {
+                    await host.ConnectAsync(5_000, deadline.Token);
+                    await BrowserUseWire.WriteAsync(host, share, deadline.Token);
+                    var hello = await BrowserUseWire.ReadAsync(host, deadline.Token);
+                    var page = hello.Value<string>("page_id")!;
+                    server.PauseForUser(page);
+                    var task = server.GetWorkflow()["tasks"]!.Single();
+                    Assert.AreEqual(page, task.Value<string>("page_id"));
+                    Assert.IsNull(task["url"]);
+                    var handoffId = task.Value<string>("handoff_id")!;
+                    var waiting = Call("browser_wait_handoff", new JObject { ["handoff_id"] = handoffId });
+                    server.StopTask(page);
+                    Assert.AreEqual("stopped", (await waiting)["structuredContent"]!.Value<string>("status"));
+                    Assert.AreEqual("stopped", server.GetWorkflow()["tasks"]!.Single().Value<string>("state"));
+                    var blocked = await Call("browser_observe", new JObject { ["page_id"] = page });
+                    Assert.AreEqual("task_stopped", blocked["structuredContent"]!.Value<string>("code"));
+                    await Assert.ThrowsExactlyAsync<BrowserUseException>(() => server.ResumeHandoffAsync(handoffId, deadline.Token));
                 }
                 JArray remaining;
                 do { remaining = await Pages(); if (remaining.Count != 0) await Task.Delay(30, deadline.Token); }
@@ -386,6 +791,88 @@ namespace YTray.Tests
                 new JObject { ["url"] = url, ["instance_id"] = target, ["group_id"] = "native-group-id" },
             })
                 Assert.AreEqual("invalid_arguments", Assert.ThrowsExactly<BrowserUseException>(() => Parse(invalid)).Code);
+        }
+
+        [TestMethod]
+        public async Task InstanceChannelsCheckEachGrantAndCloseOnlyTheAffectedPage()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "ytray-channels-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var enrollment = new BrowserUseEnrollment(root);
+                var instance = Guid.NewGuid();
+                using var server = new BrowserUseServer(root, "", 0, enrollment: enrollment);
+                using var mcp = new McpClient(server);
+                var token = mcp.deadline.Token;
+                var session = await mcp.Connect(new JObject());
+                using var host = new NamedPipeClientStream(".", BrowserUseNativeHost.PipeName(server.BoundPort),
+                    PipeDirection.InOut, PipeOptions.Asynchronous);
+                await host.ConnectAsync(5_000, token);
+                async Task<JObject> Exchange(JObject frame)
+                {
+                    await BrowserUseWire.WriteAsync(host, frame, token);
+                    return await BrowserUseWire.ReadAsync(host, token);
+                }
+                var hello = new JObject
+                {
+                    ["type"] = "instance", ["version"] = 1, ["page_channels"] = true,
+                    ["instance_id"] = instance.ToString("D"), ["managed_ticket"] = enrollment.Issue(instance),
+                };
+                Assert.AreEqual(true, (bool?)(await Exchange(hello))["page_channels"]);
+                var a = Guid.NewGuid().ToString("N");
+                var b = Guid.NewGuid().ToString("N");
+                var share = new JObject(hello)
+                {
+                    ["type"] = "share", ["channel"] = a, ["title"] = "One", ["instance_label"] = "Test",
+                    ["url"] = "https://example.test/one", ["workflow"] = true,
+                };
+                var other = Guid.NewGuid();
+                foreach (var wrong in new[]
+                {
+                    new JObject(share) { ["managed_ticket"] = enrollment.Issue(other) },
+                    new JObject(share) { ["managed_ticket"] = enrollment.Issue(other), ["instance_id"] = other.ToString("D") },
+                    new JObject(share) { ["open_id"] = Guid.NewGuid().ToString("N") },
+                    new JObject(share) { ["resume_channel"] = b },
+                })
+                {
+                    var rejected = await Exchange(wrong);
+                    Assert.AreEqual("rejected", (string?)rejected["type"]);
+                    Assert.AreEqual(a, (string?)rejected["channel"]);
+                }
+                var first = await Exchange(share);
+                var second = await Exchange(new JObject(share) { ["channel"] = b, ["url"] = "https://example.test/two" });
+                Assert.AreEqual(a, (string?)first["channel"]);
+                Assert.AreEqual(b, (string?)second["channel"]);
+                Assert.AreNotEqual((string?)first["page_id"], (string?)second["page_id"]);
+                var one = mcp.Post(mcp.Call(2, "browser_observe", new JObject { ["page_id"] = first["page_id"] }), session);
+                var requestA = await BrowserUseWire.ReadAsync(host, token);
+                var two = mcp.Post(mcp.Call(3, "browser_observe", new JObject { ["page_id"] = second["page_id"] }), session);
+                var requestB = await BrowserUseWire.ReadAsync(host, token);
+                Assert.AreEqual(a, (string?)requestA["channel"]);
+                Assert.AreEqual(b, (string?)requestB["channel"]);
+                // No cross-delivery even with a valid request ID from another page.
+                var reply = new JObject { ["type"] = "response", ["channel"] = a, ["id"] = requestB["id"],
+                    ["result"] = new JObject { ["title"] = "Wrong" } };
+                Assert.AreEqual("closed", (string?)(await Exchange(reply))["type"]);
+                await BrowserUseWire.WriteAsync(host, reply, token);
+                reply["channel"] = b;
+                reply["result"]!["title"] = "Right";
+                await BrowserUseWire.WriteAsync(host, reply, token);
+                using var failed = await one;
+                using var ok = await two;
+                var failure = JObject.Parse(await failed.Content.ReadAsStringAsync())["result"]!["structuredContent"]!;
+                Assert.AreEqual("page_disconnected", (string?)failure["code"]);
+                var view = JObject.Parse(await ok.Content.ReadAsStringAsync())["result"]!["structuredContent"]!;
+                Assert.AreEqual("Right", (string?)view["title"]);
+                Assert.AreEqual("closed", (string?)(await Exchange(new JObject { ["type"] = "close", ["channel"] = b }))["type"]);
+                for (var i = 0; i < 18; i++)
+                {
+                    var key = Guid.NewGuid().ToString("N");
+                    Assert.AreEqual("ready", (string?)(await Exchange(new JObject(share) { ["channel"] = key }))["type"]);
+                    Assert.AreEqual("closed", (string?)(await Exchange(new JObject { ["type"] = "close", ["channel"] = key }))["type"]);
+                }
+            }
+            finally { Directory.Delete(root, true); }
         }
 
         [TestMethod]

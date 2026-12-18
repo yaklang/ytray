@@ -1,12 +1,10 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -20,7 +18,6 @@ namespace YTray.Core.SystemControl
     internal sealed class ControlGateway : IDisposable
     {
         internal const int Port = 51373;
-        private const uint HandleFlagInherit = 0x00000001;
         private const int ToolCallLimit = 16;
         private const int ConnectionLimit = ToolCallLimit + 2; // Allow cancellation while tools occupy all their slots.
         private readonly SystemControlController _controller;
@@ -39,9 +36,7 @@ namespace YTray.Core.SystemControl
             var listener = new TcpListener(IPAddress.Loopback, port);
             try
             {
-                if (!SetHandleInformation(listener.Server.Handle, HandleFlagInherit, 0))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "无法保护电脑控制 MCP 的监听句柄。");
-                listener.Start(ConnectionLimit);
+                McpListener.Start(listener, ConnectionLimit);
             }
             catch (Exception error)
             {
@@ -56,9 +51,6 @@ namespace YTray.Core.SystemControl
             DiagnosticLog.Info("control.mcp", "listening on http://127.0.0.1:" + BoundPort + "/system/mcp");
             _ = AcceptAsync(listener);
         }
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
         private async Task AcceptAsync(TcpListener listener)
         {
             while (!_shutdown.IsCancellationRequested) {
@@ -149,7 +141,7 @@ namespace YTray.Core.SystemControl
                         if (parameters["clientInfo"] is JObject client && client["name"]?.Type == JTokenType.String)
                             _controller.Trace.RegisterClient(sessionNonce, client.Value<string>("name")!);
                         result = new JObject { ["protocolVersion"] = protocolVersion, ["capabilities"] = new JObject { ["tools"] = new JObject() },
-                        ["serverInfo"] = new JObject { ["name"] = "YTray Windows Computer Use", ["version"] = "4" },
+                        ["serverInfo"] = new JObject { ["name"] = "YTray Windows Computer Use", ["title"] = "YTray 桌面", ["version"] = "4" },
                         ["instructions"] = "Start with list_windows(app) and get_window_state for an open application. Window observation and actions default to background. "
                             + "get_window_state reads native controls first and tries a window screenshot if needed or requested. Use include_screenshot:false for controls only. "
                             + "If background capture fails, read screenshot_error and the controls that were available. Foreground capture retry requires explicit delivery_mode:\"foreground\" and local authorization. "
@@ -158,7 +150,7 @@ namespace YTray.Core.SystemControl
                             + "Set delivery_mode:\"foreground\" explicitly to launch or activate an app, open a folder, or send physical mouse and keyboard input. Local foreground authorization is required. "
                             + "In foreground mode, type_text can replace and submit where supported. launch_app reuses existing windows by default and accepts url for browser navigation. "
                             + "get_window_state(region:{x,y,width,height}) reads local controls and text in window-image pixels (default long edge 1400). Never repeat an input whose result is unknown." };
-                        result["instructions"] = (string?)result["instructions"] + " For window-image clicks with state_id, YTray compares the latest bound image with a fresh window capture before input. A possible blinking caret can trigger a short re-observation. The verified pixels must match before any click. For dynamic windows, verify_regions can pin stable context in addition to the click area. If a running app has no visible window, launch_app with new_window:false can restore a uniquely matching notification-area icon. If the tray action fails after dispatch, check list_windows before another attempt. Use a globally unique task_id for each agent task and pass it to all its tool calls, including across MCP reconnects. On failure, read task.checkpoint and observe the target with the same task_id when the effects are uncertain. Then pass the checkpoint id as resume_from to the next necessary call.";
+                        result["instructions"] = (string?)result["instructions"] + " For window-image clicks with state_id, YTray compares the latest bound image with a fresh window capture before input. A possible blinking caret can trigger a short re-observation. The verified pixels must match before any click. For dynamic windows, verify_regions can pin stable context in addition to the click area. If a running app has no visible window, launch_app with new_window:false can restore a uniquely matching notification-area icon. If the tray action fails after dispatch, check list_windows before another attempt. Calls in this session share a checkpoint by default. For independent tasks or reconnects, use a unique task_id per task. On failure, read task.checkpoint and observe the target with the same task_id when the effects are uncertain. Then pass the checkpoint id as resume_from to the next necessary call.";
                         result["instructions"] = (string?)result["instructions"] + " Visible owned popups appear in related_windows. Use each popup's own window_id and state_id with its numbered controls or image at content[image_content_index] (zero-based). Click popup image coordinates in explicit foreground mode while its window group is foreground. PopupChanged returns the owner's latest observation when available. Choose again from that observation.";
                         result["instructions"] = (string?)result["instructions"] + " launch_app and activate_window already return a native-first observation with a window image if needed. Reuse that state and each action's readback when they contain the next target. For a visual click, set target_region to the visible button or field bounds containing the point. Add verify_regions for context that must match, choosing stable bounds around draft text and the conversation title. A failed verification describes the first changed area in error.verification.";
                         DiagnosticLog.Info("control.mcp", $"initialize HTTP 200, protocol={protocolVersion}");
@@ -174,6 +166,8 @@ namespace YTray.Core.SystemControl
                         var requestId = rpc["id"]!;
                         var tool = (string)parameters["name"]!;
                         var arguments = (JObject?)parameters["arguments"] ?? new JObject();
+                        if (clientSession.Length >= 32 && arguments["task_id"] == null)
+                            arguments["task_id"] = "session-" + clientSession.Substring(0, 32);
                         trace = _controller.Trace.Begin(clientSession, requestId, tool, arguments);
                         var rpcKey = (authorization!, clientSession, requestId.ToString(Formatting.None));
                         using (var cancelledByClient = new CancellationTokenSource())
@@ -232,13 +226,24 @@ namespace YTray.Core.SystemControl
         }
         internal static async Task<HttpRequest> ReadAsync(Stream stream, CancellationToken cancellation)
         {
-            using var data = new MemoryStream(); var one = new byte[1]; var ending = 0;
+            const int headerLimit = 16384;
+            var buffer = new byte[1024];
+            var received = 0;
+            var headerEnd = 0;
+            var ending = 0;
             while (ending != 4) {
-                if (data.Length >= 16384 || await stream.ReadAsync(one, 0, 1, cancellation).ConfigureAwait(false) != 1) throw new InvalidDataException();
-                data.WriteByte(one[0]); var expected = ending == 0 || ending == 2 ? 13 : 10;
-                ending = one[0] == expected ? ending + 1 : one[0] == 13 ? 1 : 0;
+                if (received == headerLimit) throw new InvalidDataException();
+                if (received == buffer.Length) Array.Resize(ref buffer, Math.Min(headerLimit, buffer.Length * 2));
+                var count = await stream.ReadAsync(buffer, received, buffer.Length - received, cancellation).ConfigureAwait(false);
+                if (count == 0) throw new InvalidDataException();
+                received += count;
+                while (headerEnd < received && ending != 4) {
+                    var next = buffer[headerEnd++];
+                    ending = next == "\r\n\r\n"[ending] ? ending + 1 : next == '\r' ? 1 : 0;
+                }
             }
-            var text = new UTF8Encoding(false, true).GetString(data.ToArray()); var lines = text.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            var utf8 = new UTF8Encoding(false, true);
+            var text = utf8.GetString(buffer, 0, headerEnd); var lines = text.Split(new[] { "\r\n" }, StringSplitOptions.None);
             var requestLine = lines[0].Split(' ');
             if (requestLine.Length != 3 || requestLine[2] != "HTTP/1.1" || !requestLine[1].StartsWith("/", StringComparison.Ordinal) || requestLine[1].Contains(":") || requestLine[1].Contains("#")) throw new InvalidDataException();
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -253,9 +258,16 @@ namespace YTray.Core.SystemControl
             if (headers.TryGetValue("content-length", out var contentLength)) {
                 if (!int.TryParse(contentLength, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out length) || length > 1024 * 1024) throw new InvalidDataException();
             } else if (requestLine[0] == "POST") throw new InvalidDataException();
-            var body = new byte[length]; var offset = 0;
-            while (offset < length) { var count = await stream.ReadAsync(body, offset, length - offset, cancellation).ConfigureAwait(false); if (count == 0) throw new EndOfStreamException(); offset += count; }
-            return new HttpRequest(requestLine[0], requestLine[1], headers, new UTF8Encoding(false, true).GetString(body));
+            // One request per connection. A single read can contain both the
+            // terminator and the body. Decode only the declared body bytes.
+            var end = headerEnd + length;
+            if (end > buffer.Length) Array.Resize(ref buffer, end);
+            while (received < end) {
+                var count = await stream.ReadAsync(buffer, received, end - received, cancellation).ConfigureAwait(false);
+                if (count == 0) throw new EndOfStreamException();
+                received += count;
+            }
+            return new HttpRequest(requestLine[0], requestLine[1], headers, utf8.GetString(buffer, headerEnd, length));
         }
         internal static async Task WriteAsync(Stream stream, HttpResponse response, CancellationToken cancellation)
         {

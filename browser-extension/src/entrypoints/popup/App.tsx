@@ -243,6 +243,14 @@ function App() {
           </nav>
 
           <section className="popup-workspace">
+            {view === 'home' && import.meta.env.FIREFOX && <section className="popup-browser-use">
+              <div className="popup-browser-use__row">
+                <div>
+                  <strong>YTray 浏览器控制</strong>
+                  <span>Firefox 暂不支持页面共享。请在 YTray 中打开 Chromium 浏览器。</span>
+                </div>
+              </div>
+            </section>}
             {view === 'home' && browserUse && <section className="popup-browser-use">
               {browserUse.url && <div className="popup-browser-use__row">
                 <div>

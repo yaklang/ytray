@@ -93,7 +93,7 @@ namespace YTray.Core
             {
                 var listener = new TcpListener(IPAddress.Loopback, Port);
                 _listener = listener;
-                listener.Start();
+                McpListener.Start(listener);
                 _ = Task.Run(() => AcceptLoopAsync(listener));
                 _store.SetMcpStatus(true, $"正在监听 {Endpoint}");
                 DiagnosticLog.Info("mcp.start", $"listening on {Endpoint}");

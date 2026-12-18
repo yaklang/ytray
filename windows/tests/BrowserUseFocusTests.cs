@@ -32,6 +32,10 @@ namespace YTray.Tests
             RunScenarioAsync(useEnvironment: false, preview: false, automatic: true);
 
         [TestMethod]
+        public Task OrdinaryMcpClientCanFindAndEditALateControlOnce() =>
+            RunScenarioAsync(useEnvironment: false, preview: false, targeted: true);
+
+        [TestMethod]
         [DataRow(false)]
         [DataRow(true)]
         public Task BackgroundPreviewAfterVerificationDoesNotActivateItsWindow(bool useEnvironment) =>
@@ -40,7 +44,7 @@ namespace YTray.Tests
         [TestMethod]
         public Task EmbeddedSubmissionVerifiesAndRecoversWithoutReplaying() => RunScenarioAsync(useEnvironment: false, preview: false, embedded: true);
 
-        private static async Task RunScenarioAsync(bool useEnvironment, bool preview, bool embedded = false, bool automatic = false)
+        private static async Task RunScenarioAsync(bool useEnvironment, bool preview, bool embedded = false, bool automatic = false, bool targeted = false)
         {
             var chrome = Environment.GetEnvironmentVariable("YTRAY_BROWSER_FOCUS_CHROME");
             var extension = Environment.GetEnvironmentVariable("YTRAY_BROWSER_FOCUS_EXTENSION");
@@ -60,7 +64,7 @@ namespace YTray.Tests
                 {
                     try
                     {
-                        await VerifyAsync(chrome, extension, port, useEnvironment, preview, embedded, automatic);
+                        await VerifyAsync(chrome, extension, port, useEnvironment, preview, embedded, automatic, targeted);
                         finished.SetResult(true);
                     }
                     catch (Exception error) { finished.SetException(error); }
@@ -75,7 +79,7 @@ namespace YTray.Tests
             Assert.IsTrue(thread.Join(3000));
         }
 
-        private static async Task VerifyAsync(string chrome, string extension, int port, bool useEnvironment, bool checkPreview, bool embedded, bool automatic)
+        private static async Task VerifyAsync(string chrome, string extension, int port, bool useEnvironment, bool checkPreview, bool embedded, bool automatic, bool targeted)
         {
             var root = Path.Combine(Path.GetTempPath(), "ytray-browser-focus-" + Guid.NewGuid().ToString("N"));
             var installed = Path.Combine(ExtensionInstaller.PluginsRoot(root), "focus-test");
@@ -129,6 +133,25 @@ namespace YTray.Tests
                         return ExtensionTestServer.HtmlResponse("200 OK", Volatile.Read(ref saved) == 1
                             ? "<!doctype html><h1>Persisted change 139</h1>" : "<!doctype html><h1>Nothing saved</h1>");
                     if (embedded) return EmbeddedFixtureResponse(request, attempts, submitted);
+                    if (targeted && request.StartsWith("GET /verify/group ", StringComparison.Ordinal))
+                        return ExtensionTestServer.HtmlResponse("200 OK", """
+                            <!doctype html><title>Grouped form</title>
+                            <input aria-label="First"><select aria-label="Second"><option>Choose</option><option value="2">Two</option></select>
+                            <a href="/verify/long" target="_blank">Open tab</a>
+                            <button onclick="document.title='Changed'">Apply</button>
+                            """);
+                    if (targeted && request.StartsWith("GET /verify/long ", StringComparison.Ordinal))
+                        return ExtensionTestServer.HtmlResponse("200 OK", """
+                            <!doctype html><title>Long form</title><main></main>
+                            <input aria-label="Last field"><output>Unchanged</output>
+                            <script>
+                            document.querySelector('main').innerHTML = '<button>Other option</button>'.repeat(430);
+                            let edits = 0;
+                            document.querySelector('input').oninput = e => {
+                                document.querySelector('output').textContent = 'Updated ' + ++edits + ' ' + e.target.value;
+                            };
+                            </script>
+                            """);
                     return null;
                 });
             using var server = new BrowserUseServer(root, typeof(InstanceStore).Assembly.Location, port,
@@ -170,6 +193,97 @@ namespace YTray.Tests
             Assert.AreNotEqual(IntPtr.Zero, hook);
             try
             {
+                if (targeted)
+                {
+                    async Task InitializeAsync()
+                    {
+                        using var init = new StringContent("""
+                            {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}}
+                            """, Encoding.UTF8, "application/json");
+                        using var response = await client.PostAsync(server.Endpoint, init);
+                        client.DefaultRequestHeaders.Add("Mcp-Session-Id", response.Headers.GetValues("Mcp-Session-Id").Single());
+                        using var ready = new StringContent("""{"jsonrpc":"2.0","method":"notifications/initialized"}""", Encoding.UTF8, "application/json");
+                        using var acknowledged = await client.PostAsync(server.Endpoint, ready);
+                        acknowledged.EnsureSuccessStatusCode();
+                    }
+                    await InitializeAsync();
+                    var opened = await Call("browser_open", new JObject { ["url"] = origin.DirectURL + "/long", ["wait_for"] = "Last field" });
+                    var targetPage = opened.Value<string>("page_id");
+                    Assert.IsTrue(opened.Value<bool>("query_supported"));
+                    var view = opened["observation"]!;
+                    Assert.AreEqual("ready", (string?)view["wait_status"]);
+                    Assert.IsTrue(view["nodes"]!.Any(n => (string?)n["label"] == "Last field"));
+                    var query = new JObject { ["page_id"] = targetPage, ["query"] = "Last field" };
+                    var match = await Call("browser_observe", new JObject(query) {
+                        ["detail"] = "interactive", ["since_capture"] = view["capture_id"]!.DeepClone(),
+                    });
+                    Assert.IsNull(match["text"]);
+                    var field = match["nodes"]!.Single();
+                    Assert.AreEqual(1, match.Value<int>("matched_controls"));
+                    var delta = await Call("browser_observe", new JObject(query) {
+                        ["since_capture"] = match["capture_id"]!.DeepClone(),
+                    });
+                    Assert.IsTrue(delta["unchanged"]!.Values<string>().Contains("nodes"));
+                    var applied = await Call("browser_type", new JObject {
+                        ["page_id"] = targetPage, ["capture_id"] = delta["capture_id"]!.DeepClone(),
+                        ["node_id"] = field["node_id"]!.DeepClone(), ["text"] = "done", ["wait_for"] = "Updated 1 done",
+                    });
+                    Assert.AreEqual("ready", (string?)applied["observation"]!["wait_status"]);
+                    StringAssert.Contains((string?)applied["observation"]!["text"], "Updated 1 done");
+                    var other = await Call("browser_open", new JObject { ["url"] = origin.DirectURL + "/group" });
+                    Assert.IsTrue(Guid.TryParse(opened.Value<string>("group_id"), out _));
+                    Assert.AreEqual(opened.Value<string>("group_id"), other.Value<string>("group_id"));
+                    var group = new JObject { ["group_id"] = other.Value<string>("group_id") };
+                    var scope = new JObject { ["page_id"] = other.Value<string>("page_id") };
+                    var nodes = (JArray)other["observation"]!["nodes"]!;
+                    var fill = new JObject(scope) {
+                        ["capture_id"] = (string?)other["observation"]!["capture_id"],
+                        ["fields"] = new JArray(
+                            new JObject { ["node_id"] = (string?)nodes[0]["node_id"], ["text"] = "hello" },
+                            new JObject { ["node_id"] = (string?)nodes[1]["node_id"], ["text"] = "Two" }),
+                    };
+                    var invalid = new JObject(fill);
+                    invalid["fields"]![1]!["node_id"] = (string?)nodes[0]["node_id"];
+                    await Call("browser_fill", invalid, "invalid_arguments");
+                    var filled = await Call("browser_fill", fill);
+                    Assert.IsTrue(filled.Value<bool>("value_checked"));
+                    Assert.AreEqual(2, filled["checked_nodes"]!.Count());
+                    Assert.IsTrue(filled["observation"]!["nodes"]![1]!["options"]![1]!.Value<bool>("selected"));
+                    using var disconnected = await client.DeleteAsync(server.Endpoint);
+                    disconnected.EnsureSuccessStatusCode();
+                    client.DefaultRequestHeaders.Remove("Mcp-Session-Id");
+                    await InitializeAsync();
+                    var pages = (await Call("browser_list_pages", group))["pages"]!;
+                    Assert.AreEqual(2, pages.Count());
+                    var last = pages.Single(p => (string?)p["page_id"] == other.Value<string>("page_id"))["last_action"]!;
+                    Assert.AreEqual(filled.Value<string>("action_id"), last.Value<string>("action_id"));
+                    Assert.IsFalse(last.Value<bool>("automatic_replay_allowed"));
+                    var refreshed = await Call("browser_observe", scope);
+                    var change = await Call("browser_click", new JObject(scope) {
+                        ["capture_id"] = refreshed.Value<string>("capture_id"),
+                        ["node_id"] = (string?)refreshed["nodes"]![3]!["node_id"],
+                    });
+                    var linked = await Call("browser_click", new JObject(scope) {
+                        ["capture_id"] = (string?)change["observation"]!["capture_id"],
+                        ["node_id"] = (string?)change["observation"]!["nodes"]![2]!["node_id"], ["wait_for"] = "Last field",
+                    });
+                    Assert.AreEqual(other.Value<string>("page_id"), linked.Value<string>("page_id"));
+                    Assert.AreNotEqual(other.Value<string>("page_id"), linked.Value<string>("opened_page_id"));
+                    Assert.AreEqual(linked.Value<string>("opened_page_id"), (string?)linked["observation"]!["page_id"]);
+                    Assert.AreEqual("ready", (string?)linked["observation"]!["wait_status"]);
+                    Assert.AreEqual(3, (await Call("browser_list_pages", group))["pages"]!.Count());
+                    var verify = new JObject {
+                        ["action_id"] = change.Value<string>("action_id"),
+                        ["readback_action_id"] = opened.Value<string>("action_id"), ["expected_text"] = "Other option",
+                    };
+                    await Call("browser_verify_action", verify, "readback_unavailable");
+                    verify["readback_action_id"] = linked.Value<string>("action_id");
+                    var checkedResult = await Call("browser_verify_action", verify);
+                    Assert.AreEqual("verified", checkedResult.Value<string>("status"));
+                    Assert.AreEqual(linked.Value<string>("opened_page_id"), checkedResult.Value<string>("readback_page_id"));
+                    Assert.IsFalse(foregroundProcesses.Contains(store.RunningInstances.Single().ProcessID));
+                    return;
+                }
                 if (automatic)
                 {
                     var opened = await Task.WhenAll(
@@ -222,7 +336,9 @@ namespace YTray.Tests
                         var note = $"page-{pageNumber}-round-{i}";
                         var type = Node("Note");
                         type["text"] = note;
-                        Assert.IsFalse((await Call("browser_type", type)).Value<bool>("feedback_visible"));
+                        var typed = await Call("browser_type", type);
+                        Assert.IsFalse(typed.Value<bool>("feedback_visible"));
+                        state = (JObject)typed["observation"]!;
                         var click = await Call("browser_click", Node("Save"));
                         Assert.IsFalse(click.Value<bool>("feedback_visible"));
                         if (i == 0 && (pageNumber == 1 || checkPreview))
@@ -267,8 +383,8 @@ namespace YTray.Tests
                                 break;
                             }
                         }
-                        await Call("browser_scroll", new JObject { ["page_id"] = pageId, ["delta_y"] = 75 });
-                        state = await Observe();
+                        var scrolled = await Call("browser_scroll", new JObject { ["page_id"] = pageId, ["delta_y"] = 75 });
+                        state = (JObject)scrolled["observation"]!;
                         StringAssert.Contains((string)state["text"]!, "Saved " + note);
                     }
                 }
@@ -294,6 +410,12 @@ namespace YTray.Tests
                 Assert.AreEqual("failed", failure.Value<string>("status"));
                 Assert.AreEqual(503, failure.Value<int>("http_status"));
                 Assert.IsTrue(failure.Value<bool>("dom_changed"));
+                Assert.IsTrue(failure.Value<bool>("requires_observation"));
+                await Call("browser_click", new JObject(source) {
+                    ["capture_id"] = optimistic["observation"]!["capture_id"]!.DeepClone(),
+                    ["node_id"] = "n1",
+                }, "stale_node");
+                current = await Call("browser_observe", source);
                 var write = await Call("browser_click", Target("Submit change"));
                 var written = await Call("browser_verify_action", new JObject
                 {
@@ -301,6 +423,7 @@ namespace YTray.Tests
                     ["expected_request"] = new JObject { ["method"] = "POST", ["path"] = "/verify/save" },
                 });
                 Assert.AreEqual("observed", written.Value<string>("status"));
+                Assert.IsTrue(written.Value<bool>("requires_observation"));
                 Assert.IsFalse(written.Value<bool>("dom_changed"));
                 var readback = await Call("browser_open", new JObject
                 {
@@ -312,6 +435,7 @@ namespace YTray.Tests
                     ["readback_action_id"] = readback["action_id"]!.DeepClone(),
                 });
                 Assert.AreEqual("verified", completed.Value<string>("status"));
+                current = await Call("browser_observe", source);
 
                 async Task NativeType(string text)
                 {
@@ -321,7 +445,7 @@ namespace YTray.Tests
                     var typed = await Call("browser_type", input);
                     Assert.AreEqual("native", typed.Value<string>("input_method"));
                     Assert.IsTrue(typed.Value<bool>("value_checked"));
-                    current = await Call("browser_observe", source);
+                    current = (JObject)typed["observation"]!;
                     Assert.AreEqual("hidden", current.Value<string>("visibility"));
                     StringAssert.Contains(current.Value<string>("text")!, text);
                 }
@@ -354,7 +478,7 @@ namespace YTray.Tests
                     ["instance_id"] = instance.Id, ["url"] = origin.DirectURL + "?other-group", ["group_name"] = "Independent",
                 });
                 await Call("browser_observe", new JObject { ["page_id"] = separate["page_id"]!.DeepClone() });
-                server.ResumeHandoff(id);
+                await server.ResumeHandoffAsync(id, CancellationToken.None);
                 Assert.AreEqual("resumed", (await waiting).Value<string>("status"));
                 var scroll = new JObject(secondPage) { ["delta_y"] = -75 };
                 await Call("browser_scroll", scroll, "stale_node");
@@ -398,7 +522,9 @@ namespace YTray.Tests
                 };
 
                 var applicant = "测试申请者 " + scenario;
-                await call("browser_type", new JObject(Target("Applicant")) { ["text"] = applicant });
+                var typed = await call("browser_type", new JObject(Target("Applicant")) { ["text"] = applicant });
+                state = (JObject)typed["observation"]!;
+                Assert.AreEqual(frameId, state.Value<int>("frame_id"));
                 var prepare = Target("Prepare application");
                 await call("browser_click", prepare);
                 await call("browser_click", prepare, "stale_node");

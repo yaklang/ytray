@@ -76,6 +76,12 @@ namespace YTray.Core.BrowserUse
             catch (Exception error) { DiagnosticLog.Error("browser-use.host.unregister", error); }
         }
 
+        // Standard I/O is blocking on .NET Framework. Keep one pump per
+        // direction for the lifetime of this native process, off the pool.
+        private static Task Relay(Stream source, Stream destination) =>
+            Task.Factory.StartNew(() => source.CopyTo(destination), CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
         internal static int Run()
         {
             try
@@ -108,8 +114,8 @@ namespace YTray.Core.BrowserUse
                 using var pipe = new NamedPipeClientStream(".", PipeName(port), PipeDirection.InOut, PipeOptions.Asynchronous);
                 pipe.Connect(2_000);
                 BrowserUseWire.WriteAsync(pipe, first, CancellationToken.None).GetAwaiter().GetResult();
-                var toYTray = Task.Run(() => input.CopyToAsync(pipe));
-                var toBrowser = pipe.CopyToAsync(output);
+                var toYTray = Relay(input, pipe);
+                var toBrowser = Relay(pipe, output);
                 Task.WhenAny(toYTray, toBrowser).GetAwaiter().GetResult().GetAwaiter().GetResult();
                 return 0;
             }
@@ -139,11 +145,15 @@ namespace YTray.Core.BrowserUse
 
         internal static async Task WriteAsync(Stream stream, JObject message, CancellationToken cancellation)
         {
-            var bytes = Utf8.GetBytes(message.ToString(Formatting.None));
-            if (bytes.Length > MaxMessageBytes) throw new InvalidDataException("Native Messaging frame exceeds size limit");
-            var header = BitConverter.GetBytes(bytes.Length);
-            await stream.WriteAsync(header, 0, header.Length, cancellation).ConfigureAwait(false);
-            await stream.WriteAsync(bytes, 0, bytes.Length, cancellation).ConfigureAwait(false);
+            // The relay copies byte streams. Write the frame in one operation
+            // so a four-byte prefix does not wake the relay on its own.
+            var json = message.ToString(Formatting.None);
+            var length = Utf8.GetByteCount(json);
+            if (length > MaxMessageBytes) throw new InvalidDataException("Native Messaging frame exceeds size limit");
+            var frame = new byte[sizeof(int) + length];
+            BitConverter.GetBytes(length).CopyTo(frame, 0);
+            Utf8.GetBytes(json, 0, json.Length, frame, sizeof(int));
+            await stream.WriteAsync(frame, 0, frame.Length, cancellation).ConfigureAwait(false);
             await stream.FlushAsync(cancellation).ConfigureAwait(false);
         }
 

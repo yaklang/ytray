@@ -92,7 +92,11 @@ YTray 提供工具和执行能力，模型由 MCP 客户端选择和调用。使
 | `focus_browser_instance` | 将指定运行实例切到前台 |
 | `stop_browser_instance` | 停止实例并保留历史 |
 
-### 浏览器页面：4 个工具
+### 浏览器页面
+
+浏览器页面网关提供 13 个 `browser_*` 工具。使用 YTray 启动带配套扩展的实例后，可按标签页观察、操作并验证结果。文件共享需要用户在支持 MCP 表单提问的客户端内确认。详见 [Browser Use 与 Computer Use](../docs/browser-use.md)。
+
+以下四个 CDP 工具也可继续使用。
 
 | 函数 | 功能 |
 | --- | --- |
@@ -101,7 +105,7 @@ YTray 提供工具和执行能力，模型由 MCP 客户端选择和调用。使
 | `get_page_content` | 读取当前可见页面的标题、URL、文本和可选 HTML，支持限制文本长度 |
 | `evaluate_javascript` | 在指定实例的当前页面执行 JavaScript 并返回结果 |
 
-页面工具通过浏览器 CDP 工作，不依赖系统 AX 树。实例结果不包含代理密码或 Profile 路径；页面本身的文字、URL 和 JavaScript 结果仍可能包含用户数据。
+这四个工具通过浏览器 CDP 工作，不依赖系统 AX 树。实例结果不包含代理密码或 Profile 路径；页面本身的文字、URL 和 JavaScript 结果仍可能包含用户数据。
 
 ### 连接配置
 

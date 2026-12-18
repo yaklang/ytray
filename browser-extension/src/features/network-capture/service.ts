@@ -593,6 +593,9 @@ function errorRecord(details: Browser.webRequest.OnErrorOccurredDetails): void {
   commit(session, details.tabId, record);
 }
 
+// Firefox rejects Chromium's extraHeaders flag during listener registration,
+// aborting background startup before the popup can request its state.
+const extraHeaders = import.meta.env.FIREFOX ? [] : ['extraHeaders' as const];
 browser.webRequest.onBeforeRequest.addListener((details) => {
   dispatchCaptureEvent(onBeforeRequest, details);
   return undefined;
@@ -600,13 +603,13 @@ browser.webRequest.onBeforeRequest.addListener((details) => {
 browser.webRequest.onBeforeSendHeaders.addListener((details) => {
   dispatchCaptureEvent(onBeforeSendHeaders, details);
   return undefined;
-}, { urls: ['<all_urls>'], types: [...CAPTURED_RESOURCE_TYPES] }, ['requestHeaders', 'extraHeaders']);
+}, { urls: ['<all_urls>'], types: [...CAPTURED_RESOURCE_TYPES] }, ['requestHeaders', ...extraHeaders]);
 browser.webRequest.onBeforeRedirect.addListener((details) => {
   dispatchCaptureEvent(onBeforeRedirect, details);
-}, { urls: ['<all_urls>'], types: [...CAPTURED_RESOURCE_TYPES] }, ['responseHeaders', 'extraHeaders']);
+}, { urls: ['<all_urls>'], types: [...CAPTURED_RESOURCE_TYPES] }, ['responseHeaders', ...extraHeaders]);
 browser.webRequest.onCompleted.addListener((details) => {
   dispatchCaptureEvent(completeRecord, details);
-}, { urls: ['<all_urls>'], types: [...CAPTURED_RESOURCE_TYPES] }, ['responseHeaders', 'extraHeaders']);
+}, { urls: ['<all_urls>'], types: [...CAPTURED_RESOURCE_TYPES] }, ['responseHeaders', ...extraHeaders]);
 browser.webRequest.onErrorOccurred.addListener((details) => {
   dispatchCaptureEvent(errorRecord, details);
 }, { urls: ['<all_urls>'], types: [...CAPTURED_RESOURCE_TYPES] });

@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
+import { verifyBrowserFiles } from './verify-browser-files.mjs';
+import { verifyLiveTargets } from './verify-live-targets.mjs';
 import { startBrowserUseFixture } from './browser-use-fixture.mjs';
 import { resolveChromiumPath } from './resolve-chromium.mjs';
 
@@ -24,42 +26,57 @@ try {
   context.setDefaultTimeout(8_000);
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   // Stand in for the native peer and exercise the production extension request handlers.
-  await worker.evaluate(() => {
+  const multiplex = process.env.YTRAY_BROWSER_USE_LEGACY !== '1';
+  await worker.evaluate((multiplex) => {
     const ports = new Map();
     const hellos = new Map();
     const replies = new Map();
     const selections = new Map();
     let nextPage = 0;
+    const fixture = { ports, hellos, replies, selections, connections: 0 };
     chrome.runtime.connectNative = () => {
+      fixture.connections++;
       const listeners = new Set();
       const disconnectListeners = new Set();
+      const routes = new Map();
       const send = (message) => listeners.forEach((callback) => callback(message));
-      let key;
+      const disconnect = () => {
+        for (const id of routes.values()) ports.delete(id);
+        routes.clear();
+        disconnectListeners.forEach((callback) => callback());
+      };
       return {
         onMessage: { addListener: (callback) => listeners.add(callback) },
         onDisconnect: { addListener: (callback) => disconnectListeners.add(callback) },
-        disconnect: () => {
-          if (ports.get(key) === send) ports.delete(key);
-          disconnectListeners.forEach((callback) => callback());
-        },
+        disconnect,
         postMessage: (message) => {
+          const channel = message.channel;
           if (message.type === 'instance' || message.type === 'share') {
-            key = message.type === 'instance' ? 'instance' : `page-${++nextPage}`;
-            ports.set(key, send);
+            const instance = message.type === 'instance';
+            if (instance) fixture.interrupt = disconnect;
+            const key = instance ? 'instance' : `page-${++nextPage}`;
+            routes.set(channel, key);
+            const deliver = (input) => send(channel ? { ...input, channel } : input);
+            ports.set(key, deliver);
             hellos.set(key, message);
-            queueMicrotask(() => send({
+            queueMicrotask(() => deliver({
               type: 'ready', version: 1, page_id: key, workflow: true, action_evidence: message.action_evidence === true,
+              page_channels: instance && multiplex && message.page_channels === true,
               frame_capture: message.frame_capture === true,
               verification_handoff: message.verification_handoff === true,
             }));
           }
           if (message.type === 'response') replies.get(message.id)?.(message);
-          if (message.type === 'element_selected') selections.set(key, message);
+          if (message.type === 'element_selected') selections.set(routes.get(channel), message);
+          if (message.type === 'close') {
+            ports.delete(routes.get(channel));
+            routes.delete(channel);
+          }
         },
       };
     };
-    globalThis.browserUseFixture = { ports, hellos, replies, selections };
-  });
+    globalThis.browserUseFixture = fixture;
+  }, multiplex);
   const [foreground] = context.pages();
   const popup = await context.newPage();
   await popup.goto(new URL('/popup.html', worker.url()).href);
@@ -118,6 +135,12 @@ try {
     call('instance', 'open', { url: origin + '/second', background: true, group_id }),
   ]);
   assert.equal((await hello(second.page_id)).group_id, group_id);
+  if (multiplex) {
+    assert.equal(await worker.evaluate(() => globalThis.browserUseFixture.connections), 1);
+    assert.notEqual((await hello(first.page_id)).channel, (await hello(second.page_id)).channel);
+  } else {
+    assert.equal((await hello(first.page_id)).channel, undefined);
+  }
   assert.notEqual(first.page_id, second.page_id);
   await target.waitForURL(origin + '/first');
   await secondTab.waitForURL(origin + '/second');
@@ -137,6 +160,337 @@ try {
   assert.equal((await click()).feedback_visible, false);
   assert.equal(await target.locator('#apply').getAttribute('data-clicks'), '1');
   assert.equal(await secondTab.locator('#apply').getAttribute('data-clicks'), null);
+  assert.equal(await active(), foregroundId);
+
+  // A remounted field is recoverable only within the original document, form and identity.
+  await secondTab.evaluate(() => {
+    const field = document.createElement('input');
+    field.id = 'delayed';
+    field.setAttribute('aria-label', 'Async field');
+    field.disabled = true;
+    document.body.append(field);
+    setTimeout(() => { field.disabled = false; }, 350);
+  });
+  const ready = await call(second.page_id, 'observe', { capture_id: randomUUID(), wait_for: 'Async field' });
+  assert.equal(ready.wait_status, 'ready');
+  const field = ready.nodes.find((node) => node.label === 'Async field');
+  assert(field && !field.disabled);
+  const typeField = (error) => call(second.page_id, 'type', {
+    capture_id: ready.capture_id, node_id: field.node_id, text: 'typed just once',
+  }, error);
+  await secondTab.locator('#delayed').evaluate((old) => {
+    const next = old.cloneNode();
+    next.disabled = true;
+    next.addEventListener('input', () => { next.dataset.count = Number(next.dataset.count || 0) + 1; });
+    old.replaceWith(next);
+    setTimeout(() => { next.disabled = false; }, 220);
+  });
+  assert.equal((await typeField()).recovered, true);
+  assert.equal(await secondTab.locator('#delayed').getAttribute('data-count'), '1');
+  await secondTab.locator('#delayed').evaluate((old) => {
+    const changed = old.cloneNode();
+    changed.setAttribute('aria-label', 'Different field');
+    old.replaceWith(changed);
+  });
+  await typeField('stale_node');
+  await secondTab.locator('#delayed').evaluate((el) => el.remove());
+  // A matching control and its readback must survive both the extension and MCP preview limits.
+  await secondTab.evaluate(() => {
+    const section = document.createElement('section');
+    section.id = 'long-form';
+    section.innerHTML = '<p>' + 'intro '.repeat(950) + '</p>' +
+      '<fieldset disabled>' + '<button>Target field</button>'.repeat(30) + '</fieldset>' +
+      '<button>Other</button>'.repeat(400) +
+      '<input aria-label="Target field"><output>Late confirmation</output>';
+    document.body.append(section);
+  });
+  const longRead = (args) => call(second.page_id, 'observe', { capture_id: randomUUID(), ...args });
+  // Count only the isolated collector result, before the service worker
+  // adds frame metadata. A small MCP reply must not hide a full DOM transfer.
+  await worker.evaluate(() => {
+    const execute = chrome.scripting.executeScript;
+    const sizes = new Map();
+    globalThis.browserUseFixture.collector = { execute, sizes };
+    chrome.scripting.executeScript = async (injection, ...args) => {
+      const results = await execute.call(chrome.scripting, injection, ...args);
+      const input = injection.args?.[0];
+      if (input?.shared && input.captureId && input.options?.includeDom) {
+        sizes.set(input.captureId, new TextEncoder().encode(JSON.stringify(results[0].result)).length);
+      }
+      return results;
+    };
+  });
+  const full = await longRead({});
+  assert(full.truncated && !full.nodes.some((node) => node.label === 'Target field' && !node.disabled));
+  const late = await longRead({ wait_for: 'target FIELD' });
+  assert.equal(late.wait_status, 'ready');
+  assert(late.nodes.slice(0, 24).some((node) => node.label === 'Target field' && !node.disabled));
+  const confirmation = await longRead({ wait_for: 'Late confirmation' });
+  assert.equal(confirmation.wait_status, 'ready');
+  assert(confirmation.text.slice(0, 1200).includes('Late confirmation'));
+  const focused = await longRead({ query: 'Target field' });
+  const bytes = (result) => Buffer.byteLength(JSON.stringify(result));
+  const observationBytes = { full: bytes(full), query: bytes(focused) };
+  const collectorBytes = await worker.evaluate(([fullId, queryId]) => {
+    const { execute, sizes } = globalThis.browserUseFixture.collector;
+    chrome.scripting.executeScript = execute;
+    delete globalThis.browserUseFixture.collector;
+    return { full: sizes.get(fullId), query: sizes.get(queryId) };
+  }, [full.capture_id, focused.capture_id]);
+  assert(collectorBytes.full > 0 && collectorBytes.full <= observationBytes.full);
+  assert(collectorBytes.query > 0 && collectorBytes.query <= observationBytes.query);
+  assert(observationBytes.query < observationBytes.full);
+  assert.equal(focused.matched_controls, 31);
+  assert.equal(focused.nodes.length, 24);
+  assert(focused.truncated && focused.nodes.every((node) => node.label === 'Target field'));
+  assert.equal(focused.nodes[0].tag, 'input');
+  await call(second.page_id, 'type', { capture_id: focused.capture_id, node_id: focused.nodes[0].node_id, text: 'late value' });
+  assert.equal(await secondTab.locator('#long-form input').inputValue(), 'late value');
+  const readText = await longRead({ query: 'Late confirmation' });
+  assert.equal(readText.matched_controls, 0);
+  assert(readText.text.includes('Late confirmation') && readText.text.length <= 600);
+  const missing = await longRead({ query: 'not on this page' });
+  assert.equal(missing.text, '');
+  assert.deepEqual(missing.nodes, []);
+  // Late, hidden and nested matches share a query. Re-read after a DOM edit.
+  await secondTab.evaluate(() => {
+    const section = document.createElement('section');
+    section.id = 'sparse';
+    section.innerHTML = '<ul>' + '<li>Line<button>Inspect</button></li>'.repeat(1200) +
+      '<li><label>Lookup   終点 <input></label></li></ul>' +
+      '<div hidden><button>Lookup hidden</button></div><button disabled>Lookup disabled</button>' +
+      '<span id="label">Lookup label</span><button role="button" aria-labelledby="label"></button>';
+    const host = document.createElement('div');
+    host.attachShadow({ mode: 'open' }).innerHTML = '<button>Lookup shadow</button>';
+    section.prepend(host);
+    document.body.append(section);
+  });
+  const sparse = await longRead({ query: 'lookup' });
+  assert.equal(sparse.matched_controls, 4);
+  assert.deepEqual(sparse.nodes.map(n => n.label), ['Lookup shadow', 'Lookup 終点', 'Lookup label', 'Lookup disabled']);
+  await secondTab.evaluate(() => {
+    document.querySelector('#sparse').remove();
+  });
+  assert.equal((await longRead({ query: 'lookup' })).matched_controls, 0);
+  // Pack short multibyte labels up to the UTF-8 budget. Leave only three
+  // bytes for a four-byte emoji, then check that a full emoji fits too.
+  for (const room of [3, 4]) {
+    await secondTab.evaluate((room) => {
+      const content = document.createElement('div');
+      content.id = 'byte-boundary';
+      const label = '条目😀';
+      const lineBytes = new TextEncoder().encode(label).length + 1;
+      content.innerHTML = ('<p>' + label + '</p>').repeat(1000);
+      const pad = 20480 - lineBytes * 1000 - room - 1;
+      content.append('x'.repeat(pad - 8) + 'end-here');
+      const tail = document.createElement('p');
+      tail.textContent = '😀尾部';
+      content.append(tail);
+      document.body.prepend(content);
+    }, room);
+    const boundary = await longRead({ query: 'end-here' });
+    assert(boundary.truncated && boundary.text.includes('end-here'));
+    assert(!boundary.text.includes('\uFFFD') && !boundary.text.includes('尾部'));
+    assert.equal(boundary.text.includes('😀'), room === 4);
+    await secondTab.locator('#byte-boundary').evaluate(el => el.remove());
+  }
+  // Drop the collector while the document grant is still live. The next
+  // observation must recover its code, see the new DOM and renew handles.
+  await worker.evaluate(async (tabId) => {
+    await chrome.scripting.executeScript({
+      target: { tabId }, world: 'ISOLATED',
+      func: () => Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.context.registry.v1')),
+    });
+  }, all.find((tab) => tab.url === origin + '/second').id);
+  await secondTab.locator('#long-form').evaluate(el => el.prepend('Current text'));
+  const summaryRead = await longRead({ detail: 'summary' });
+  assert(summaryRead.truncated && summaryRead.text.includes('Current text'));
+  assert.deepEqual(summaryRead.nodes, []);
+  const lookup = await longRead({ detail: 'summary', query: 'Target field' });
+  assert.equal(lookup.matched_controls, 31);
+  assert.deepEqual(lookup.nodes, []);
+  // Simulate a lost isolated grant between two reads of the same document.
+  const revoked = await worker.evaluate(async (tabId) => {
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId }, world: 'ISOLATED',
+      func: () => {
+        const key = Symbol.for('com.yaklang.browser.use.grant.v1');
+        return Reflect.has(globalThis, key) && Reflect.deleteProperty(globalThis, key);
+      },
+    });
+    return injection.result;
+  }, all.find((tab) => tab.url === origin + '/second').id);
+  assert.equal(revoked, true);
+  await call(second.page_id, 'observe', { capture_id: randomUUID() }, 'stale_document');
+  await secondTab.locator('#long-form').evaluate((el) => el.remove());
+  await secondTab.evaluate(() => {
+    const form = document.createElement('form');
+    form.id = 'dynamic';
+    form.innerHTML = '<input id="replace-me" aria-label="Remount"><select aria-label="Category"><option>Choose</option>' +
+      '<optgroup disabled><option>Unavailable</option></optgroup><option value="t">Technology</option>' +
+      '<option value="b">Duplicate</option><option value="c">Duplicate</option></select>' +
+      '<div contenteditable aria-label="Body"><p>Old <strong>text</strong></p></div>';
+    form.querySelector('input').oninput = (e) => {
+      const next = e.target.cloneNode();
+      next.value = e.target.value;
+      form.dataset.edits = String(Number(form.dataset.edits || 0) + 1);
+      e.target.replaceWith(next);
+    };
+    document.body.append(form);
+  });
+  const fields = await longRead({});
+  const set = (label, text, error) => call(second.page_id, 'type', {
+    capture_id: fields.capture_id, node_id: fields.nodes.find((node) => node.label === label).node_id, text,
+  }, error);
+  const menu = fields.nodes.find((node) => node.label === 'Category');
+  assert(menu.options.some((option) => option.label === 'Technology'));
+  assert(menu.options.find((option) => option.label === 'Unavailable').disabled);
+  await set('Category', 'Duplicate', 'ambiguous_option');
+  await set('Category', 'Unavailable', 'option_unavailable');
+  assert.equal(await secondTab.locator('#dynamic select').inputValue(), 'Choose');
+  assert.equal((await set('Category', 'Technology')).value_checked, true);
+  assert.equal(await secondTab.locator('#dynamic select').inputValue(), 't');
+  assert.equal((await set('Remount', 'once')).recovered, true);
+  assert.equal(await secondTab.locator('#dynamic').getAttribute('data-edits'), '1');
+  assert.equal((await set('Body', '第一段\n第二段')).value_checked, true);
+  assert.deepEqual(await secondTab.locator('#dynamic div p').allInnerTexts(), ['第一段', '第二段']);
+  const fill = (...entries) => call(second.page_id, 'fill', {
+    capture_id: fields.capture_id, action_id: randomUUID().replaceAll('-', ''),
+    fields: entries.map(([label, text]) => ({ node_id: fields.nodes.find((n) => n.label === label).node_id, text })),
+  });
+  const filled = await fill(['Remount', 'new'], ['Category', 'Technology'], ['Body', '第一行\n第二行']);
+  assert.equal(filled.value_checked, true);
+  assert.equal(filled.checked_nodes.length, 3);
+  assert.deepEqual(await secondTab.locator('#dynamic div p').allInnerTexts(), ['第一行', '第二行']);
+  const partial = await fill(['Remount', 'again'], ['Category', 'Unavailable'], ['Body', 'never']);
+  assert.equal(partial.status, 'partial');
+  assert.equal(partial.reason, 'option_unavailable');
+  assert.equal(partial.automatic_replay_allowed, false);
+  assert.equal(partial.checked_nodes.length, 1);
+  assert.deepEqual(await secondTab.locator('#dynamic div p').allInnerTexts(), ['第一行', '第二行']);
+  await secondTab.locator('#dynamic div').evaluate((el) => {
+    el.oninput = () => { el.textContent = el.textContent.replace(/[\r\n]/g, ''); };
+  });
+  await set('Body', 'Line one\nLine two', 'input_rejected');
+  await secondTab.locator('#dynamic').evaluate((el) => el.remove());
+
+  // Make the slot empty for exactly one readback without relying on the
+  // background tab's timer resolution. The next read must not edit it again.
+  await secondTab.evaluate(() => {
+    const container = document.createElement('div');
+    const input = document.createElement('input');
+    input.id = 'pending-remount';
+    input.setAttribute('aria-label', 'Pending remount');
+    container.oninput = () => {
+      container.dataset.edits = String(Number(container.dataset.edits || 0) + 1);
+      const slot = document.createElement('template');
+      slot.id = 'pending-slot';
+      slot.content.append(input.cloneNode());
+      input.replaceWith(slot);
+    };
+    container.append(input);
+    document.body.append(container);
+  });
+  const pending = await longRead({ query: 'Pending remount' });
+  await worker.evaluate(() => {
+    const execute = chrome.scripting.executeScript;
+    globalThis.browserUseFixture.execute = execute;
+    chrome.scripting.executeScript = async (injection, ...args) => {
+      const results = await execute.call(chrome.scripting, injection, ...args);
+      if (results[0]?.result?.code === 'node_not_actionable') {
+        await execute.call(chrome.scripting, {
+          target: injection.target, world: 'ISOLATED',
+          func: () => {
+            const field = document.querySelector('#pending-retry');
+            if (!field) return;
+            field.disabled = false;
+            field.after(document.createTextNode('请拖动滑块完成拼图'));
+          },
+        });
+      }
+      if (results[0]?.result?.pendingRemount) {
+        await execute.call(chrome.scripting, {
+          target: injection.target, world: 'ISOLATED',
+          func: () => {
+            const slot = document.querySelector('#pending-slot');
+            slot.replaceWith(slot.content);
+          },
+        });
+      }
+      return results;
+    };
+  });
+  try {
+    const receipt = await call(second.page_id, 'type', {
+      capture_id: pending.capture_id, node_id: pending.nodes[0].node_id, text: 'kept',
+    });
+    assert(receipt.value_checked && receipt.recovered);
+    assert.equal(await secondTab.locator('#pending-remount').inputValue(), 'kept');
+    assert.equal(await secondTab.locator('#pending-remount').evaluate((el) => el.parentElement.dataset.edits), '1');
+
+    // The first edit unmounts the next input. The second unmounts the first
+    // during final verification. A changed or duplicate successor must stop.
+    for (const variant of ['same', 'renamed', 'duplicate', 'cleared', 'handoff']) {
+      await secondTab.evaluate((variant) => {
+        const form = document.createElement('form');
+        form.id = 'dependent';
+        form.innerHTML = '<input id="dep1" aria-label="Dependent one"><input id="dep2" aria-label="Dependent two">';
+        form.dataset.events = '';
+        form.oninput = ({ target }) => {
+          form.dataset.events += target.id;
+          const other = form.querySelector(target.id === 'dep1' ? '#dep2' : '#dep1');
+          const slot = document.createElement('template');
+          slot.id = 'pending-slot';
+          const next = other.cloneNode();
+          slot.content.append(next);
+          if (variant === 'handoff') slot.content.append(document.createTextNode('请拖动滑块完成拼图'));
+          if (variant === 'renamed') next.name = 'unrelated';
+          if (variant === 'duplicate') slot.content.append(next.cloneNode());
+          if (variant === 'cleared' && target.id === 'dep2') next.value = '';
+          other.replaceWith(slot);
+        };
+        document.body.append(form);
+      }, variant);
+      const view = await longRead({ query: 'Dependent' });
+      const fields = view.nodes.map((node) => ({ node_id: node.node_id, text: node.label }));
+      const batch = await call(second.page_id, 'fill', {
+        action_id: randomUUID().replaceAll('-', ''), capture_id: view.capture_id, fields,
+      });
+      assert.equal(batch.status, variant === 'same' ? 'applied' : 'partial', variant);
+      if (variant === 'same') assert.deepEqual(batch.checked_nodes, fields.map((f) => f.node_id));
+      else assert.equal(batch.automatic_replay_allowed, false);
+      if (variant === 'handoff') assert.equal(batch.verification_required, 'slider');
+      if (variant === 'cleared') assert.deepEqual(batch.unconfirmed_nodes, [fields[0].node_id]);
+      const form = secondTab.locator('#dependent');
+      assert.equal(await form.getAttribute('data-events'), ['same', 'cleared'].includes(variant) ? 'dep1dep2' : 'dep1');
+      await form.evaluate((el) => el.remove());
+    }
+
+    // A challenge arriving between attempts must hand off without writing.
+    await secondTab.evaluate(() => {
+      const slot = document.createElement('div');
+      slot.innerHTML = '<input disabled id="pending-retry" aria-label="Blocked edit">';
+      document.body.append(slot);
+    });
+    const blocked = await longRead({ query: 'Blocked edit' });
+    const paused = await call(second.page_id, 'type', {
+      capture_id: blocked.capture_id, node_id: blocked.nodes[0].node_id, text: 'never',
+    });
+    assert.equal(paused.verification_required, 'slider');
+    const field = secondTab.locator('#pending-retry');
+    assert.equal(await field.inputValue(), '');
+    await field.evaluate(el => el.parentElement.remove());
+  } finally {
+    await worker.evaluate(() => {
+      chrome.scripting.executeScript = globalThis.browserUseFixture.execute;
+      delete globalThis.browserUseFixture.execute;
+    });
+  }
+  await secondTab.locator('#pending-remount').evaluate((el) => el.parentElement.remove());
+  await verifyLiveTargets(secondTab, second.page_id, call);
+  const timeout = await call(second.page_id, 'observe', { capture_id: randomUUID(), wait_for: 'Never created' });
+  assert.equal(timeout.wait_status, 'timeout');
+  assert(timeout.nodes.some((node) => node.label === 'Apply'));
   assert.equal(await active(), foregroundId);
 
   await secondTab.evaluate(() => {
@@ -252,12 +606,15 @@ try {
   }));
   const pageId = frameworks[0].pageId;
   const linkCapture = await observe(pageId);
+  const linkAction = randomUUID().replaceAll('-', '');
   const [opened, linkResult] = await Promise.all([
     context.waitForEvent('page'),
-    nodeAction(pageId, 'click', linkCapture, 'Open another tab'),
+    nodeAction(pageId, 'click', linkCapture, 'Open another tab', { action_id: linkAction }),
   ]);
   await opened.waitForURL(origin + '/destination');
   assert(linkResult.opened_page_id);
+  assert.equal((await hello(linkResult.opened_page_id)).opener_action_id, linkAction);
+  assert.equal((await hello(linkResult.opened_page_id)).group_id, group_id);
   assert.equal((await observe(linkResult.opened_page_id)).url, origin + '/destination');
   assert.equal(await active(), foregroundId);
   assert.equal(await foreground.evaluate(() => document.activeElement?.id), 'marker');
@@ -316,6 +673,8 @@ try {
       <output id="network-result"></output>
       <label>Trust input <input id="trust-input"></label>
       <label>Reset input <input id="reset-input"></label>
+      <label>Volume <input id="volume" type="range" min="0" max="10" step="0.5" value="4"></label>
+      <label>Locked <input type="range" disabled></label>
       <div contenteditable="true" aria-label="Rich editor" id="rich"><strong>ab</strong><em>cd</em></div>`;
     document.body.prepend(scenario);
     const paths = ['/workflow-unavailable', '/workflow-optimistic', '/workflow-interrupted'];
@@ -357,6 +716,24 @@ try {
   await nodeAction(checkPage.pageId, 'type', probe, 'Trust input',
     { text: 'reject-by-page', input_method: 'native' }, 'input_rejected');
 
+  const volume = checkPage.page.locator('#volume');
+  assert.deepEqual(probe.nodes.find((n) => n.label === 'Volume').range, { min: '0', max: '10', step: '0.5', value: '4' });
+  await volume.evaluate((element) => {
+    element.addEventListener('change', () => { element.dataset.changes = String(Number(element.dataset.changes || 0) + 1) });
+  });
+  for (const text of ['11', '3.1', '5.', '', 'bad']) {
+    await nodeAction(checkPage.pageId, 'type', probe, 'Volume', { text }, 'invalid_range_value');
+  }
+  assert.equal(await volume.inputValue(), '4');
+  assert.equal(await volume.getAttribute('data-changes'), null);
+  await nodeAction(checkPage.pageId, 'type', probe, 'Locked', { text: '5' }, 'node_not_actionable');
+  const adjusted = await nodeAction(checkPage.pageId, 'type', probe, 'Volume', { text: '6.50' });
+  assert.equal(adjusted.value_checked, true);
+  assert.equal(adjusted.range_value, '6.5');
+  assert.equal(await volume.inputValue(), '6.5');
+  assert.equal(await volume.getAttribute('data-changes'), '1');
+  assert.equal(await active(), foregroundId);
+
   const editor = checkPage.page.locator('#rich');
   await editor.evaluate((element) => {
     element.focus({ preventScroll: true });
@@ -370,6 +747,9 @@ try {
   await nodeAction(checkPage.pageId, 'type', probe, 'Rich editor', { text: '中', mode: 'insert' });
   assert.equal(await editor.locator('strong').textContent(), 'a中b');
   assert.equal(await editor.locator('em').textContent(), 'cd');
+  await nodeAction(checkPage.pageId, 'type', probe, 'Rich editor', { text: '追加', mode: 'append' });
+  assert.equal(await editor.textContent(), 'a中bcd追加');
+  assert.equal(await editor.locator('strong').textContent(), 'a中b');
 
   const cdp = await context.newCDPSession(checkPage.page);
   await checkPage.page.locator('#trust-input').evaluate((element) => element.focus({ preventScroll: true }));
@@ -404,6 +784,7 @@ try {
   assert.equal(newUrl.status, 'verified');
   assert.equal(newUrl.url_changed, true);
 
+  await verifyBrowserFiles({ origin, context, call, hello, observe, nodeAction, group_id });
   const embeddedUrl = origin + '/embedded';
   const embedded = await call('instance', 'open', { url: embeddedUrl, group_id });
   const embeddedPage = context.pages().find((entry) => entry.url() === embeddedUrl);
@@ -420,6 +801,9 @@ try {
   const observeForm = () => call(embedded.page_id, 'observe', { frame_id: outer.frames[0].frame_id, capture_id: randomUUID() });
   const formState = await observeForm();
   assert.equal(formState.frame_id, outer.frames[0].frame_id);
+  assert(!outer.nodes.some((node) => node.webmcp));
+  assert.deepEqual(formState.nodes.filter((node) => node.webmcp).map((node) => [node.webmcp.name, node.label]),
+    [['embedded_field', 'Applicant']]);
   await nodeAction(embedded.page_id, 'type', formState, 'Applicant', { text: '中文测试' });
   await nodeAction(embedded.page_id, 'click', formState, 'Prepare application');
   await nodeAction(embedded.page_id, 'click', formState, 'Prepare application', undefined, 'stale_node');
@@ -454,6 +838,46 @@ try {
   await embeddedDocument.waitForURL(origin + '/embedded-form?second=1');
   await nodeAction(embedded.page_id, 'click', modal, 'Confirm application', undefined, 'stale_node');
 
+  // The inner document can survive a parent history transition. Disallow
+  // actions from the old frame chain, then re-observe in the new context.
+  const parent = embeddedPage.frames().find((frame) => frame.url() === origin + '/embedded-form?second=1');
+  await parent.evaluate(() => {
+    const frame = document.createElement('iframe');
+    frame.src = '/embedded-form?depth=2';
+    document.body.prepend(frame);
+  });
+  const child = embeddedPage.frameLocator('iframe[title="Application"]').frameLocator('iframe[src$="depth=2"]');
+  await child.getByRole('button', { name: 'Prepare application' }).waitFor();
+  const nested = (await observe(embedded.page_id)).frames.find((frame) => frame.url.endsWith('?depth=2'));
+  assert.equal(nested.parent_frame_id, outer.frames[0].frame_id);
+  const read = () => call(embedded.page_id, 'observe', { frame_id: nested.frame_id, capture_id: randomUUID() });
+  const old = await read();
+  await parent.evaluate(() => history.replaceState({}, '', '?new-parent'));
+  await nodeAction(embedded.page_id, 'type', old, 'Applicant', { text: 'wrong' }, 'stale_node');
+  assert.equal(await child.getByLabel('Applicant').inputValue(), '');
+  const leaf = embeddedPage.frames().find((frame) => frame.url().endsWith('?depth=2'));
+  await leaf.evaluate(() => {
+    const panel = document.createElement('section');
+    document.body.prepend(panel);
+    const tree = panel.attachShadow({ mode: 'open' });
+    tree.innerHTML = '<div></div><div></div>';
+    [...tree.children].forEach((host, index) => {
+      const root = host.attachShadow({ mode: 'open' });
+      root.innerHTML = '<div id="stable"><div id="wrapper"><div id="editor" contenteditable aria-label="Editor ' + index + '">initial</div></div></div>';
+      const wrapper = root.getElementById('wrapper');
+      root.getElementById('editor').oninput = () => {
+        const next = wrapper.cloneNode(true);
+        wrapper.remove();
+        setTimeout(() => root.getElementById('stable').append(next), 30);
+      };
+    });
+  });
+  const doc = await read();
+  const outcome = await nodeAction(embedded.page_id, 'type', doc, 'Editor 0', { text: 'nested' });
+  assert.equal(outcome.recovered, true);
+  assert.equal(await child.locator('[aria-label="Editor 1"]').textContent(), 'initial');
+  await nodeAction(embedded.page_id, 'type', doc, 'Editor 0', { text: 'again' }, 'stale_node');
+
   assert.equal(await active(), foregroundId);
   assert.equal(await foreground.evaluate(() => document.activeElement?.id), 'marker');
   assert.deepEqual(await worker.evaluate(() => globalThis.browserUseFixture.focusChanges), []);
@@ -482,7 +906,54 @@ try {
   assert.equal(picked.nodes[0].node_id, picked.selected_node.node_id);
   await target.locator('#apply').evaluate((button) => button.replaceWith(button.cloneNode(true)));
   await call(first.page_id, 'observe_selection', { selection_id: selection.id, capture_id: randomUUID() }, 'stale_selection');
-  console.log(JSON.stringify({ frameworks: frameworks.map(({ framework }) => framework), rounds, requests: calls, unexpectedFocusEvents: 0 }));
+  if (multiplex) {
+    // Revoking one channel must leave the instance and siblings connected.
+    const stopped = await popup.evaluate((tabId) => chrome.runtime.sendMessage({
+      action: 'browser-use.share.stop', payload: { tabId },
+    }), firstTabInfo.id);
+    assert.equal(stopped.ok, true);
+    assert.equal(await worker.evaluate((id) => globalThis.browserUseFixture.ports.has(id), first.page_id), false);
+    await observe(embedded.page_id);
+    const previous = await hello(embedded.page_id);
+    await worker.evaluate((tabId) => {
+      const fixture = globalThis.browserUseFixture;
+      const original = chrome.webNavigation.getFrame.bind(chrome.webNavigation);
+      // Fire unrelated tab events while the old document is being checked.
+      // A second restore would collide with the first and revoke its grant.
+      fixture.resumeChecks = 0;
+      chrome.webNavigation.getFrame = async (target) => {
+        const frame = await original(target);
+        if (target.tabId === tabId && target.frameId === 0 && ++fixture.resumeChecks === 1) {
+          await chrome.tabs.create({ active: false, url: 'about:blank' });
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        return frame;
+      };
+      fixture.interrupt();
+    }, tab.id);
+    await secondTab.evaluate(() => history.pushState({}, '', '?changed-during-disconnect'));
+    const restored = await worker.evaluate(async (channel) => {
+      const { ports, hellos } = globalThis.browserUseFixture;
+      for (let i = 0; i < 140; i++) {
+        const entry = [...hellos].find(([key, input]) => ports.has(key) && input.resume_channel === channel);
+        if (entry) return entry;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }, previous.channel);
+    assert.equal(await worker.evaluate(() => globalThis.browserUseFixture.resumeChecks), 1);
+    assert(restored);
+    assert.notEqual(restored[0], embedded.page_id);
+    assert.notEqual(restored[1].channel, previous.channel);
+    assert.equal(restored[1].group_id, previous.group_id);
+    await observe(restored[0]);
+    const live = await worker.evaluate(() => {
+      const { ports, hellos } = globalThis.browserUseFixture;
+      return [...ports.keys()].map((key) => hellos.get(key).url);
+    });
+    assert(!live.includes(target.url()));
+    assert(!live.includes(secondTab.url()));
+  }
+  console.log(JSON.stringify({ frameworks: frameworks.map(({ framework }) => framework), rounds, requests: calls, observationBytes, collectorBytes, unexpectedFocusEvents: 0 }));
 } finally {
   await context?.close();
   await close();

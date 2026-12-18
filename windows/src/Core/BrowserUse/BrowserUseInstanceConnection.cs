@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.IO.Pipes;
 using System.Threading;
@@ -13,6 +14,8 @@ namespace YTray.Core.BrowserUse
     {
         private readonly NamedPipeServerStream _pipe;
         private readonly object _gate = new object();
+        private readonly SemaphoreSlim _writer = new SemaphoreSlim(1, 1);
+        internal readonly ConcurrentDictionary<string, BrowserUseSession> Pages = new ConcurrentDictionary<string, BrowserUseSession>();
         private PendingOpen? _pending;
         private volatile bool _closed;
         private volatile bool _ready;
@@ -28,6 +31,7 @@ namespace YTray.Core.BrowserUse
 
         internal Guid Id { get; }
         internal bool IsConnected => _ready && !_closed;
+        internal bool SupportsChannels { get; }
         internal bool SupportsOpenOptions { get; }
 
         internal BrowserUseInstanceConnection(NamedPipeServerStream pipe, JObject hello, BrowserUseEnrollment? enrollment)
@@ -38,13 +42,26 @@ namespace YTray.Core.BrowserUse
                 || enrollment?.Accepts(id, BrowserUseSession.ReadString(hello, "managed_ticket", 44)) != true)
                 throw new InvalidDataException("This browser instance was not enrolled by YTray.");
             Id = id;
+            SupportsChannels = hello["page_channels"]?.Type == JTokenType.Boolean && hello.Value<bool>("page_channels");
             SupportsOpenOptions = hello["open_options"]?.Type == JTokenType.Boolean && hello.Value<bool>("open_options");
         }
 
         internal async Task SendReadyAsync(CancellationToken cancellation)
         {
-            await BrowserUseWire.WriteAsync(_pipe, new JObject { ["type"] = "ready", ["version"] = 1 }, cancellation).ConfigureAwait(false);
+            var ready = new JObject { ["type"] = "ready", ["version"] = 1 };
+            if (SupportsChannels) ready["page_channels"] = true;
+            await WriteAsync(ready, cancellation).ConfigureAwait(false);
             _ready = true;
+        }
+
+        // All channels share one byte stream. A page cancellation must not
+        // interrupt a frame that is already being written to another page.
+        internal async Task WriteAsync(JObject message, CancellationToken cancellation)
+        {
+            await _writer.WaitAsync(cancellation).ConfigureAwait(false);
+            try { await BrowserUseWire.WriteAsync(_pipe, message, cancellation).ConfigureAwait(false); }
+            catch { Dispose(); throw; }
+            finally { _writer.Release(); }
         }
 
         internal bool TryClaimPage(string requestId, string origin)
@@ -58,14 +75,26 @@ namespace YTray.Core.BrowserUse
             }
         }
 
-        internal async Task ReceiveAsync(CancellationToken cancellation)
+        internal async Task ReceiveAsync(CancellationToken cancellation, Func<string, JObject, Task>? route = null)
         {
             while (true)
             {
                 var response = await BrowserUseWire.ReadAsync(_pipe, cancellation).ConfigureAwait(false);
+                if (response["channel"] != null)
+                {
+                    var channel = BrowserUseSession.ReadString(response, "channel", 32);
+                    if (!SupportsChannels || route == null || !BrowserUseTools.IsReferenceId(channel))
+                        throw new InvalidDataException("Invalid Browser Use channel");
+                    await route(channel, response).ConfigureAwait(false);
+                    continue;
+                }
                 lock (_gate)
                 {
                     var pending = _pending;
+                    // A cancelled open may finish after a newer request. The
+                    // page grant still needs to match the current pending ID.
+                    if (SupportsChannels && (string?)response["type"] == "response"
+                        && (pending == null || pending.Id != (string?)response["id"])) continue;
                     if (pending == null || (string?)response["type"] != "response" || (string?)response["id"] != pending.Id
                         || (!(response["result"] is JObject) && !(response["error"] is JObject)))
                         throw new InvalidDataException("Unexpected Browser Use instance response");
@@ -93,11 +122,20 @@ namespace YTray.Core.BrowserUse
 
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             deadline.CancelAfter(TimeSpan.FromSeconds(22));
-            using var abort = deadline.Token.Register(Dispose);
+            using var abort = deadline.Token.Register(() =>
+            {
+                if (!SupportsChannels) { Dispose(); return; }
+                lock (_gate)
+                {
+                    if (_pending != pending) return;
+                    _pending = null;
+                    pending.Reply.TrySetCanceled();
+                }
+            });
             try
             {
                 deadline.Token.ThrowIfCancellationRequested();
-                await BrowserUseWire.WriteAsync(_pipe, new JObject
+                await WriteAsync(new JObject
                 {
                     ["type"] = "request", ["id"] = pending.Id, ["method"] = "open",
                     ["params"] = options,
@@ -111,13 +149,13 @@ namespace YTray.Core.BrowserUse
             catch (Exception error) when (error is IOException || error is ObjectDisposedException
                 || error is OperationCanceledException || error is InvalidDataException)
             {
-                Dispose();
+                if (!SupportsChannels) Dispose();
                 throw new BrowserUseException(deadline.IsCancellationRequested ? "open_timeout" : "instance_disconnected",
                     "The connection ended while opening the tab. List the instance's pages to check the result before retrying.", Id);
             }
             finally
             {
-                lock (_gate) _pending = null;
+                lock (_gate) if (_pending == pending) _pending = null;
             }
         }
 
