@@ -40,6 +40,8 @@ fi
     exit 1
 }
 
+BUNDLE_VERSION="$(python3 "$SCRIPT_DIR/version.py" --version "$VERSION" --build-number)"
+
 case "$REQUESTED_ARCH" in
     native)
         case "$(uname -m)" in
@@ -125,7 +127,7 @@ cp "$BASE_PNG" "$ICONSET_DIR/icon_512x512@2x.png"
 iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/YTray.icns"
 cp "$INFO_PLIST_SOURCE" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_BUNDLE/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(python3 "$SCRIPT_DIR/version.py" --version "${VERSION%%-*}" --build-number)" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUNDLE_VERSION" "$APP_BUNDLE/Contents/Info.plist"
 if [[ "$DEVELOPMENT_BUILD" -eq 1 ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName YTrayDev" "$APP_BUNDLE/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleName YTrayDev" "$APP_BUNDLE/Contents/Info.plist"

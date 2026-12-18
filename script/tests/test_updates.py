@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'script'))
-from version import build_number
+from version import build_number, bundle_version
 
 
 def module(filename):
@@ -26,6 +26,19 @@ class Updates(unittest.TestCase):
         self.assertGreater(build_number('1.0.0'), build_number('0.999.999'))
         for value in ['0.2.0-dev', '01.2.3', '1.1000.0', '1.2.3\n', '../evil']:
             with self.assertRaises(ValueError): build_number(value)
+
+    def test_preview_bundle_versions_sort_between_stable_releases(self):
+        # 0.3.6-pre.1 already shipped as 3006. Never reuse it for the next stable.
+        self.assertEqual(bundle_version('0.3.7'), '3007')
+        self.assertEqual(bundle_version('0.3.7-dev'), '3007')
+        for versions in [('0.3.7', '0.3.8'), ('0.3.999', '0.4.0'), ('0.999.999', '1.0.0')]:
+            before, after = versions
+            builds = [bundle_version(before), bundle_version(after + '-pre.1'),
+                      bundle_version(after + '-pre.10'), bundle_version(after)]
+            numbers = [tuple(map(int, build.split('.'))) for build in builds]
+            self.assertEqual(numbers, sorted(set(numbers)))
+        for value in ['0.0.0-pre.1', '0.3.8-pre.0', '0.3.8-pre.01', '0.3.8-pre.100', '0.3.8-pre']:
+            with self.assertRaises(ValueError): bundle_version(value)
 
     def test_four_platform_feeds_and_tamper_rejection(self):
         with tempfile.TemporaryDirectory() as temp:
