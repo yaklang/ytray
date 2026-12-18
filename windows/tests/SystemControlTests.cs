@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Newtonsoft.Json.Linq;
 using YTray.Core.SystemControl;
+using YTray.Core.BrowserUse;
 using YTray.Models;
 
 namespace YTray.Tests
@@ -27,6 +28,8 @@ namespace YTray.Tests
             using var gateway = new ControlGateway(controller);
             gateway.Start(0);
             var port = gateway.BoundPort;
+            using var browser = new BrowserUseServer(root, "", 0);
+            var browserPort = browser.BoundPort;
             using var child = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /q /c set /p response=")
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
@@ -36,9 +39,12 @@ namespace YTray.Tests
             {
                 Assert.IsFalse(child.HasExited);
                 gateway.Dispose();
+                browser.Dispose();
                 using var replacement = new ControlGateway(controller);
                 replacement.Start(port);
                 Assert.AreEqual(port, replacement.BoundPort);
+                using var newBrowser = new BrowserUseServer(root, "", browserPort);
+                Assert.AreEqual(browserPort, newBrowser.BoundPort);
                 Assert.IsFalse(child.HasExited);
             }
             finally
@@ -83,6 +89,36 @@ namespace YTray.Tests
             Assert.AreEqual("window", (string?)context["next_call"]!["arguments"]!["target_ref"]);
             Assert.AreEqual(1, ((JObject)context["next_call"]!["arguments"]!).Count);
             Assert.AreEqual("unchanged", (string?)content[1]["data"]); Assert.IsFalse(((string)structured["hint"]!).Contains("run_steps"));
+        }
+        [TestMethod, TestCategory("ControlProtocol")]
+        public async Task HttpParserKeepsBufferedBodyAcrossHeaderAndUtf8Splits()
+        {
+            const string body = "本地\r\n\r\nMCP";
+            var header = "POST /browser/mcp HTTP/1.1\r\nContent-Length: " + Encoding.UTF8.GetByteCount(body) + "\r\n\r\n";
+            var request = Encoding.UTF8.GetBytes(header + body + "ignored");
+            foreach (var chunk in new[] { 1, header.Length - 3, header.Length - 2, header.Length - 1, header.Length + 1, request.Length }) {
+                using var stream = new ChunkStream(request, chunk);
+                var parsed = await ControlGateway.ReadAsync(stream, CancellationToken.None);
+                Assert.AreEqual(body, parsed.Body);
+                if (chunk == request.Length) Assert.AreEqual(1, stream.Reads);
+            }
+            using var partial = new MemoryStream(Encoding.UTF8.GetBytes(header + "x"));
+            await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => ControlGateway.ReadAsync(partial, CancellationToken.None));
+            using var invalid = new MemoryStream(Encoding.ASCII.GetBytes(header).Concat(Enumerable.Repeat((byte)255, Encoding.UTF8.GetByteCount(body))).ToArray());
+            await Assert.ThrowsExactlyAsync<DecoderFallbackException>(() => ControlGateway.ReadAsync(invalid, CancellationToken.None));
+        }
+        [TestMethod, TestCategory("ControlProtocol")]
+        public async Task HttpParserBoundsHeaderSeparatelyFromBody()
+        {
+            const string prefix = "POST /system/mcp HTTP/1.1\r\nContent-Length: 4096\r\nX-Test: ";
+            var body = new string('b', 4096);
+            MemoryStream Request(int size) => new MemoryStream(Encoding.ASCII.GetBytes(prefix.PadRight(size - 4, 'x') + "\r\n\r\n" + body));
+            using var exact = Request(16384);
+            Assert.AreEqual(body, (await ControlGateway.ReadAsync(exact, CancellationToken.None)).Body);
+            using var oversized = Request(16385);
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => ControlGateway.ReadAsync(oversized, CancellationToken.None));
+            using var cancelled = Request(16384);
+            await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => ControlGateway.ReadAsync(cancelled, new CancellationToken(true)));
         }
         [TestMethod, TestCategory("ControlProtocol")]
         public async Task HttpParserRejectsDuplicateLengthSmugglingAndOversize()
@@ -236,6 +272,17 @@ namespace YTray.Tests
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int length);
-        private sealed class ChunkStream : MemoryStream { internal ChunkStream(byte[] bytes) : base(bytes) { } public override int Read(byte[] buffer, int offset, int count) => base.Read(buffer, offset, Math.Min(1, count)); public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => base.ReadAsync(buffer, offset, Math.Min(1, count), cancellationToken); }
+        private sealed class ChunkStream : MemoryStream
+        {
+            private readonly int _chunk;
+            internal int Reads { get; private set; }
+            internal ChunkStream(byte[] bytes, int chunk = 1) : base(bytes) { _chunk = chunk; }
+            public override int Read(byte[] buffer, int offset, int count) => base.Read(buffer, offset, Math.Min(_chunk, count));
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                Reads++;
+                return base.ReadAsync(buffer, offset, Math.Min(_chunk, count), cancellationToken);
+            }
+        }
     }
 }

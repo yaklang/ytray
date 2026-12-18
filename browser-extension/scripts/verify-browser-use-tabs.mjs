@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
+import { verifyBrowserFiles } from './verify-browser-files.mjs';
+import { verifyLiveTargets } from './verify-live-targets.mjs';
 import { startBrowserUseFixture } from './browser-use-fixture.mjs';
 import { resolveChromiumPath } from './resolve-chromium.mjs';
 
@@ -139,6 +141,130 @@ try {
   assert.equal(await secondTab.locator('#apply').getAttribute('data-clicks'), null);
   assert.equal(await active(), foregroundId);
 
+  // A remounted field is recoverable only within the original document, form and identity.
+  await secondTab.evaluate(() => {
+    const field = document.createElement('input');
+    field.id = 'delayed';
+    field.setAttribute('aria-label', 'Async field');
+    field.disabled = true;
+    document.body.append(field);
+    setTimeout(() => { field.disabled = false; }, 350);
+  });
+  const ready = await call(second.page_id, 'observe', { capture_id: randomUUID(), wait_for: 'Async field' });
+  assert.equal(ready.wait_status, 'ready');
+  const field = ready.nodes.find((node) => node.label === 'Async field');
+  assert(field && !field.disabled);
+  const typeField = (error) => call(second.page_id, 'type', {
+    capture_id: ready.capture_id, node_id: field.node_id, text: 'typed just once',
+  }, error);
+  await secondTab.locator('#delayed').evaluate((old) => {
+    const next = old.cloneNode();
+    next.disabled = true;
+    next.addEventListener('input', () => { next.dataset.count = Number(next.dataset.count || 0) + 1; });
+    old.replaceWith(next);
+    setTimeout(() => { next.disabled = false; }, 220);
+  });
+  assert.equal((await typeField()).recovered, true);
+  assert.equal(await secondTab.locator('#delayed').getAttribute('data-count'), '1');
+  await secondTab.locator('#delayed').evaluate((old) => {
+    const changed = old.cloneNode();
+    changed.setAttribute('aria-label', 'Different field');
+    old.replaceWith(changed);
+  });
+  await typeField('stale_node');
+  await secondTab.locator('#delayed').evaluate((el) => el.remove());
+  // A matching control and its readback must survive both the extension and MCP preview limits.
+  await secondTab.evaluate(() => {
+    const section = document.createElement('section');
+    section.id = 'long-form';
+    section.innerHTML = '<p>' + 'intro '.repeat(950) + '</p>' +
+      '<fieldset disabled>' + '<button>Target field</button>'.repeat(30) + '</fieldset>' +
+      '<button>Other</button>'.repeat(400) +
+      '<input aria-label="Target field"><output>Late confirmation</output>';
+    document.body.append(section);
+  });
+  const longRead = (args) => call(second.page_id, 'observe', { capture_id: randomUUID(), ...args });
+  const full = await longRead({});
+  assert(full.truncated && !full.nodes.some((node) => node.label === 'Target field' && !node.disabled));
+  const late = await longRead({ wait_for: 'target FIELD' });
+  assert.equal(late.wait_status, 'ready');
+  assert(late.nodes.slice(0, 24).some((node) => node.label === 'Target field' && !node.disabled));
+  const confirmation = await longRead({ wait_for: 'Late confirmation' });
+  assert.equal(confirmation.wait_status, 'ready');
+  assert(confirmation.text.slice(0, 1200).includes('Late confirmation'));
+  const focused = await longRead({ query: 'Target field' });
+  const bytes = (result) => Buffer.byteLength(JSON.stringify(result));
+  const observationBytes = { full: bytes(full), query: bytes(focused) };
+  assert(observationBytes.query < observationBytes.full);
+  assert.equal(focused.matched_controls, 31);
+  assert.equal(focused.nodes.length, 24);
+  assert(focused.truncated && focused.nodes.every((node) => node.label === 'Target field'));
+  assert.equal(focused.nodes[0].tag, 'input');
+  await call(second.page_id, 'type', { capture_id: focused.capture_id, node_id: focused.nodes[0].node_id, text: 'late value' });
+  assert.equal(await secondTab.locator('#long-form input').inputValue(), 'late value');
+  const readText = await longRead({ query: 'Late confirmation' });
+  assert.equal(readText.matched_controls, 0);
+  assert(readText.text.includes('Late confirmation') && readText.text.length <= 600);
+  const missing = await longRead({ query: 'not on this page' });
+  assert.equal(missing.text, '');
+  assert.deepEqual(missing.nodes, []);
+  await secondTab.locator('#long-form').evaluate((el) => el.remove());
+  await secondTab.evaluate(() => {
+    const form = document.createElement('form');
+    form.id = 'dynamic';
+    form.innerHTML = '<input id="replace-me" aria-label="Remount"><select aria-label="Category"><option>Choose</option>' +
+      '<optgroup disabled><option>Unavailable</option></optgroup><option value="t">Technology</option>' +
+      '<option value="b">Duplicate</option><option value="c">Duplicate</option></select>' +
+      '<div contenteditable aria-label="Body"><p>Old <strong>text</strong></p></div>';
+    form.querySelector('input').oninput = (e) => {
+      const next = e.target.cloneNode();
+      next.value = e.target.value;
+      form.dataset.edits = String(Number(form.dataset.edits || 0) + 1);
+      e.target.replaceWith(next);
+    };
+    document.body.append(form);
+  });
+  const fields = await longRead({});
+  const set = (label, text, error) => call(second.page_id, 'type', {
+    capture_id: fields.capture_id, node_id: fields.nodes.find((node) => node.label === label).node_id, text,
+  }, error);
+  const menu = fields.nodes.find((node) => node.label === 'Category');
+  assert(menu.options.some((option) => option.label === 'Technology'));
+  assert(menu.options.find((option) => option.label === 'Unavailable').disabled);
+  await set('Category', 'Duplicate', 'ambiguous_option');
+  await set('Category', 'Unavailable', 'option_unavailable');
+  assert.equal(await secondTab.locator('#dynamic select').inputValue(), 'Choose');
+  assert.equal((await set('Category', 'Technology')).value_checked, true);
+  assert.equal(await secondTab.locator('#dynamic select').inputValue(), 't');
+  assert.equal((await set('Remount', 'once')).recovered, true);
+  assert.equal(await secondTab.locator('#dynamic').getAttribute('data-edits'), '1');
+  assert.equal((await set('Body', '第一段\n第二段')).value_checked, true);
+  assert.deepEqual(await secondTab.locator('#dynamic div p').allInnerTexts(), ['第一段', '第二段']);
+  const fill = (...entries) => call(second.page_id, 'fill', {
+    capture_id: fields.capture_id, action_id: randomUUID().replaceAll('-', ''),
+    fields: entries.map(([label, text]) => ({ node_id: fields.nodes.find((n) => n.label === label).node_id, text })),
+  });
+  const filled = await fill(['Remount', 'new'], ['Category', 'Technology'], ['Body', '第一行\n第二行']);
+  assert.equal(filled.value_checked, true);
+  assert.equal(filled.checked_nodes.length, 3);
+  assert.deepEqual(await secondTab.locator('#dynamic div p').allInnerTexts(), ['第一行', '第二行']);
+  const partial = await fill(['Remount', 'again'], ['Category', 'Unavailable'], ['Body', 'never']);
+  assert.equal(partial.status, 'partial');
+  assert.equal(partial.reason, 'option_unavailable');
+  assert.equal(partial.automatic_replay_allowed, false);
+  assert.equal(partial.checked_nodes.length, 1);
+  assert.deepEqual(await secondTab.locator('#dynamic div p').allInnerTexts(), ['第一行', '第二行']);
+  await secondTab.locator('#dynamic div').evaluate((el) => {
+    el.oninput = () => { el.textContent = el.textContent.replace(/[\r\n]/g, ''); };
+  });
+  await set('Body', 'Line one\nLine two', 'input_rejected');
+  await secondTab.locator('#dynamic').evaluate((el) => el.remove());
+  await verifyLiveTargets(secondTab, second.page_id, call);
+  const timeout = await call(second.page_id, 'observe', { capture_id: randomUUID(), wait_for: 'Never created' });
+  assert.equal(timeout.wait_status, 'timeout');
+  assert(timeout.nodes.some((node) => node.label === 'Apply'));
+  assert.equal(await active(), foregroundId);
+
   await secondTab.evaluate(() => {
     const form = document.createElement('section');
     form.id = 'verification-fixture';
@@ -252,12 +378,15 @@ try {
   }));
   const pageId = frameworks[0].pageId;
   const linkCapture = await observe(pageId);
+  const linkAction = randomUUID().replaceAll('-', '');
   const [opened, linkResult] = await Promise.all([
     context.waitForEvent('page'),
-    nodeAction(pageId, 'click', linkCapture, 'Open another tab'),
+    nodeAction(pageId, 'click', linkCapture, 'Open another tab', { action_id: linkAction }),
   ]);
   await opened.waitForURL(origin + '/destination');
   assert(linkResult.opened_page_id);
+  assert.equal((await hello(linkResult.opened_page_id)).opener_action_id, linkAction);
+  assert.equal((await hello(linkResult.opened_page_id)).group_id, group_id);
   assert.equal((await observe(linkResult.opened_page_id)).url, origin + '/destination');
   assert.equal(await active(), foregroundId);
   assert.equal(await foreground.evaluate(() => document.activeElement?.id), 'marker');
@@ -316,6 +445,8 @@ try {
       <output id="network-result"></output>
       <label>Trust input <input id="trust-input"></label>
       <label>Reset input <input id="reset-input"></label>
+      <label>Volume <input id="volume" type="range" min="0" max="10" step="0.5" value="4"></label>
+      <label>Locked <input type="range" disabled></label>
       <div contenteditable="true" aria-label="Rich editor" id="rich"><strong>ab</strong><em>cd</em></div>`;
     document.body.prepend(scenario);
     const paths = ['/workflow-unavailable', '/workflow-optimistic', '/workflow-interrupted'];
@@ -357,6 +488,24 @@ try {
   await nodeAction(checkPage.pageId, 'type', probe, 'Trust input',
     { text: 'reject-by-page', input_method: 'native' }, 'input_rejected');
 
+  const volume = checkPage.page.locator('#volume');
+  assert.deepEqual(probe.nodes.find((n) => n.label === 'Volume').range, { min: '0', max: '10', step: '0.5', value: '4' });
+  await volume.evaluate((element) => {
+    element.addEventListener('change', () => { element.dataset.changes = String(Number(element.dataset.changes || 0) + 1) });
+  });
+  for (const text of ['11', '3.1', '5.', '', 'bad']) {
+    await nodeAction(checkPage.pageId, 'type', probe, 'Volume', { text }, 'invalid_range_value');
+  }
+  assert.equal(await volume.inputValue(), '4');
+  assert.equal(await volume.getAttribute('data-changes'), null);
+  await nodeAction(checkPage.pageId, 'type', probe, 'Locked', { text: '5' }, 'node_not_actionable');
+  const adjusted = await nodeAction(checkPage.pageId, 'type', probe, 'Volume', { text: '6.50' });
+  assert.equal(adjusted.value_checked, true);
+  assert.equal(adjusted.range_value, '6.5');
+  assert.equal(await volume.inputValue(), '6.5');
+  assert.equal(await volume.getAttribute('data-changes'), '1');
+  assert.equal(await active(), foregroundId);
+
   const editor = checkPage.page.locator('#rich');
   await editor.evaluate((element) => {
     element.focus({ preventScroll: true });
@@ -370,6 +519,9 @@ try {
   await nodeAction(checkPage.pageId, 'type', probe, 'Rich editor', { text: '中', mode: 'insert' });
   assert.equal(await editor.locator('strong').textContent(), 'a中b');
   assert.equal(await editor.locator('em').textContent(), 'cd');
+  await nodeAction(checkPage.pageId, 'type', probe, 'Rich editor', { text: '追加', mode: 'append' });
+  assert.equal(await editor.textContent(), 'a中bcd追加');
+  assert.equal(await editor.locator('strong').textContent(), 'a中b');
 
   const cdp = await context.newCDPSession(checkPage.page);
   await checkPage.page.locator('#trust-input').evaluate((element) => element.focus({ preventScroll: true }));
@@ -404,6 +556,7 @@ try {
   assert.equal(newUrl.status, 'verified');
   assert.equal(newUrl.url_changed, true);
 
+  await verifyBrowserFiles({ origin, context, call, hello, observe, nodeAction, group_id });
   const embeddedUrl = origin + '/embedded';
   const embedded = await call('instance', 'open', { url: embeddedUrl, group_id });
   const embeddedPage = context.pages().find((entry) => entry.url() === embeddedUrl);
@@ -420,6 +573,9 @@ try {
   const observeForm = () => call(embedded.page_id, 'observe', { frame_id: outer.frames[0].frame_id, capture_id: randomUUID() });
   const formState = await observeForm();
   assert.equal(formState.frame_id, outer.frames[0].frame_id);
+  assert(!outer.nodes.some((node) => node.webmcp));
+  assert.deepEqual(formState.nodes.filter((node) => node.webmcp).map((node) => [node.webmcp.name, node.label]),
+    [['embedded_field', 'Applicant']]);
   await nodeAction(embedded.page_id, 'type', formState, 'Applicant', { text: '中文测试' });
   await nodeAction(embedded.page_id, 'click', formState, 'Prepare application');
   await nodeAction(embedded.page_id, 'click', formState, 'Prepare application', undefined, 'stale_node');
@@ -482,7 +638,7 @@ try {
   assert.equal(picked.nodes[0].node_id, picked.selected_node.node_id);
   await target.locator('#apply').evaluate((button) => button.replaceWith(button.cloneNode(true)));
   await call(first.page_id, 'observe_selection', { selection_id: selection.id, capture_id: randomUUID() }, 'stale_selection');
-  console.log(JSON.stringify({ frameworks: frameworks.map(({ framework }) => framework), rounds, requests: calls, unexpectedFocusEvents: 0 }));
+  console.log(JSON.stringify({ frameworks: frameworks.map(({ framework }) => framework), rounds, requests: calls, observationBytes, unexpectedFocusEvents: 0 }));
 } finally {
   await context?.close();
   await close();

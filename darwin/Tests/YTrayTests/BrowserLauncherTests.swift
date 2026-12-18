@@ -549,7 +549,10 @@ final class BrowserLauncherTests: XCTestCase {
         let toolsResponse = await router.handle(body: listToolsBody)
         let toolsText = String(decoding: toolsResponse.body, as: UTF8.self)
         XCTAssertEqual(toolsResponse.status, 200)
-        for name in ["list_instances", "get_cdp_info", "get_page_content", "evaluate_javascript"] {
+        for name in ["list_instances", "get_cdp_info", "get_page_content", "evaluate_javascript",
+                     "browser_list_instances", "browser_list_pages", "browser_open", "browser_observe", "browser_click",
+                     "browser_type", "browser_scroll", "browser_verify_action", "browser_request_handoff",
+                     "browser_wait_handoff", "browser_focus", "browser_request_files", "browser_set_files"] {
             XCTAssertTrue(toolsText.contains(name))
         }
 

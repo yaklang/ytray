@@ -38,6 +38,9 @@ final class MCPGatewayTests: XCTestCase {
         let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false)
         let router = YTrayMCPRouter(store: store)
         let cases: [(String, Any, String)] = [
+            ("browser_open", ["url": "https://example.test", "background": "yes"], "background"),
+            ("browser_type", ["page_id": "p1", "capture_id": "a", "node_id": "n1", "text": 1], "text"),
+            ("browser_scroll", ["page_id": "p1", "delta_y": 5001], "delta_y"),
             ("list_instances", ["ignored": true], "arguments"),
             ("list_instances", "not-an-object", "arguments"),
             ("get_cdp_info", ["instance_id": 12], "instance_id"),

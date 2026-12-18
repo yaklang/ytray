@@ -1,7 +1,16 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 enum BrowserLauncher {
+    // Each launch ticket is valid only for this YTray process and instance.
+    private static let browserUseKey = SymmetricKey(size: .bits256)
+
+    static func browserUseTicket(_ instanceID: UUID) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(instanceID.uuidString.utf8), using: browserUseKey)
+        return Data(mac).base64EncodedString()
+    }
+
     static let proxyAuthenticationBootstrapURL = "data:text/html,<title>YTray</title>"
 
     static func supportsCommandLineExtensions(runtimeKind: BrowserKind) -> Bool {
@@ -160,11 +169,15 @@ enum BrowserLauncher {
             URLQueryItem(name: "restore", value: restore ? "1" : "0"),
             URLQueryItem(name: "startupProxy", value: proxyServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "direct" : try HTTPProxyAddress.normalize(proxyServer)),
         ]
+        if extensionID == BrowserEngineNativeHost.extensionID {
+            queryItems.append(URLQueryItem(name: "browserUseTicket", value: browserUseTicket(instanceID)))
+        }
         if let browserKind { queryItems.append(URLQueryItem(name: "browserName", value: browserKind.title)) }
         if let browserVersion, !browserVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             queryItems.append(URLQueryItem(name: "browserVersion", value: browserVersion))
         }
         components.queryItems = queryItems
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let value = components.string else { throw YTrayError.invalidURL(target) }
         return value
     }

@@ -6,6 +6,32 @@ struct MCPHTTPRequest {
     let path: String
     let headers: [String: String]
     let body: Data
+    var events: MCPEventStream?
+}
+
+// One writer per HTTP request. Stream the question before the tool returns,
+// then put its JSON-RPC result on the same connection.
+final class MCPEventStream {
+    private let write: @Sendable (Data) -> Bool
+    private(set) var started = false
+
+    init(write: @escaping @Sendable (Data) -> Bool) { self.write = write }
+
+    func send(_ payload: Data?) async -> Bool {
+        var frame = Data()
+        if !started {
+            frame.append(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8))
+            started = true
+        }
+        if let payload {
+            frame.append(Data("event: message\ndata: ".utf8))
+            frame.append(payload)
+            frame.append(Data("\n\n".utf8))
+        } else {
+            frame.append(Data(": keep-alive\n\n".utf8))
+        }
+        return await Task.detached { [write, frame] in write(frame) }.value
+    }
 }
 
 struct MCPHTTPResponse {
@@ -144,8 +170,15 @@ final class MCPHTTPServer: @unchecked Sendable {
         }
 
         Task { [handler] in
-            let response = await handler(request)
-            self.writeResponse(response, descriptor: descriptor)
+            var incoming = request
+            let events = MCPEventStream { data in Self.write(data, descriptor: descriptor) }
+            incoming.events = events
+            let response = await handler(incoming)
+            if events.started {
+                _ = await events.send(response.body)
+            } else {
+                self.writeResponse(response, descriptor: descriptor)
+            }
             close(descriptor)
         }
     }
@@ -223,14 +256,19 @@ final class MCPHTTPServer: @unchecked Sendable {
         text += "\r\n"
         var data = Data(text.utf8)
         data.append(response.body)
+        _ = Self.write(data, descriptor: descriptor)
+    }
+
+    private static func write(_ data: Data, descriptor: Int32) -> Bool {
         data.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress else { return }
+            guard let base = bytes.baseAddress else { return false }
             var sent = 0
             while sent < data.count {
                 let count = Darwin.send(descriptor, base.advanced(by: sent), data.count - sent, 0)
-                guard count > 0 else { return }
+                guard count > 0 else { return false }
                 sent += count
             }
+            return true
         }
     }
 }

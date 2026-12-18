@@ -233,6 +233,24 @@ namespace YTray.Core.SystemControl
             return NativeControlSchema.Catalog();
         }
         internal JArray ReferenceTools() => PublicTools();
+        private volatile bool _confirmingFiles;
+
+        // Also exclude desktop input while the client is showing the question.
+        internal async Task<bool> ConfirmFileAccessAsync(Func<Task<bool>> confirm)
+        {
+            if (!_interaction.Wait(0)) return false;
+            try {
+                if (!_operation.Wait(0)) return false;
+                try {
+                    _confirmingFiles = true;
+                    return await confirm().ConfigureAwait(false);
+                } finally {
+                    _confirmingFiles = false;
+                    _operation.Release();
+                }
+            } finally { _interaction.Release(); }
+        }
+
         internal async Task<JObject> CallAsync(string name, JObject arguments, string? expectedGeneration = null, CancellationToken cancellation = default,
             ControlTraceCall? trace = null)
         {
@@ -247,6 +265,8 @@ namespace YTray.Core.SystemControl
             _publicRequest.Value = new ControlRequestScope(grant);
             try {
                 RequirePublicGrant();
+                if (_confirmingFiles && name != "end_session" && name != "ytray_session_close" && name != "ytray_request_cancel")
+                    throw new ControlException("UserApprovalPending", "请等待用户完成文件授权后重新观察");
                 // Existing clients may finish an in-flight v1 operation. New discovery exposes
                 // only the compact API; driver session bookkeeping stays behind this boundary.
                 return arguments["target_ref"] != null || arguments["request_id"] != null || arguments["observation_id"] != null

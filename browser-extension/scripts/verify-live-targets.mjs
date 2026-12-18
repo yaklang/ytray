@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+
+export async function verifyLiveTargets(page, id, call) {
+  const observe = (params = {}) => call(id, 'observe', { capture_id: randomUUID(), ...params });
+  const node = (view, label) => view.nodes.find((n) => n.label === label);
+  const action = (view, label, error, text) => call(id, text ? 'type' : 'click', {
+    capture_id: view.capture_id, node_id: node(view, label).node_id, text,
+    action_id: randomUUID().replaceAll('-', ''),
+  }, error);
+  const region = page.locator('#live-targets');
+  await page.evaluate(() => {
+    const section = document.createElement('section');
+    section.id = 'live-targets';
+    section.innerHTML = '<span>Row A</span><button>Choose</button><output></output><a href="#a">Details</a>';
+    const button = section.querySelector('button');
+    button.onclick = () => { section.querySelector('output').textContent = 'clicked'; };
+    document.body.append(section);
+  });
+  const button = region.locator('button');
+  const initial = await observe();
+  await region.locator('span').evaluate((el) => { el.textContent = 'Row B'; });
+  await action(initial, 'Choose', 'stale_node');
+  const renamed = await observe();
+  await button.evaluate((el) => { el.textContent = 'Other'; });
+  await action(renamed, 'Choose', 'stale_node');
+  await region.locator('a').evaluate((el) => { el.href = '#b'; });
+  await action(renamed, 'Details', 'stale_node');
+  for (const event of ['pointerdown', 'mouseup']) {
+    const view = await observe();
+    await button.evaluate((el, event) => {
+      el.addEventListener(event, () => { el.textContent = event; }, { once: true });
+    }, event);
+    await action(view, await button.textContent(), 'action_unconfirmed');
+  }
+  await button.evaluate((el) => { el.onpointerdown = () => el.setAttribute('aria-disabled', 'true'); });
+  await action(await observe(), 'mouseup', 'action_unconfirmed');
+  assert.equal(await region.locator('output').textContent(), '');
+  await button.evaluate((el) => {
+    el.removeAttribute('aria-disabled');
+    el.onpointerdown = () => el.setAttribute('aria-expanded', 'true');
+  });
+  await action(await observe(), 'mouseup');
+  assert.equal(await region.locator('output').textContent(), 'clicked');
+
+  await region.evaluate((section) => {
+    section.innerHTML = '<ul><li><span>Initial row</span><button>Select row</button></li></ul>';
+  });
+  const list = await observe();
+  await region.locator('li span').evaluate((el) => { el.textContent = 'Recycled row'; });
+  await action(list, 'Select row', 'stale_node');
+
+  await region.evaluate((section) => {
+    section.innerHTML = '<input aria-label="First"><input aria-label="Second">';
+    const [first, second] = section.querySelectorAll('input');
+    first.oninput = () => { first.dataset.events = String(Number(first.dataset.events || 0) + 1); };
+    second.oninput = () => { first.value = ''; };
+  });
+  const fields = await observe();
+  const [first, second] = ['First', 'Second'].map((label) => node(fields, label).node_id);
+  const batch = await call(id, 'fill', {
+    action_id: randomUUID().replaceAll('-', ''), capture_id: fields.capture_id,
+    fields: [{ node_id: first, text: 'alpha' }, { node_id: second, text: 'beta' }],
+  });
+  assert.equal(batch.status, 'partial');
+  assert.equal(batch.value_checked, false);
+  assert.deepEqual(batch.checked_nodes, [second]);
+  assert.deepEqual(batch.unconfirmed_nodes, [first]);
+  assert.equal(batch.automatic_replay_allowed, false);
+  assert.equal(await region.locator('input').first().getAttribute('data-events'), '1');
+  assert(!/alpha|beta/.test(JSON.stringify(batch)));
+
+  await region.evaluate((section) => {
+    section.innerHTML = '<div role="group" aria-disabled="true"><button>Locked button</button>' +
+      '<input aria-label="Locked input"></div><input readonly aria-label="Read only">' +
+      '<div id="host"><button>Slotted</button></div>';
+    section.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML =
+      '<div aria-disabled="true"><slot></slot><button>Shadow child</button></div>';
+  });
+  const locked = await observe();
+  for (const label of ['Locked button', 'Locked input', 'Slotted', 'Shadow child']) {
+    assert.equal(node(locked, label).disabled, true, label);
+  }
+  assert.equal(node(locked, 'Read only').readonly, true);
+  await action(locked, 'Locked button', 'node_not_actionable');
+  await action(locked, 'Locked input', 'node_not_actionable', 'blocked');
+  assert.equal(await region.locator('input').first().inputValue(), '');
+  await region.evaluate((section) => {
+    setTimeout(() => section.querySelector('[role=group]').removeAttribute('aria-disabled'), 350);
+  });
+  const ready = await observe({ wait_for: 'Locked button' });
+  assert.equal(ready.wait_status, 'ready');
+  assert.equal(await region.locator('[role=group]').getAttribute('aria-disabled'), null);
+  await region.evaluate((section) => {
+    section.innerHTML = '<div role="combobox" aria-expanded="false" aria-label="Format">Select</div>' +
+      '<div role="listbox" aria-label="Options"><div role="option" aria-selected="true">Plain</div></div>' +
+      '<div role="treeitem" aria-expanded="true">Files</div>' +
+      '<div role="textbox" contenteditable="true" aria-label="Draft"></div>' +
+      '<fieldset><legend>Primary</legend><button>Apply option</button></fieldset>' +
+      '<fieldset><legend>Secondary</legend><button>Apply option</button></fieldset><div id="semantic-host"></div>';
+    section.querySelector('[role=option]').onclick = () => section.querySelector('[role=combobox]').ariaExpanded = 'true';
+    section.querySelector('#semantic-host').attachShadow({ mode: 'open' }).innerHTML =
+      '<span id="switch-text">Auto save</span><div role="switch" aria-checked="false" aria-labelledby="switch-text">Toggle</div>';
+  });
+  const controls = await observe();
+  assert.equal(node(controls, 'Format').expanded, false);
+  assert.equal(node(controls, 'Plain').selected, true);
+  assert.equal(node(controls, 'Files').expanded, true);
+  assert.equal(node(controls, 'Draft').contenteditable, true);
+  assert.equal(node(controls, 'Auto save').checked, false);
+  assert.deepEqual(controls.nodes.filter(n => n.label === 'Apply option').map(n => n.context), ['Primary', 'Secondary']);
+  await region.locator('legend').first().evaluate(el => { el.textContent = 'Reused'; });
+  await action(controls, 'Apply option', 'stale_node');
+  await action(await observe(), 'Plain');
+  assert.equal(node(await observe(), 'Format').expanded, true);
+  await action(await observe(), 'Draft', undefined, 'Local edit');
+  assert.equal(await region.locator('[role=textbox]').textContent(), 'Local edit');
+
+  // Reusing the button object in a virtual grid must not transfer the action.
+  await region.evaluate(section => {
+    section.innerHTML = '<div role="grid"><div role="row" aria-label="Record"><div role="gridcell">Alpha</div>' +
+      '<div role="gridcell"><button>Review row</button></div></div>' +
+      '<div role="row"><div role="gridcell">Beta</div><div role="gridcell"><button>Review row</button></div></div></div>' +
+      '<span id="group-label">Group B</span><div role="group" aria-labelledby="group-label"><button>Review row</button></div>';
+    section.onclick = () => { section.dataset.reviewed = 'yes'; };
+  });
+  const grid = await observe({ query: 'Review row' });
+  assert.deepEqual(grid.nodes.map(n => n.context), ['Record · Alpha', 'Beta', 'Group B']);
+  await region.locator('[role=gridcell]').first().evaluate(el => { el.textContent = 'Gamma'; });
+  await action(grid, 'Review row', 'stale_node');
+  assert.equal(await region.getAttribute('data-reviewed'), null);
+  const latest = await observe({ query: 'Review row' });
+  assert.equal(latest.nodes[0].context, 'Record · Gamma');
+  await action(latest, 'Review row');
+  assert.equal(await region.getAttribute('data-reviewed'), 'yes');
+
+  await region.evaluate(section => {
+    section.innerHTML = '<button disabled>Late choice</button>'.repeat(375) +
+      '<form>' + '<button disabled>Late choice</button>'.repeat(50) +
+      '<input type="file" style="display:none" aria-label="Late choice">'.repeat(30) +
+      '<button type="button">Late choice</button></form>';
+  });
+  const choices = await observe({ query: 'Late choice' });
+  assert.equal(choices.matched_controls, 426);
+  assert(choices.truncated && choices.nodes.length === 24 && !choices.nodes[0].disabled);
+  const late = await observe({ wait_for: 'Late choice' });
+  assert.equal(late.wait_status, 'ready');
+  assert(!node(late, 'Late choice').disabled);
+  await action(late, 'Late choice');
+
+  // A declaration is a hint, never a permission to invoke or submit.
+  await region.evaluate(section => {
+    section.innerHTML = '<form toolname="find_item" tooldescription="untrusted-description">' +
+      '<label>Fallback<input name="action" aria-label="Search field"></label><button>Search locally</button></form>' +
+      '<form toolname="external" tooldescription="blocked" action="https://example.invalid/"><input></form>' +
+      '<form toolname="automatic" tooldescription="blocked" toolautosubmit><input></form>' +
+      '<form id="sensitive" toolname="files" tooldescription="blocked"><button>Attach</button></form>' +
+      '<input type="file" form="sensitive"><form toolname="missing"><input></form>';
+    section.onsubmit = event => { event.preventDefault(); section.dataset.submitted = 'yes'; };
+  });
+  const forms = await observe();
+  const hints = forms.nodes.filter(n => n.webmcp);
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].label, 'Search field');
+  assert.equal(hints[0].webmcp.mode, 'dom_only');
+  assert.equal(hints[0].webmcp.name, 'find_item');
+  assert(['document', 'navigator', 'unavailable'].includes(hints[0].webmcp.api));
+  assert(!JSON.stringify(forms).includes('untrusted-description'));
+  await action(forms, 'Search field', undefined, 'example');
+  assert.equal(await region.locator('[name=action]').inputValue(), 'example');
+  assert.equal(await region.getAttribute('data-submitted'), null);
+  await region.locator('form').first().evaluate(el => el.removeAttribute('tooldescription'));
+  assert(!(await observe()).nodes.some(n => n.webmcp));
+
+  await region.evaluate(section => {
+    section.innerHTML = '<form id="later" toolname="late" tooldescription="hint"></form>' +
+      '<span id="late-label">Later</span><input form="later" name="elements" aria-labelledby="late-label" aria-label="Fallback">' +
+      '<form toolname="available" tooldescription="hint"><input name="matches" disabled><input name="getAttribute" readonly>' +
+      '<button type="button">Usable</button></form>' +
+      '<form toolname="blank" tooldescription="hint" target="_blank"><input></form>' +
+      '<form toolname="override" tooldescription="hint"><button formtarget="_parent">Go</button></form>' +
+      '<div id="tool-host"></div>';
+    section.querySelector('#tool-host').attachShadow({ mode: 'open' }).innerHTML =
+      '<form toolname="shadow" tooldescription="hint"><input aria-label="In shadow"></form>';
+  });
+  const declared = async () => (await observe()).nodes.filter(n => n.webmcp).map(n => [n.webmcp.name, n.label]);
+  assert.deepEqual(await declared(), [['late', 'Later'], ['available', 'Usable'], ['shadow', 'In shadow']]);
+  await region.locator('#later').evaluate(form => {
+    form.insertAdjacentHTML('afterend', '<input form="later" type="password">');
+  });
+  assert.deepEqual(await declared(), [['available', 'Usable'], ['shadow', 'In shadow']]);
+  assert(!(await observe({ query: 'Usable' })).nodes.some(n => n.webmcp));
+
+  // CSSOM changes emit no DOM mutations. A background tab must still make progress.
+  await region.evaluate(section => {
+    section.innerHTML = '<style>#live-targets button{display:none}</style><button>Style ready</button>';
+  });
+  const css = observe({ wait_for: 'Style ready' });
+  await page.waitForTimeout(120);
+  await region.evaluate(section => section.querySelector('style').sheet.deleteRule(0));
+  assert.equal((await css).wait_status, 'ready');
+  await region.evaluate((section) => section.remove());
+}

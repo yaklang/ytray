@@ -3,6 +3,7 @@ import Foundation
 
 enum BrowserEngineNativeHost {
     static let hostName = "com.yaklang.ytray_engine"
+    static let browserUseHost = "com.yaklang.ytray_browser_use"
     static let extensionID = "mcnaombmlombekhbonfndagbcfhmoail"
     private static let origin = "chrome-extension://" + extensionID
     private static let prefix = "yak-browser-bridge-v1-"
@@ -11,13 +12,17 @@ enum BrowserEngineNativeHost {
     static func register(in profile: URL, executable: URL) throws {
         let directory = profile.appendingPathComponent("NativeMessagingHosts", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let manifest: [String: Any] = [
+        var manifest: [String: Any] = [
             "name": hostName, "description": "YTray Yak engine bridge",
             "path": executable.standardizedFileURL.path, "type": "stdio",
             "allowed_origins": [origin + "/"],
         ]
         try JSONSerialization.data(withJSONObject: manifest)
             .write(to: directory.appendingPathComponent(hostName + ".json"), options: .atomic)
+        manifest["name"] = browserUseHost
+        manifest["description"] = "YTray Browser Use"
+        try JSONSerialization.data(withJSONObject: manifest)
+            .write(to: directory.appendingPathComponent(browserUseHost + ".json"), options: .atomic)
     }
 
     static func runIfRequested(arguments: [String]) -> Bool {
@@ -26,8 +31,14 @@ enum BrowserEngineNativeHost {
         do {
             let input = FileHandle.standardInput
             let output = FileHandle.standardOutput
-            let request = try readFrame(input)
-            if request["type"] as? String == "yak_engine_discover" {
+            let request = try readFrame(input, limit: 64 * 1024)
+            if let type = request["type"] as? String, ["instance", "share"].contains(type) {
+                let path = AppEnvironment.defaultApplicationDirectory.appendingPathComponent("control.sock").path
+                let (socket, _) = try connectPath(path, timeout: 0)
+                let header: [String: Any] = ["action": "browser_use", "hello": request]
+                try socket.write(contentsOf: JSONSerialization.data(withJSONObject: header) + Data([10]))
+                forward(socket, input: input, output: output)
+            } else if request["type"] as? String == "yak_engine_discover" {
                 try writeFrame(["targets": discover()], to: output)
             } else if request["type"] as? String == "yak_engine_open" {
                 try relay(request, input: input, output: output)
@@ -113,6 +124,10 @@ enum BrowserEngineNativeHost {
         let (engine, _) = try connect(name, timeout: 0)
         try writeFrame(["type": "open", "origin": origin, "purpose": purpose,
                         "engineInstanceId": instance, "engineIdentityId": identity], to: engine)
+        forward(engine, input: input, output: output)
+    }
+
+    private static func forward(_ engine: FileHandle, input: FileHandle, output: FileHandle) {
         // This Chrome child owns both streams. End the relay when either peer
         // closes, including when the browser closes stdin while the engine is idle.
         let ended = DispatchSemaphore(value: 0)
@@ -135,8 +150,12 @@ enum BrowserEngineNativeHost {
 
     private static func connect(_ name: String, timeout: Int32) throws -> (FileHandle, Int32) {
         let path = directory + "/" + name
-        guard privatePath(directory, kind: S_IFDIR, permissions: 0o700),
-              privatePath(path, kind: S_IFSOCK, permissions: 0o600) else { throw CocoaError(.fileReadNoPermission) }
+        guard privatePath(directory, kind: S_IFDIR, permissions: 0o700) else { throw CocoaError(.fileReadNoPermission) }
+        return try connectPath(path, timeout: timeout)
+    }
+
+    private static func connectPath(_ path: String, timeout: Int32) throws -> (FileHandle, Int32) {
+        guard privatePath(path, kind: S_IFSOCK, permissions: 0o600) else { throw CocoaError(.fileReadNoPermission) }
         let pathBytes = Array(path.utf8) + [UInt8(0)]
         var address = sockaddr_un()
         guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
@@ -177,7 +196,7 @@ enum BrowserEngineNativeHost {
         return (handle, pid)
     }
 
-    private static func readFrame(_ source: FileHandle) throws -> [String: Any] {
+    static func readFrame(_ source: FileHandle, limit: Int = 4096) throws -> [String: Any] {
         func readExactly(_ count: Int) throws -> Data {
             var bytes = Data()
             while bytes.count < count {
@@ -190,15 +209,15 @@ enum BrowserEngineNativeHost {
         }
         let header = try readExactly(4)
         let count = header.enumerated().reduce(0) { $0 | Int($1.element) << ($1.offset * 8) }
-        guard count > 0, count <= 4096,
+        guard count > 0, count <= limit,
               let frame = try JSONSerialization.jsonObject(with: readExactly(count)) as? [String: Any] else {
             throw CocoaError(.fileReadCorruptFile)
         }
         return frame
     }
 
-    private static func writeFrame(_ frame: [String: Any], to target: FileHandle) throws {
-        let data = try JSONSerialization.data(withJSONObject: frame)
+    static func writeFrame(_ frame: [String: Any], to target: FileHandle) throws {
+        let data = try JSONSerialization.data(withJSONObject: frame, options: .withoutEscapingSlashes)
         var size = UInt32(data.count).littleEndian
         try target.write(contentsOf: Data(bytes: &size, count: MemoryLayout.size(ofValue: size)))
         try target.write(contentsOf: data)

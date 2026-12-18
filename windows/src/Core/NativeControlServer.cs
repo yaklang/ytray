@@ -115,11 +115,14 @@ namespace YTray.Core
                     case "pause_browser_task":
                         RequireBrowserWorkflow().PauseForUser(request.Value<string>("pageId") ?? "");
                         return JsonConvert.SerializeObject(new { ok = true });
+                    case "stop_browser_task":
+                        RequireBrowserWorkflow().StopTask(request.Value<string>("pageId") ?? "");
+                        return JsonConvert.SerializeObject(new { ok = true });
                     case "open_browser_handoff":
                         await RequireBrowserWorkflow().FocusHandoffAsync(WorkflowReference(request), _shutdown.Token);
                         return JsonConvert.SerializeObject(new { ok = true });
                     case "resume_browser_handoff":
-                        RequireBrowserWorkflow().ResumeHandoff(WorkflowReference(request));
+                        await RequireBrowserWorkflow().ResumeHandoffAsync(WorkflowReference(request), _shutdown.Token);
                         return JsonConvert.SerializeObject(new { ok = true });
                     case "preview_browser_action":
                         var preview = await RequireBrowserWorkflow().PreviewActionAsync(WorkflowReference(request), _shutdown.Token);

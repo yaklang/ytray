@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -84,8 +85,46 @@ export async function startBrowserUseFixture() {
     });
     bundles.set(name, result.outputFiles[0].text);
   }
-  const server = createServer((request, response) => {
+  let saved = '';
+  let writes = 0;
+  const server = createServer(async (request, response) => {
     const path = new URL(request.url, 'http://127.0.0.1').pathname.slice(1);
+    if (path === 'draft') {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
+      response.end(`<!doctype html><label>Body<textarea id="body"></textarea></label>
+        <label for="cover">Cover</label><input type="file" id="cover" accept="image/*" hidden>
+        <input type="file" aria-label="Attachments" multiple>
+        <input type="file" aria-label="Hidden" hidden>
+        <input type="file" aria-label="Blocked" disabled>
+        <div aria-label="Editor" contenteditable="true">Text</div><button>Drop here</button>
+        <div id="feedback"></div><button id="save">Save draft</button><output></output>
+        <script>
+          const feedback = document.querySelector('#feedback');
+          document.addEventListener('paste', event => { event.preventDefault(); feedback.textContent = event.clipboardData.files[0].name; });
+          document.addEventListener('drop', event => { event.preventDefault(); feedback.textContent += ' + ' + event.dataTransfer.files[0].name; });
+          document.querySelector('#save').onclick = async () => {
+            const file = document.querySelector('#cover').files[0];
+            const data = new FormData();
+            data.set('image', file);
+            data.set('body', document.querySelector('#body').value);
+            await fetch('/stored', {method: 'POST', body: data});
+            document.querySelector('output').textContent = 'Stored';
+          };
+        </script>`);
+      return;
+    }
+    if (path === 'stored') {
+      if (request.method === 'POST') {
+        const data = await new Request('http://localhost', {method: 'POST', body: request, duplex: 'half', headers: request.headers}).formData();
+        const image = data.get('image');
+        const digest = createHash('sha256').update(new Uint8Array(await image.arrayBuffer())).digest('hex');
+        const textDigest = createHash('sha256').update(data.get('body').replace(/\r\n/g, '\n')).digest('hex');
+        saved = [++writes, image.name, digest, textDigest].join(' / ');
+      }
+      response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      response.end(saved);
+      return;
+    }
     if (path === 'workflow-interrupted') {
       request.socket.destroy();
       return;
@@ -106,7 +145,8 @@ export async function startBrowserUseFixture() {
     if (path === 'embedded-form') {
       response.setHeader('Content-Type', 'text/html; charset=utf-8');
       response.end(`<!doctype html><title>Application form</title><style>body {min-height:1200px}</style>
-        <label>Applicant <input></label>
+        <form id="embedded-data" toolname="embedded_field" tooldescription="local sample"></form>
+        <label>Applicant <input form="embedded-data"></label>
         <button id="prepare">Prepare application</button>
         <dialog><button id="confirm">Confirm application</button></dialog>
         <output></output>

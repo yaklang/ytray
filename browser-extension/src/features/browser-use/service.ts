@@ -1,5 +1,5 @@
 import { browser, type Browser } from 'wxt/browser';
-import { actOnSharedPage, clearActionFeedback, observeSharedPage, setSharedPageGrant } from '@/features/page-context/service';
+import { actOnSharedPage, checkSharedFields, clearActionFeedback, observeSharedPage, setSharedPageGrant, waitForSharedChange } from '@/features/page-context/service';
 import { getState } from '@/platform/storage/state';
 import { ExtensionError, errorCode } from '@/shared/errors';
 import { assertBrowserAccessPolicy, getEnterprisePolicy } from '@/platform/policy/managed';
@@ -7,6 +7,7 @@ import { groupBrowserUseTab, resolveBrowserUseGroup, type BrowserUseGroup } from
 import { isWorkflowReference, pickWorkflowElement, readWorkflowPage } from './workflow';
 import { actionFrameId, beginActionEvidence, clearActionEvidence, discardActionEvidence, markActionDispatched, requestExpectation, verifyActionEvidence } from './action-evidence';
 import { listSharedFrames, resolveSharedFrame, type SharedDocument } from './frame-capture';
+import { clearFiles, receiveFileChunk, setSharedFiles } from './files';
 import { hasSliderVerification } from './verification';
 
 declare const __YTRAY_BROWSER_PORT__: number;
@@ -35,12 +36,13 @@ interface SharedPage {
   actionEvidence?: boolean;
   frameCapture?: boolean;
   verificationHandoff?: boolean;
-  capture?: { id: string; document: PageDocument };
+  capture?: { id: string; document: PageDocument; fillable: Set<string> };
   pageId?: string;
   port?: NativePort;
   connected: boolean;
   navigating: boolean;
   documentEpoch: number;
+  waiting?: { id: string; controller: AbortController };
 }
 
 const sharedPages = new Map<number, SharedPage>();
@@ -69,6 +71,8 @@ async function clearFrameCapture(page: SharedPage): Promise<void> {
 
 async function stopSharing(page: SharedPage): Promise<void> {
   const { tabId } = page;
+  page.waiting?.controller.abort();
+  clearFiles(page.document);
   if (sharedPages.get(tabId) === page) {
     sharedPages.delete(tabId);
     clearActionEvidence(tabId);
@@ -163,7 +167,7 @@ async function tabVisibility(document: PageDocument): Promise<string> {
   return result?.result ?? 'unknown';
 }
 
-async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?: { id?: string; group?: BrowserUseGroup }): Promise<SharedPage> {
+async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?: { id?: string; group?: BrowserUseGroup; openerAction?: string }): Promise<SharedPage> {
   const { id: tabId, url } = tab;
   if (!tabId || tab.pendingUrl || !canShare(url)) {
     throw new ExtensionError('stale_document', '请等目标网页加载后再试');
@@ -224,8 +228,16 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
           page.connected = true;
           shareChanged(tabId);
           complete();
+        } else if (message.type === 'cancel_observation' && page.waiting && message.id === page.waiting.id) {
+          page.waiting.controller.abort();
         } else if (message.type === 'request' && page.connected && typeof message.id === 'string') {
-          void answerRequest(page, port, message.id, message.method, message.params);
+          if (message.method === 'observe') page.waiting?.controller.abort();
+          const controller = message.method === 'observe' && (message.params as Record<string, unknown>)?.wait_for
+            ? new AbortController() : undefined;
+          if (controller) page.waiting = { id: message.id, controller };
+          void answerRequest(page, port, message.id, message.method, message.params, controller?.signal).finally(() => {
+            if (controller && page.waiting?.controller === controller) page.waiting = undefined;
+          });
         }
       });
       try {
@@ -236,13 +248,18 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
           workflow: true,
           action_evidence: true,
           frame_capture: true,
+          targeted_observation: true,
           verification_handoff: true,
+          file_transfer: Boolean(managed),
+          append_input: true,
+          form_fill: Boolean(managed),
           host_port: __YTRAY_BROWSER_PORT__,
           instance_id: identity && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identity.instanceId)
             ? identity.instanceId.toLowerCase() : instanceId,
           instance_label: identity?.badge || '',
           ...(managed ? { managed_ticket: managed.ticket } : {}),
           ...(opened?.id ? { open_id: opened.id } : {}),
+          ...(opened?.openerAction ? { opener_action_id: opened.openerAction } : {}),
           ...(opened?.group ? { group_id: opened.group.id, group_name: opened.group.title } : {}),
           url,
           title: (tab.title || '').slice(0, 1_000),
@@ -417,7 +434,7 @@ async function capturedDocument(page: SharedPage, top: PageDocument, captureId?:
   return target;
 }
 
-async function openClickedLink(page: SharedPage, document: PageDocument, url: string) {
+async function openClickedLink(page: SharedPage, document: PageDocument, url: string, openerAction?: string) {
   if (!canShare(url)) throw new ExtensionError('invalid_url', '后台打开链接需要无凭据的 HTTP(S) 地址');
   assertBrowserAccessPolicy((await getEnterprisePolicy()).policy, { origin: new URL(url).origin });
   const source = await browser.tabs.get(page.tabId);
@@ -431,11 +448,13 @@ async function openClickedLink(page: SharedPage, document: PageDocument, url: st
   const tabId = tab.id;
   openingTabs.add(tabId);
   try {
+    let group: BrowserUseGroup | undefined;
     if (page.group && source.groupId === page.group.chromeId) {
-      await browser.tabs.group({ tabIds: [tabId], groupId: source.groupId }).catch(() => undefined);
+      const joined = await browser.tabs.group({ tabIds: [tabId], groupId: source.groupId }).catch(() => undefined);
+      if (joined === source.groupId) group = page.group;
     }
     const current = await navigateOpenedTab(tabId, url, () => requireCurrentPage(page, document), 4_000);
-    const target = await shareTab(current, page.managed, { group: page.group });
+    const target = await shareTab(current, page.managed, { group, openerAction });
     return { opened_page_id: target.pageId };
   } catch (error) {
     pauseAutomaticAccess(tabId);
@@ -477,7 +496,7 @@ async function startActionEvidence(page: SharedPage, top: PageDocument, target: 
   beginActionEvidence(id, target.target, { url: target.url, text: snapshot.text, controls: snapshot.controls }, collect);
 }
 
-async function answerRequest(page: SharedPage, port: NativePort, id: string, method: unknown, input: unknown): Promise<void> {
+async function answerRequest(page: SharedPage, port: NativePort, id: string, method: unknown, input: unknown, signal?: AbortSignal): Promise<void> {
   let response: object;
   let evidenceId: string | undefined;
   try {
@@ -492,7 +511,7 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       throw new ExtensionError('stale_document', '网页已更新，请重新观察');
     }
     assertBrowserAccessPolicy((await getEnterprisePolicy()).policy, { origin: new URL(document.url).origin });
-    const mutation = method === 'click' || method === 'type' || method === 'scroll';
+    const mutation = method === 'fill' || method === 'set_files' || method === 'file_chunk' || method === 'click' || method === 'type' || method === 'scroll';
     if (mutation) {
       const { handoff } = await getState();
       if (handoff?.state === 'waiting_for_user' && handoff.target.tabId === page.tabId) {
@@ -506,6 +525,20 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
     requireCurrentPage(page, document);
     if (verification || verify) {
       result = verification ? { verification_required: 'slider' } : {};
+    } else if ((method === 'file_chunk' || method === 'set_files') && page.managed && page.actionEvidence
+      && page.verificationHandoff && typeof params.capture_id === 'string') {
+      const target = await capturedDocument(page, document, params.capture_id);
+      if (method === 'file_chunk') {
+        result = receiveFileChunk(document, params);
+      } else {
+        if (!actionId || typeof params.node_id !== 'string') throw new ExtensionError('invalid_arguments', '需要文件操作和控件 ID');
+        evidenceId = actionId;
+        await startActionEvidence(page, document, target, actionId, true);
+        await capturedDocument(page, document, params.capture_id);
+        const { dispatchedAt, ...delivery } = await setSharedFiles(document, target, params.capture_id, params.node_id, params.file_ids, params.mode ?? 'input');
+        if (dispatchedAt !== undefined) markActionDispatched(actionId, dispatchedAt);
+        result = delivery;
+      }
     } else if (method === 'clear_feedback') {
       await clearActionFeedback(document.target, 'ISOLATED');
       requireCurrentPage(page, document);
@@ -569,23 +602,77 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       if (!await setSharedPageGrant(target.target, target, true)) {
         throw new ExtensionError('stale_document', '网页已更新，请重新观察');
       }
-      const capture = { id: params.capture_id, document: target };
+      const capture = { id: params.capture_id, document: target, fillable: new Set<string>() };
       page.capture = capture;
       try {
-        const observation = await observeSharedPage(
-          target.target, target, capture.id,
-          method === 'observe_selection' ? params.selection_id as string : undefined,
-        );
+        const search = params.query ?? params.wait_for;
+        if (search !== undefined && (method !== 'observe' || typeof search !== 'string' || !search.trim()
+          || search.length > 160 || (params.query !== undefined && params.wait_for !== undefined))) {
+          throw new ExtensionError('invalid_arguments', '请提供一个控件名称或可见文字，最多 160 个字符');
+        }
+        const text = typeof search === 'string' ? search.trim().toLowerCase() : undefined;
+        const read = () => observeSharedPage(target.target, target, capture.id, {
+          selectionId: method === 'observe_selection' ? params.selection_id as string : undefined,
+          focus: text, filter: params.query !== undefined,
+        });
+        let observation = await read();
+        let waitStatus: 'ready' | 'timeout' | undefined;
+        if (text && params.wait_for !== undefined) {
+          const deadline = performance.now() + 3_000;
+          // Let the first change through within a frame. Back off only on
+          // consecutive fast wakeups, reset after a quiet interval.
+          const initialInterval = 16;
+          let minInterval = initialInterval;
+          for (let delay = 240; ; delay = Math.min(delay * 2, 360)) {
+            if (signal?.aborted) throw new ExtensionError('cancelled', '已取消等待');
+            const matches = observation.nodes.filter((node) => node.label?.toLowerCase().includes(text));
+            if (matches.length ? matches.some((node) => !node.disabled) : observation.text.toLowerCase().includes(text)) {
+              waitStatus = 'ready';
+              break;
+            }
+            const remaining = deadline - performance.now();
+            if (remaining <= 0) {
+              waitStatus = 'timeout';
+              break;
+            }
+            const started = performance.now();
+            await waitForSharedChange(target.target, capture.id, Math.min(delay, remaining), signal);
+            if (signal?.aborted) throw new ExtensionError('cancelled', '已取消等待');
+            // Bound rescan frequency on pages with continuous animation or live counters.
+            const elapsed = performance.now() - started;
+            const idle = Math.min(minInterval, remaining) - elapsed;
+            minInterval = elapsed < 180 ? Math.min(minInterval * 2, 240) : initialInterval;
+            if (idle > 0) await new Promise<void>((resolve) => setTimeout(resolve, idle));
+            if (signal?.aborted) throw new ExtensionError('cancelled', '已取消等待');
+            requireCurrentPage(page, document);
+            if (page.capture !== capture) throw new ExtensionError('stale_document', '页面快照已更新，请重新观察');
+            observation = await read();
+          }
+        }
+        for (const node of observation.nodes) {
+          if (!node.disabled && !node.readonly && (node.contenteditable || node.tag === 'textarea' || node.tag === 'select'
+            || (node.tag === 'input' && ['text', 'search', 'email', 'tel', 'url', 'number'].includes(node.type?.toLowerCase() || 'text')))) {
+            capture.fillable.add(node.node_id);
+          }
+        }
         const frames = page.frameCapture && frameId === 0 ? (await listSharedFrames(document)).slice(0, 24).map((frame) => ({
           frame_id: frame.frameId, parent_frame_id: frame.parentFrameId, url: frame.url.slice(0, 8_192),
         })) : undefined;
         requireCurrentPage(page, document);
         if (page.capture !== capture) throw new ExtensionError('stale_document', '嵌入页面已更新，请重新观察');
-        result = page.frameCapture ? { ...observation, frame_id: frameId, ...(frames ? { frames } : {}) } : observation;
+        result = {
+          ...observation,
+          ...(params.document_scope === true ? { document_scope: target.target.documentId } : {}),
+          ...(page.frameCapture ? { frame_id: frameId } : {}),
+          ...(frames ? { frames } : {}),
+          ...(waitStatus ? { wait_status: waitStatus } : {}),
+        };
       } catch (error) {
         if (page.capture === capture) await clearFrameCapture(page);
+        if (signal?.aborted) throw new ExtensionError('cancelled', '已取消等待');
         throw error;
       } finally {
+        if (params.wait_for !== undefined) await waitForSharedChange(target.target, capture.id, 0).catch(() => undefined);
         if (sharedPages.get(page.tabId) !== page || page.navigating || page.document !== document || (frameId !== 0 && page.capture !== capture)) {
           await setSharedPageGrant(target.target, target, false).catch(() => undefined);
         }
@@ -608,6 +695,51 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
         target.target, target, { operation: 'scrollPage', deltaY: params.delta_y }, observing, target.target.frameId === 0 ? actionId : undefined,
       );
       result = action;
+    } else if (method === 'fill' && actionId && page.actionEvidence && page.verificationHandoff
+      && typeof params.capture_id === 'string') {
+      const target = await capturedDocument(page, document, params.capture_id);
+      const fields = params.fields;
+      if (!Array.isArray(fields) || fields.length < 2 || fields.length > 4
+        || fields.some((field) => !field || !page.capture?.fillable.has(field.node_id)
+          || typeof field.text !== 'string' || field.text.length > 8_000 || Object.keys(field).length !== 2)
+        || new Set(fields.map((field) => field.node_id)).size !== fields.length) {
+        throw new ExtensionError('invalid_arguments', '请使用同一快照中 2 至 4 个不同的可编辑字段');
+      }
+      const observing = await observerEnabled();
+      evidenceId = actionId;
+      await startActionEvidence(page, document, target, actionId, true);
+      const checked: Array<{ nodeId: string; expected: string }> = [];
+      for (const field of fields) {
+        try {
+          if (checked.length) {
+            const { handoff } = await getState();
+            if (handoff?.state === 'waiting_for_user' && handoff.target.tabId === page.tabId) {
+              throw new ExtensionError('agent_paused', '已暂停填写');
+            }
+            if (await hasSliderVerification(document)) {
+              result = { status: 'partial', verification_required: 'slider' };
+              break;
+            }
+          }
+          await capturedDocument(page, document, params.capture_id);
+          const action = await actOnSharedPage(target.target, target, {
+            captureId: params.capture_id, nodeId: field.node_id, operation: 'setValue',
+            value: field.text, inputOptions: { mode: 'replace' },
+          }, observing, undefined, { onChecked: (expected) => checked.push({ nodeId: field.node_id, expected }) });
+          if (!('value_checked' in action && action.value_checked)) throw new ExtensionError('action_unconfirmed', '字段未确认');
+        } catch (error) {
+          // A rejected readback may still have changed the DOM. Never restart the batch.
+          result = { status: 'partial', stopped_at: field.node_id, reason: errorCode(error) };
+          break;
+        }
+      }
+      const confirmed = checked.length && !result?.verification_required
+        ? await checkSharedFields(target.target, target, params.capture_id, checked).catch(() => []) : [];
+      const unconfirmed = checked.map(({ nodeId }) => nodeId).filter((id) => !confirmed.includes(id));
+      result = result || unconfirmed.length
+        ? { status: 'partial', reason: 'input_unconfirmed', ...result, checked_nodes: confirmed,
+          unconfirmed_nodes: unconfirmed, value_checked: false, automatic_replay_allowed: false, requires_observation: true }
+        : { status: 'applied', checked_nodes: confirmed, value_checked: true };
     } else if ((method === 'click' || method === 'type' || method === 'scroll')
       && typeof params.capture_id === 'string' && typeof params.node_id === 'string'
       && (method !== 'type' || (typeof params.text === 'string' && params.text.length <= 8_000))) {
@@ -628,12 +760,12 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
         ...(page.actionEvidence && method === 'type' ? {
           inputOptions: {
             native: params.input_method === 'native',
-            mode: params.mode === 'insert' ? 'insert' as const : 'replace' as const,
+            mode: params.mode === 'append' ? 'append' as const : params.mode === 'insert' ? 'insert' as const : 'replace' as const,
           },
         } : {}),
-      }, observing, target.target.frameId === 0 ? actionId : undefined, beforeClick);
+      }, observing, target.target.frameId === 0 ? actionId : undefined, { beforeClick });
       if (receiptId && dispatchedAt !== undefined) markActionDispatched(receiptId, dispatchedAt);
-      result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl) } : action;
+      result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl, actionId) } : action;
       if (guarded && method === 'click' && !backgroundUrl && !page.navigating && page.document === document) {
         const signIn = 'label' in action && /登\s*[录錄入]|\bsign\s*in\b|\blog\s*in\b/i.test(action.label || '');
         // Some login dialogs render after the submit callback has returned.
@@ -722,6 +854,8 @@ function pauseAutomaticAccess(tabId: number): void {
 }
 
 function navigationStarted(page: SharedPage): void {
+  page.waiting?.controller.abort();
+  clearFiles(page.document);
   page.navigating = true;
   page.documentEpoch += 1;
   void clearFrameCapture(page);

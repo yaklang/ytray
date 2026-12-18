@@ -26,14 +26,34 @@ namespace YTray.Core.BrowserUse
 
     internal sealed class BrowserUseSession : IDisposable
     {
+        private readonly object _files = new object();
+        private BrowserUseClient? _fileOwner;
+        private string[] _approved = Array.Empty<string>();
+
+        internal void RecordFiles(BrowserUseClient client, JToken files)
+        {
+            lock (_files)
+            {
+                _approved = files.Select(file => (string)file["file_id"]!).ToArray();
+                _fileOwner = client;
+            }
+        }
+
+        internal bool OwnsFiles(BrowserUseClient client, JToken ids)
+        {
+            lock (_files) return _fileOwner == client && ids.All(id => _approved.Contains((string)id!));
+        }
+
         private readonly NamedPipeServerStream _pipe;
         private readonly object _gate = new object();
         private readonly TaskCompletionSource<bool> _ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly SemaphoreSlim _writer = new SemaphoreSlim(1, 1);
         private long _captureSequence;
         private long _documentVersion;
         private bool _requiresObservation;
         private readonly LinkedList<JObject> _selections = new LinkedList<JObject>();
         private string? _captureId;
+        private int _captureFrame;
         private TaskCompletionSource<JObject>? _pending;
         private string? _pendingId;
         private string? _pendingCaptureId;
@@ -43,14 +63,21 @@ namespace YTray.Core.BrowserUse
         internal Guid InstanceId { get; }
         internal string Origin { get; }
         internal string? OpenRequestId { get; }
+        internal string? OpenerActionId { get; }
         internal bool Managed => _managed;
         internal bool SupportsTabSelection { get; }
         internal bool SupportsWorkflow { get; }
         internal bool SupportsActionEvidence { get; }
         internal bool SupportsFrameCapture { get; }
         internal bool SupportsVerificationHandoff { get; }
+        internal bool SupportsFiles { get; }
+        internal bool SupportsAppend { get; }
+        internal bool SupportsFill { get; }
+        internal bool SupportsTargetedObservation { get; }
         internal string WorkflowScope { get; }
         internal long DocumentVersion { get { lock (_gate) return _documentVersion; } }
+        internal string? CaptureId { get { lock (_gate) return _captureId; } }
+        internal bool HasBeenObserved { get { lock (_gate) return _captureSequence > 0; } }
         private JObject _info;
         internal JObject Info { get { lock (_gate) return (JObject)_info.DeepClone(); } }
         internal bool IsConnected => !_closed && _ready.Task.Status == TaskStatus.RanToCompletion && _ready.Task.Result;
@@ -73,8 +100,16 @@ namespace YTray.Core.BrowserUse
             _managed = ticket != null;
             if (_managed && (ticket?.Type != JTokenType.String || enrollment?.Accepts(instance, (string?)ticket) != true))
                 throw new InvalidDataException("This browser was not enrolled by YTray.");
+            SupportsFiles = _managed && SupportsActionEvidence && SupportsVerificationHandoff
+                && share["file_transfer"]?.Type == JTokenType.Boolean && share.Value<bool>("file_transfer");
+            SupportsTargetedObservation = share["targeted_observation"]?.Type == JTokenType.Boolean && share.Value<bool>("targeted_observation");
+            SupportsFill = _managed && SupportsActionEvidence && SupportsVerificationHandoff
+                && share["form_fill"]?.Type == JTokenType.Boolean && share.Value<bool>("form_fill");
+            SupportsAppend = SupportsActionEvidence && share["append_input"]?.Type == JTokenType.Boolean && share.Value<bool>("append_input");
             var url = ReadString(share, "url", 8_192);
             Origin = ReadOrigin(url);
+            if (_managed && share["opener_action_id"] != null)
+                OpenerActionId = ReadString(share, "opener_action_id", 32);
             if (share["open_id"] != null)
                 OpenRequestId = ReadString(share, "open_id", 32);
             _info = new JObject
@@ -85,6 +120,7 @@ namespace YTray.Core.BrowserUse
                 ["title"] = ReadString(share, "title", 1_000),
                 ["url"] = url,
                 ["managed"] = _managed,
+                ["query_supported"] = SupportsTargetedObservation,
             };
             WorkflowScope = Id;
             if (_managed && share["group_id"] != null)
@@ -120,6 +156,13 @@ namespace YTray.Core.BrowserUse
             if (SupportsVerificationHandoff) ready["verification_handoff"] = true;
             await BrowserUseWire.WriteAsync(_pipe, ready, cancellation).ConfigureAwait(false);
             _ready.TrySetResult(true);
+        }
+
+        internal void RequireCapture(string capture)
+        {
+            lock (_gate)
+                if (_closed || _captureId == null || capture != _captureId)
+                    throw new BrowserUseException("stale_node", "Observe this page again before sharing files.");
         }
 
         internal void InvalidateCapture()
@@ -188,6 +231,7 @@ namespace YTray.Core.BrowserUse
                     if (_pendingCaptureId != null && response["result"] is JObject result && response["error"] == null)
                     {
                         _captureId = _pendingCaptureId;
+                        _captureFrame = SupportsFrameCapture ? result.Value<int?>("frame_id") ?? 0 : 0;
                         result["capture_id"] = _captureId;
                     }
                     _pending = null;
@@ -198,7 +242,17 @@ namespace YTray.Core.BrowserUse
             }
         }
 
-        internal async Task<JObject> CallAsync(string method, JObject arguments, CancellationToken cancellation)
+        // A cancellation can race the end of a read and the next request.
+        // Serialize native frames so their length prefixes cannot interleave.
+        private async Task WriteRequestAsync(JObject frame)
+        {
+            await _writer.WaitAsync().ConfigureAwait(false);
+            try { await BrowserUseWire.WriteAsync(_pipe, frame, CancellationToken.None).ConfigureAwait(false); }
+            finally { _writer.Release(); }
+        }
+
+        internal async Task<JObject> CallAsync(string method, JObject arguments, CancellationToken cancellation,
+            string? followCapture = null, Task? stopWaiting = null)
         {
             if (!await _ready.Task.ConfigureAwait(false))
                 throw new BrowserUseException("page_not_shared", "The page is no longer shared.");
@@ -208,10 +262,16 @@ namespace YTray.Core.BrowserUse
             {
                 if (_closed) throw new BrowserUseException("page_not_shared", "The page is no longer shared.");
                 if (_pending != null) throw new BrowserUseException("page_busy", "Another operation is running on this page.");
-                if ((_managed || _requiresObservation) && method is ("click" or "type" or "scroll") && _captureId == null)
+                if ((_managed || _requiresObservation) && method is ("click" or "type" or "fill" or "scroll" or "set_files" or "file_chunk") && _captureId == null)
                     throw new BrowserUseException("stale_node", "Observe the selected tab before operating it.");
                 if (method is "observe" or "observe_selection")
                 {
+                    if (followCapture != null)
+                    {
+                        if (_captureId != followCapture)
+                            throw new BrowserUseException("stale_node", "The original observation changed after dispatch.");
+                        if (_captureFrame > 0) arguments["frame_id"] = _captureFrame;
+                    }
                     _captureId = null;
                     _pendingCaptureId = Id + "c" + (++_captureSequence).ToString(CultureInfo.InvariantCulture);
                     arguments["capture_id"] = _pendingCaptureId;
@@ -227,10 +287,12 @@ namespace YTray.Core.BrowserUse
             JObject response;
             try
             {
-                await BrowserUseWire.WriteAsync(_pipe, new JObject
+                await WriteRequestAsync(new JObject
                 {
                     ["type"] = "request", ["id"] = id, ["method"] = method, ["params"] = arguments,
-                }, CancellationToken.None).ConfigureAwait(false);
+                }).ConfigureAwait(false);
+                if (stopWaiting != null && await Task.WhenAny(reply.Task, stopWaiting).ConfigureAwait(false) == stopWaiting)
+                    await WriteRequestAsync(new JObject { ["type"] = "cancel_observation", ["id"] = id }).ConfigureAwait(false);
                 response = await reply.Task.ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException || error is ObjectDisposedException || error is OperationCanceledException)

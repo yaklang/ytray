@@ -1679,8 +1679,17 @@ export interface PageNodeSummary {
   selectorHint: string;
   visible: boolean;
   disabled: boolean;
+  readOnly?: boolean;
+  context?: string;
+  selected?: boolean;
+  expanded?: boolean;
   required: boolean;
   checked?: boolean;
+  fileInput?: { accept: string; multiple: boolean; directory: boolean; selected_count: number; via_label: boolean };
+  editable?: boolean;
+  options?: Array<{ label: string; selected?: boolean; disabled?: boolean }>;
+  optionsTruncated?: boolean;
+  range?: { min: string; max: string; step: string; value: string };
   href?: string;
   placeholder?: string;
   autocomplete?: string;

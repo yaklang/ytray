@@ -22,6 +22,7 @@ final class SystemControlController: ObservableObject {
     @Published private(set) var lastError = ""
     @Published private(set) var permissions: [String: Any] = [:]
     @Published private(set) var busy = false
+    private var confirmingFiles = false
     @Published private(set) var activity: DesktopOperationFeedback?
     @Published private(set) var recentActivity: [DesktopOperationFeedback] = []
     @Published private(set) var hostPermissions: ComputerControlPermissions
@@ -261,6 +262,13 @@ final class SystemControlController: ObservableObject {
         return result
     }
 
+    func confirmFileAccess(_ confirm: () async -> Bool) async -> Bool {
+        guard !busy, !confirmingFiles else { return false }
+        confirmingFiles = true
+        defer { confirmingFiles = false }
+        return await confirm()
+    }
+
     func perform(_ name: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {
         guard phase == .running, let id = sessionID, let connection,
               let expiresAt, expiresAt > Date() else { throw SystemControlError("系统操作会话未开启或已结束") }
@@ -272,7 +280,7 @@ final class SystemControlController: ObservableObject {
             stop()
             return ["content": [["type": "text", "text": "Session ended"]], "structuredContent": ["ended": true]]
         }
-        guard !busy else { throw SystemControlError("已有操作执行中，请等待结果后重新观察") }
+        guard !busy, !confirmingFiles else { throw SystemControlError("已有操作执行中，请等待结果后重新观察") }
         let forwarded = try validatedArguments(name, arguments: arguments)
         busy = true
         defer { if sessionID == id { busy = false } }

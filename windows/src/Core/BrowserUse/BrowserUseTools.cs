@@ -27,6 +27,7 @@ namespace YTray.Core.BrowserUse
             ["use_proxy"] = new JObject { ["type"] = "boolean", ["description"] = "Use the YTray preset proxy when starting a new instance. Defaults to false." },
             ["background"] = new JObject { ["type"] = "boolean", ["default"] = true, ["description"] = "Leave the current tab selected by default. false selects the new tab inside its browser window. Use browser_focus to bring that window to the foreground." },
             ["group_name"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 80, ["description"] = "Create a task tab group with this title." },
+            ["task_id"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 96, ["description"] = "Optional separate tab group within this session." },
             ["group_id"] = String("Reuse a Browser Use tab group ID from a previous browser_open result in this instance."),
         };
         private static readonly JObject Node = new JObject
@@ -37,6 +38,13 @@ namespace YTray.Core.BrowserUse
         };
         private static readonly JObject Observe = new JObject(Page)
         {
+            ["detail"] = new JObject { ["type"] = "string", ["enum"] = new JArray("full", "summary", "interactive", "changes", "delta"),
+                ["description"] = "Default full. summary: text. interactive: controls. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view." },
+            ["query"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 160,
+                ["description"] = "Find matching controls and a short visible text excerpt now. Returns at most 24 controls, enabled first, plus matched_controls. Omit wait_for." },
+            ["since_capture"] = String("Latest capture_id for this page and frame in this session. A missing baseline returns a full view."),
+            ["wait_for"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 160,
+                ["description"] = "Optional visible text or enabled control label. Wait up to 3 seconds; returns the latest capture and wait_status ready or timeout." },
             ["frame_id"] = new JObject
             {
                 ["type"] = "integer", ["minimum"] = 0, ["maximum"] = int.MaxValue,
@@ -68,14 +76,14 @@ namespace YTray.Core.BrowserUse
             {
                 ["type"] = "object", ["additionalProperties"] = false, ["properties"] = ExpectedOutcome.DeepClone(),
                 ["oneOf"] = new JArray(Requires("expected_text"), Requires("expected_url")),
-                ["description"] = "For submissions, provide the expected new state and a request method and path when known. Click once and verify the outcome in the same call.",
+                ["description"] = "Optional. Set exactly one of expected_text or expected_url. If unknown, omit expect and inspect observation. require_readback alone is invalid.",
             },
         };
         private static readonly JObject Type = new JObject(Node)
         {
             ["text"] = new JObject { ["type"] = "string", ["maxLength"] = 8_000, ["description"] = "Text to enter." },
-            ["mode"] = new JObject { ["type"] = "string", ["enum"] = new JArray("replace", "insert"), ["default"] = "replace",
-                ["description"] = "Use insert to type at the current caret or selection in an editor." },
+            ["mode"] = new JObject { ["type"] = "string", ["enum"] = new JArray("replace", "insert", "append"), ["default"] = "replace",
+                ["description"] = "Use insert at the caret or selection. Use append for subsequent chunks of long text at the end." },
             ["input_method"] = new JObject { ["type"] = "string", ["enum"] = new JArray("native"),
                 ["description"] = "Use native browser editing for controls that require trusted input events." },
         };
@@ -93,21 +101,44 @@ namespace YTray.Core.BrowserUse
             new JObject { ["required"] = new JArray("page_id", "capture_id", "node_id"), ["not"] = Requires("delta_y") });
 
         internal static readonly JArray Definitions = new JArray(
+            DefineOpen(),
+            Define("observe", "Read the target document and list available same-origin frames. Use frame_id to observe a listed frame. Operations use the frame of the latest capture_id.", Observe, true, "page_id"),
+            Define("fill", "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and single select by unique label. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.", new JObject(Page)
+            {
+                ["capture_id"] = Node["capture_id"]!.DeepClone(),
+                ["fields"] = new JObject
+                {
+                    ["type"] = "array", ["minItems"] = 2, ["maxItems"] = 4,
+                    ["items"] = new JObject
+                    {
+                        ["type"] = "object", ["additionalProperties"] = false, ["required"] = new JArray("node_id", "text"),
+                        ["properties"] = new JObject { ["node_id"] = Node["node_id"]!.DeepClone(), ["text"] = Type["text"]!.DeepClone() },
+                    },
+                },
+            }, false, "page_id", "capture_id", "fields"),
+            Define("type", "Enter text in one field. Prefer browser_fill for multiple fields. For select use a unique enabled option label. For contenteditable use plain text with newlines. For a range slider, pass an exact numeric text within range.min/max and step. Check range_value after the change. Read back the input result before using it. Returns an action_id.", Type, false, "page_id", "capture_id", "node_id", "text"),
+            Define("click", "Click once. Use wait_for to wait for a visible change. When a link opens a tab, observation.page_id and text describe that tab. Check the returned observation before any extra read. Never replay an uncertain write.", Click, false, "page_id", "capture_id", "node_id"),
             Define("list_runtimes", "List browsers installed or configured in YTray. Use a runtime ID to start a new browser instance.", new JObject(), true),
             Define("list_environments", "List saved browser environments for opening a new browser instance.", new JObject(), true),
-            Define("list_instances", "List running YTray instances, runtimes, and extension readiness. An empty list does not require user action. Call browser_open with the URL to start a browser automatically.", new JObject(), true),
-            DefineOpen(),
-            Define("list_pages", "List available tabs from YTray-managed instances and tabs shared manually. Use the instance label, title, or URL to match the user's target.", new JObject { ["instance_id"] = Open["instance_id"]!.DeepClone() }, true),
-            Define("observe", "Read the target document and list available same-origin frames. Use frame_id to observe a listed frame. Operations use the frame of the latest capture_id.", Observe, true, "page_id"),
+            Define("list_instances", "List running YTray instances, pid for matching native windows, runtimes, and extension readiness. An empty list does not require user action. Call browser_open with the URL to start a browser automatically.", new JObject(), true),
+            Define("list_pages", "List shared tabs. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", new JObject { ["instance_id"] = Open["instance_id"]!.DeepClone(), ["group_id"] = String("Group UUID from browser_open.") }, true),
             Define("focus", "Activate the tab and bring its browser window to the foreground. Use only when the user explicitly asks to see or activate the page.", Page, false, "page_id"),
-            Define("click", "Click a node from the latest observation. Use expect on submissions to verify after dispatch. If verification fails, use the returned action_id to check the result before repeating anything.", Click, false, "page_id", "capture_id", "node_id"),
-            Define("type", "Enter text in an editable node from the latest observation. Read back the input result before using it. Returns an action_id.", Type, false, "page_id", "capture_id", "node_id", "text"),
+            Define("request_files", "Ask the user once in this conversation via MCP form elicitation. Do not ask separately or retry a denied request. Request one batch for this managed page (12 nonempty files, 8 MiB total). Supply absolute local paths on the YTray computer. Returns file_ids for this page only, valid up to 10 minutes or until navigation or another batch. Does not upload.", new JObject(Page)
+            {
+                ["capture_id"] = Node["capture_id"]!.DeepClone(),
+                ["paths"] = new JObject { ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 12, ["items"] = String("Absolute local file path.") },
+            }, false, "page_id", "capture_id", "paths"),
+            Define("set_files", "Deliver approved files to an observed file input, paste into an editor or drop onto a target. The site may upload immediately. Verify the outcome before continuing. Never resend just because a control was cleared.", new JObject(Node)
+            {
+                ["file_ids"] = new JObject { ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 12, ["items"] = String("ID from browser_request_files.") },
+                ["mode"] = new JObject { ["type"] = "string", ["enum"] = new JArray("input", "paste", "drop"), ["default"] = "input" },
+            }, false, "page_id", "capture_id", "node_id", "file_ids"),
             Define("observe_selection", "Resolve the exact element the user highlighted in the extension. Use the returned page_id, capture_id and selected_node.node_id. If the selection is stale, ask the user to select again.", new JObject
             {
                 ["selection_id"] = String("Selection ID the user attached to the conversation."),
             }, true, "selection_id"),
             DefineHandoff(),
-            Define("wait_handoff", "Wait up to twenty seconds for the user to resume a handoff in Memfit. Wait again while it is pending. Observe a fresh page when status is resumed.", new JObject
+            Define("wait_handoff", "Wait up to twenty seconds for the user to resume a handoff. Wait again while it is pending. Observe a fresh page when status is resumed.", new JObject
             {
                 ["handoff_id"] = String("ID returned by browser_request_handoff."),
             }, true, "handoff_id"),
@@ -117,20 +148,33 @@ namespace YTray.Core.BrowserUse
         private static JObject String(string description) => new JObject { ["type"] = "string", ["description"] = description };
         private static JObject Requires(string name) => new JObject { ["required"] = new JArray(name) };
 
-        private static JObject Define(string name, string description, JObject properties, bool readOnly, params string[] required) => new JObject
+        private static JObject Define(string name, string description, JObject properties, bool readOnly, params string[] required)
         {
-            ["name"] = Prefix + name,
-            ["description"] = description,
-            ["inputSchema"] = new JObject
+            var fields = new JObject(properties);
+            if (name is "open" or "type" or "fill" or "click" or "set_files" or "scroll")
             {
-                ["type"] = "object", ["properties"] = properties.DeepClone(), ["additionalProperties"] = false,
-                ["required"] = new JArray(required),
-            },
-            ["annotations"] = new JObject { ["readOnlyHint"] = readOnly, ["openWorldHint"] = true },
-        };
+                fields["observe_after"] = new JObject
+                {
+                    ["type"] = "boolean", ["default"] = true,
+                    ["description"] = "Return a fresh observation with the next capture_id, nodes and visible text in this result. Check it before calling observe again.",
+                };
+                fields["wait_for"] = Observe["wait_for"]!.DeepClone();
+                description += " Returns an observation by default. Set observe_after=false to skip it.";
+            }
+            return new JObject
+            {
+                ["name"] = Prefix + name, ["description"] = description,
+                ["inputSchema"] = new JObject
+                {
+                    ["type"] = "object", ["properties"] = fields, ["additionalProperties"] = false,
+                    ["required"] = new JArray(required),
+                },
+                ["annotations"] = new JObject { ["readOnlyHint"] = readOnly, ["openWorldHint"] = true },
+            };
+        }
 
         internal static bool AllowsHandoffPrompt(string? name) => name is "browser_request_handoff" or "browser_open"
-            or "browser_observe" or "browser_observe_selection" or "browser_click" or "browser_type" or "browser_scroll";
+            or "browser_request_files" or "browser_set_files" or "browser_observe" or "browser_observe_selection" or "browser_click" or "browser_fill" or "browser_type" or "browser_scroll";
 
         private static JObject DefineHandoff()
         {
@@ -150,7 +194,7 @@ namespace YTray.Core.BrowserUse
 
         private static JObject DefineOpen()
         {
-            var tool = Define("open", "Open a URL through YTray Browser MCP. Call this tool directly with url for ordinary navigation. YTray reuses a ready managed instance or starts its default browser and waits for it automatically. Use group_name to create a task group or group_id to reuse one. Returns the exact page_id to observe. On navigation_timeout, retry the same URL and group in the returned instance_id to resume the existing open.", Open, false, "url");
+            var tool = Define("open", "Pass url for background navigation. Reuses a managed browser or starts the default if none is running. Groups new tabs within this session and returns page_id and observation by default. If opening is uncertain, list pages before retrying.", Open, false, "url");
             tool["inputSchema"]!["oneOf"] = new JArray(
                 new JObject { ["required"] = new JArray("instance_id"), ["not"] = new JObject { ["anyOf"] = new JArray(Requires("runtime_id"), Requires("environment_id"), Requires("use_proxy")) } },
                 new JObject { ["anyOf"] = new JArray(Requires("runtime_id"), Requires("environment_id")), ["not"] = new JObject { ["anyOf"] = new JArray(Requires("instance_id"), Requires("group_id")) } },
@@ -160,10 +204,10 @@ namespace YTray.Core.BrowserUse
 
         private static JObject DefineVerify()
         {
-            var tool = Define("verify_action", "Check whether a previous action produced the expected state. Use a fresh read-only result page to resolve a pending or interrupted write. Never repeat a submission just because verification timed out.", new JObject(ExpectedOutcome)
+            var tool = Define("verify_action", "Requires expected_text or expected_url. Check a previous action only if the returned observation is insufficient. Use a fresh read-only result page to resolve a pending or interrupted write. Never repeat a submission just because verification timed out.", new JObject(ExpectedOutcome)
             {
                 ["action_id"] = String("Action ID returned by Browser Use."),
-                ["readback_action_id"] = String("After status observed or unverified, open a fresh read-only result page in the same task. Pass that browser_open action_id and the expected saved state."),
+                ["readback_action_id"] = String("Use the action_id of the link click that opened the read-only result tab, or of a fresh browser_open after an unverified write. Match expected_text on that tab."),
             }, true, "action_id");
             tool["inputSchema"]!["oneOf"] = new JArray(Requires("expected_text"), Requires("expected_url"));
             return tool;
@@ -204,6 +248,15 @@ namespace YTray.Core.BrowserUse
             if (arguments.Properties().Any(property => schema["properties"]?[property.Name] == null)
                 || schema["required"]!.Values<string>().Any(field => arguments[field!] == null))
                 throw new BrowserUseException("invalid_arguments", "Check the tool's required and accepted fields.");
+            if (arguments["observe_after"] is JToken after && after.Type != JTokenType.Boolean)
+                throw new BrowserUseException("invalid_arguments", "observe_after must be a boolean.");
+            if (arguments["query"] is JToken query
+                && (query.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)query) || query.ToString().Length > 160 || arguments["wait_for"] != null))
+                throw new BrowserUseException("invalid_arguments", "Use query with 1-160 characters or wait_for, not both.");
+            if (arguments["wait_for"] is JToken wait
+                && (wait.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)wait) || wait.ToString().Length > 160
+                    || (bool?)arguments["observe_after"] == false))
+                throw new BrowserUseException("invalid_arguments", "wait_for requires observation and 1-160 characters.");
             if (name == Prefix + "observe_selection")
             {
                 if (arguments["selection_id"]?.Type != JTokenType.String || !IsReferenceId((string?)arguments["selection_id"]))
@@ -223,17 +276,19 @@ namespace YTray.Core.BrowserUse
                 ValidateExpectedOutcome(arguments);
                 if (arguments["readback_action_id"] is JToken readback && (readback.Type != JTokenType.String
                     || !IsReferenceId((string?)readback) || arguments["expected_text"] == null))
-                    throw new BrowserUseException("invalid_arguments", "Use the action ID from browser_open and the saved record's text for readback.");
+                    throw new BrowserUseException("invalid_arguments", "Use the action ID that opened the result page and the saved record's text for readback.");
                 return ("verify_action", arguments);
             }
             ValidateId(arguments, "instance_id");
+            ValidateId(arguments, "group_id");
             if (name == Prefix + "list_pages" || name == Prefix + "list_instances" || name == Prefix + "list_runtimes" || name == Prefix + "list_environments")
                 return (name.Substring(Prefix.Length), arguments);
             if (name == Prefix + "open")
             {
+                if (arguments["task_id"] is JToken task && (task.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)task) || task.ToString().Length > 96))
+                    throw new BrowserUseException("invalid_arguments", "Use a nonempty task_id of at most 96 characters.");
                 ValidateId(arguments, "runtime_id");
                 ValidateId(arguments, "environment_id");
-                ValidateId(arguments, "group_id");
                 var existingInstance = arguments["instance_id"] != null;
                 var newInstance = arguments["runtime_id"] != null || arguments["environment_id"] != null;
                 if ((existingInstance && newInstance)
@@ -262,6 +317,11 @@ namespace YTray.Core.BrowserUse
                     throw new BrowserUseException("invalid_arguments", "Use challenge=slider only with reason=verification.");
                 return ("request_handoff", arguments);
             }
+            if (name == Prefix + "observe" && arguments["since_capture"] != null && arguments["detail"] == null)
+                arguments["detail"] = "changes";
+            if (name == Prefix + "observe" && ((arguments["detail"] != null && arguments["detail"]?.ToString() is not ("full" or "summary" or "interactive" or "changes" or "delta"))
+                || (arguments["since_capture"] is JToken since && (since.Type != JTokenType.String || !CaptureId.IsMatch(since.ToString())))))
+                throw new BrowserUseException("invalid_arguments", "Use a supported detail and a valid since_capture ID.");
             if (name == Prefix + "observe" && arguments["frame_id"] is JToken frame
                 && (frame.Type != JTokenType.Integer || !int.TryParse(frame.ToString(Formatting.None), out var frameId) || frameId < 0))
                 throw new BrowserUseException("invalid_arguments", "Use a frame_id returned by browser_observe.");
@@ -276,6 +336,29 @@ namespace YTray.Core.BrowserUse
             }
             if (arguments["capture_id"]?.Type != JTokenType.String || !CaptureId.IsMatch((string)arguments["capture_id"]!))
                 throw new BrowserUseException("invalid_arguments", "capture_id must be copied from browser_observe.");
+            if (name == Prefix + "fill")
+            {
+                if (arguments["fields"] is not JArray fields || fields.Count is < 2 or > 4
+                    || fields.Any(f => f is not JObject item || item.Count != 2
+                        || item["node_id"]?.Type != JTokenType.String || !NodeId.IsMatch(item["node_id"]!.ToString())
+                        || item["text"]?.Type != JTokenType.String || item["text"]!.ToString().Length > 8000)
+                    || fields.Select(f => (string?)f["node_id"]).Distinct().Count() != fields.Count)
+                    throw new BrowserUseException("invalid_arguments", "Use 2-4 distinct node_id and text pairs from one capture.");
+                return ("fill", arguments);
+            }
+            if (name == Prefix + "request_files")
+            {
+                arguments["paths"] = new JArray(BrowserUseFiles.Paths(arguments["paths"]));
+                return ("request_files", arguments);
+            }
+            if (name == Prefix + "set_files")
+            {
+                if (arguments["file_ids"] is not JArray ids || ids.Count is < 1 or > 12
+                    || ids.Any(id => id.Type != JTokenType.String || !IsReferenceId(id.Value<string>()))
+                    || ids.Values<string>().Distinct().Count() != ids.Count
+                    || (arguments["mode"] is JToken delivery && (delivery.Type != JTokenType.String || (string?)delivery is not ("input" or "paste" or "drop"))))
+                    throw new BrowserUseException("invalid_arguments", "Use approved file IDs and input, paste or drop mode.");
+            }
             if (arguments["node_id"]?.Type != JTokenType.String || !NodeId.IsMatch((string)arguments["node_id"]!))
                 throw new BrowserUseException("invalid_arguments", "node_id must be from browser_observe.");
             if (name == Prefix + "click" && arguments["expect"] is JToken expectation)
@@ -288,8 +371,8 @@ namespace YTray.Core.BrowserUse
             {
                 if (arguments["text"]?.Type != JTokenType.String || ((string)arguments["text"]!).Length > 8_000)
                     throw new BrowserUseException("invalid_arguments", "text must be a string with at most 8000 characters.");
-                if (arguments["mode"] is JToken mode && (mode.Type != JTokenType.String || (string?)mode is not ("replace" or "insert")))
-                    throw new BrowserUseException("invalid_arguments", "Use replace or insert for the input mode.");
+                if (arguments["mode"] is JToken mode && (mode.Type != JTokenType.String || (string?)mode is not ("replace" or "insert" or "append")))
+                    throw new BrowserUseException("invalid_arguments", "Use replace, insert or append for the input mode.");
                 if (arguments["input_method"] is JToken input && (input.Type != JTokenType.String || (string?)input != "native"))
                     throw new BrowserUseException("invalid_arguments", "Use native for the input method, or omit it.");
             }
@@ -335,9 +418,16 @@ namespace YTray.Core.BrowserUse
 
         internal static JObject Result(JObject value, bool failed = false)
         {
+            if (value["action_id"] != null)
+            {
+                value["automatic_replay_allowed"] = false;
+                value["observation_available"] = value["observation"] != null;
+            }
             var text = failed ? (string?)value["code"] + ": " + (string?)value["message"] : value.ToString(Formatting.None);
             if (failed && value.Value<string>("action_id") is string receipt)
                 text += " Action ID: " + receipt;
+            if (failed && value.Value<bool>("requires_observation"))
+                text += " Observe the original page again before the next action. Do not replay the previous action.";
             return new JObject
             {
                 ["content"] = new JArray(new JObject { ["type"] = "text", ["text"] = text }),

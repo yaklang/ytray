@@ -14,7 +14,8 @@ namespace YTray.Core.BrowserUse
         private readonly object _gate = new object();
         private readonly LinkedList<ActionReceipt> _actions = new LinkedList<ActionReceipt>();
         private readonly Dictionary<string, Handoff> _handoffs = new Dictionary<string, Handoff>(StringComparer.Ordinal);
-        private readonly Queue<(string Id, string PageId)> _resumed = new Queue<(string, string)>();
+        private readonly Queue<(string Id, string PageId, string Outcome)> _finished = new Queue<(string, string, string)>();
+        private readonly HashSet<string> _stopped = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _active = new Dictionary<string, int>(StringComparer.Ordinal);
 
         internal sealed class ActionReceipt
@@ -29,6 +30,8 @@ namespace YTray.Core.BrowserUse
             internal bool RequireReadback { get; }
             internal long StartedTick { get; }
             internal long? ReadbackAllowedTick { get; set; }
+            internal long? DispatchedTick { get; set; }
+            internal string? LinkedPageId { get; set; }
             internal JObject Entry { get; }
 
             internal ActionReceipt(BrowserUseSession page, string method, long startedTick, bool requireReadback)
@@ -56,7 +59,7 @@ namespace YTray.Core.BrowserUse
             internal string PageId { get; }
             internal JObject Entry { get; }
             internal TaskCompletionSource<bool> Ready { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            internal TaskCompletionSource<bool> Resumed { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            internal TaskCompletionSource<string> Finished { get; } = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             internal Handoff(BrowserUseSession page, string reason, string? challenge)
             {
@@ -91,8 +94,9 @@ namespace YTray.Core.BrowserUse
         {
             lock (_gate)
             {
+                RequireRunning(scope);
                 if (_handoffs.TryGetValue(scope, out var handoff))
-                    throw new BrowserUseException("handoff_required", "This browser task is paused. Resume it in Memfit after the user finishes.", handoffId: handoff.Id);
+                    throw new BrowserUseException("handoff_required", "This browser task is paused. Resume it in the client after the user finishes.", handoffId: handoff.Id);
                 _active.TryGetValue(scope, out var count);
                 _active[scope] = count + 1;
             }
@@ -125,11 +129,30 @@ namespace YTray.Core.BrowserUse
         {
             lock (_gate)
             {
-                action.Entry["state"] = error != null ? "failed" : verifying ? "verifying" : "dispatched";
+                action.Entry["state"] = error != null ? "failed" : verifying ? "verifying"
+                    : (string?)result?["status"] == "partial" ? "partial" : "dispatched";
                 if (error != null) action.Entry["error_code"] = error;
+                else if (action.Method == "click" && (string?)result?["status"] == "dispatched")
+                {
+                    action.LinkedPageId = (string?)result?["opened_page_id"];
+                    if (!verifying) action.DispatchedTick = Stopwatch.GetTimestamp();
+                }
                 if (result?["label"]?.Type == JTokenType.String && (string?)result["label"] is string label)
                     action.Entry["label"] = label.Substring(0, Math.Min(label.Length, 160));
                 action.Entry["can_preview"] = error == null && result?.Value<bool>("preview_ready") == true;
+            }
+        }
+
+        internal JObject? LastAction(string pageId)
+        {
+            lock (_gate)
+            {
+                var latest = _actions.FirstOrDefault(action => action.PageId == pageId);
+                return latest == null ? null : new JObject
+                {
+                    ["action_id"] = latest.Id, ["method"] = latest.Method, ["state"] = (string?)latest.Entry["state"],
+                    ["automatic_replay_allowed"] = false,
+                };
             }
         }
 
@@ -163,13 +186,24 @@ namespace YTray.Core.BrowserUse
 
         internal bool CanUseReadback(ActionReceipt action, ActionReceipt readback)
         {
-            lock (_gate) return action.ReadbackAllowedTick is long allowed && readback.Method == "open" && readback.StartedTick > allowed;
+            lock (_gate)
+            {
+                if (readback.Method == "open")
+                    return action.ReadbackAllowedTick is long allowed && readback.StartedTick > allowed;
+                // Only a later link from the original document may serve as direct readback.
+                return readback.LinkedPageId != null && readback.PageId == action.PageId
+                    && readback.DocumentVersion == action.DocumentVersion
+                    && (string?)action.Entry["state"] is "dispatched" or "observed" or "unverified"
+                    && (action.ReadbackAllowedTick ?? action.DispatchedTick) is long after && readback.StartedTick > after
+                    && !_actions.Any(item => item.PageId == readback.LinkedPageId);
+            }
         }
 
         internal JObject RequestHandoff(BrowserUseSession page, string reason, string? challenge = null)
         {
             lock (_gate)
             {
+                RequireRunning(page.WorkflowScope);
                 if (!_handoffs.TryGetValue(page.WorkflowScope, out var handoff))
                 {
                     if (_handoffs.Count >= 32)
@@ -196,13 +230,14 @@ namespace YTray.Core.BrowserUse
             }
         }
 
-        internal (Task Ready, Task Resumed)? GetHandoffSignals(string id)
+        internal (Task Ready, Task<string> Finished)? GetHandoffSignals(string id)
         {
             lock (_gate)
             {
                 var handoff = _handoffs.Values.FirstOrDefault(item => item.Id == id);
-                if (handoff != null) return (handoff.Ready.Task, handoff.Resumed.Task);
-                return _resumed.Any(item => item.Id == id) ? (Task.CompletedTask, Task.CompletedTask) : null;
+                if (handoff != null) return (handoff.Ready.Task, handoff.Finished.Task);
+                var ended = _finished.FirstOrDefault(item => item.Id == id);
+                return ended.Id == null ? null : (Task.CompletedTask, Task.FromResult(ended.Outcome));
             }
         }
 
@@ -210,20 +245,52 @@ namespace YTray.Core.BrowserUse
         {
             lock (_gate)
             {
-                if (_resumed.Any(item => item.Id == id)) return;
+                if (_finished.Any(item => item.Id == id && item.Outcome == "resumed")) return;
                 var handoff = ReadyHandoff(id);
                 var pages = sessions.Where(page => page.WorkflowScope == handoff.Scope && page.IsConnected).ToArray();
                 if (!pages.Any(page => page.Id == handoff.PageId))
                 {
-                    _handoffs.Remove(handoff.Scope);
+                    Finish(handoff, "resume_failed");
                     throw new BrowserUseException("handoff_page_unavailable",
                         "The original tab is no longer connected. Ask the user to select the tab again.", handoffId: id);
                 }
                 foreach (var page in pages) page.InvalidateCapture();
-                _handoffs.Remove(handoff.Scope);
-                _resumed.Enqueue((handoff.Id, handoff.PageId));
-                if (_resumed.Count > 32) _resumed.Dequeue();
-                handoff.Resumed.TrySetResult(true);
+                Finish(handoff, "resumed");
+            }
+        }
+
+        private void Finish(Handoff handoff, string outcome)
+        {
+            _handoffs.Remove(handoff.Scope);
+            _finished.Enqueue((handoff.Id, handoff.PageId, outcome));
+            if (_finished.Count > 32) _finished.Dequeue();
+            handoff.Ready.TrySetResult(true);
+            handoff.Finished.TrySetResult(outcome);
+        }
+
+        private void RequireRunning(string scope)
+        {
+            if (_stopped.Contains(scope))
+                throw new BrowserUseException("task_stopped", "The user stopped this task. Do not retry or change tabs to continue it.");
+        }
+
+        // A stop blocks further dispatches, including other tabs in the group.
+        // It never closes a user tab or claims that a dispatched write was undone.
+        internal void Stop(BrowserUseSession page)
+        {
+            lock (_gate)
+            {
+                _stopped.Add(page.WorkflowScope);
+                if (_handoffs.TryGetValue(page.WorkflowScope, out var handoff)) Finish(handoff, "stopped");
+            }
+        }
+
+        internal void Disconnected(BrowserUseSession page, IEnumerable<BrowserUseSession> pages)
+        {
+            lock (_gate)
+            {
+                if (!pages.Any(item => item.WorkflowScope == page.WorkflowScope))
+                    _stopped.Remove(page.WorkflowScope);
             }
         }
 
@@ -232,26 +299,42 @@ namespace YTray.Core.BrowserUse
             Handoff handoff;
             lock (_gate)
             {
-                var completed = _resumed.FirstOrDefault(item => item.Id == id);
-                if (completed.PageId != null) return HandoffOutcome(id, completed.PageId, "resumed");
+                var completed = _finished.FirstOrDefault(item => item.Id == id);
+                if (completed.PageId != null) return HandoffOutcome(id, completed.PageId, completed.Outcome);
                 handoff = _handoffs.Values.FirstOrDefault(item => item.Id == id)
                     ?? throw new BrowserUseException("handoff_unavailable", "The browser handoff is unavailable.");
             }
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-            await Task.WhenAny(handoff.Resumed.Task, Task.Delay(TimeSpan.FromSeconds(20), timeout.Token)).ConfigureAwait(false);
+            await Task.WhenAny(handoff.Finished.Task, Task.Delay(TimeSpan.FromSeconds(20), timeout.Token)).ConfigureAwait(false);
             timeout.Cancel();
             cancellation.ThrowIfCancellationRequested();
             lock (_gate)
-                return HandoffOutcome(id, handoff.PageId, handoff.Resumed.Task.IsCompleted
-                    ? "resumed" : (string)Describe(handoff)["state"]!);
+                return HandoffOutcome(id, handoff.PageId, handoff.Finished.Task.IsCompleted
+                    ? handoff.Finished.Task.Result : (string)Describe(handoff)["state"]!);
         }
 
         internal JObject Snapshot(IEnumerable<BrowserUseSession> sessions)
         {
             lock (_gate)
             {
+                var pages = sessions.Where(page => page.IsConnected).ToArray();
+                var tasks = new JArray();
+                foreach (var group in pages.GroupBy(page => page.WorkflowScope))
+                {
+                    _handoffs.TryGetValue(group.Key, out var handoff);
+                    var latest = _actions.FirstOrDefault(item => item.Scope == group.Key);
+                    var target = group.FirstOrDefault(page => page.Id == (handoff?.PageId ?? latest?.PageId))
+                        ?? group.FirstOrDefault(page => page.HasBeenObserved);
+                    if (target == null && !_stopped.Contains(group.Key) && handoff == null && latest == null) continue;
+                    target ??= group.First();
+                    var item = Summary(target);
+                    item["state"] = _stopped.Contains(group.Key) ? "stopped" : handoff == null ? "running" : Describe(handoff)["state"];
+                    if (handoff != null) item["handoff_id"] = handoff.Id;
+                    tasks.Add(item);
+                }
                 return new JObject
                 {
+                    ["tasks"] = tasks,
                     ["activities"] = new JArray(_actions.Select(action => action.Entry.DeepClone())),
                     ["handoffs"] = new JArray(_handoffs.Values.Select(Describe)),
                     ["selections"] = new JArray(sessions.SelectMany(page => page.Selections()).OrderByDescending(item => item.Value<long>("selected_at")).Take(24)),

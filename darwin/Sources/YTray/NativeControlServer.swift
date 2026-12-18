@@ -73,6 +73,23 @@ final class NativeControlServer {
                 close(client)
                 continue
             }
+            if request["action"] as? String == "browser_use", let hello = request["hello"] as? [String: Any] {
+                var unlimited = timeval()
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &unlimited, socklen_t(MemoryLayout.size(ofValue: unlimited)))
+                var sendLimit = timeval(tv_sec: 1, tv_usec: 0)
+                setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &sendLimit, socklen_t(MemoryLayout.size(ofValue: sendLimit)))
+                Task { @MainActor [weak self] in
+                    let socket = FileHandle(fileDescriptor: client, closeOnDealloc: true)
+                    guard let mcp = self?.pageMCP, mcp.isEnabled, mcp.phase == .running,
+                          let raw = hello["instance_id"] as? String, let id = UUID(uuidString: raw),
+                          hello["managed_ticket"] as? String == BrowserLauncher.browserUseTicket(id) else {
+                        try? socket.close()
+                        return
+                    }
+                    mcp.browserUse.accept(hello, instance: id, socket: socket)
+                }
+                continue
+            }
             Task { @MainActor [weak self] in
                 let response = await self?.handle(request) ?? Self.failure("YTray 正在退出")
                 Self.write(response, to: client)
@@ -107,7 +124,16 @@ final class NativeControlServer {
                 "defaultRuntimeId": store.defaultRuntime.map { $0.id.uuidString as Any } ?? NSNull(),
                 "runtimes": store.runtimes.map { ["id": $0.id.uuidString, "name": $0.displayTitle] },
                 "services": mcpServices(store),
+                "browserWorkflow": ["tasks": pageMCP?.browserUse.tasks ?? []],
             ])
+        case "pause_browser_task", "stop_browser_task", "open_browser_handoff", "resume_browser_handoff":
+            guard let pageMCP, pageMCP.isEnabled, let action = request["action"] as? String else {
+                return Self.failure("浏览器控制尚未开启")
+            }
+            do {
+                try await pageMCP.browserUse.control(action, request: request)
+                return Self.encode(["ok": true])
+            } catch { return Self.failure(error.localizedDescription) }
         case "set_mcp_enabled":
             guard let service = request["service"] as? String, let enabled = request["enabled"] as? Bool else {
                 return Self.failure("MCP 开关状态无效")
