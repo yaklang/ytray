@@ -33,6 +33,46 @@ final class BrowserUseTests: XCTestCase {
         try BrowserEngineNativeHost.writeFrame(["type": "response", "id": id, "result": result(params)], to: peer)
     }
 
+    func testInstanceChannelsKeepPageRepliesAndRevocationSeparate() async throws {
+        let browser = BrowserUse()
+        defer { browser.close() }
+        let instance = UUID()
+        let (socket, _) = try connect(browser, instance: instance, hello: [
+            "type": "instance", "version": 1, "page_channels": true, "managed_ticket": "local",
+        ])
+        let a = String(repeating: "a", count: 32)
+        let b = String(repeating: "b", count: 32)
+        func exchange(_ message: Object) async throws -> Object {
+            try BrowserEngineNativeHost.writeFrame(message, to: socket)
+            return try await Task.detached { try BrowserEngineNativeHost.readFrame(socket) }.value
+        }
+        var share: Object = [
+            "channel": a, "type": "share", "instance_id": instance.uuidString, "managed_ticket": "wrong",
+            "version": 1, "url": "https://example.test/first", "verification_handoff": true, "action_evidence": true,
+        ]
+        let denied = try await exchange(share)
+        XCTAssertEqual(denied["type"] as? String, "rejected")
+        share["managed_ticket"] = "local"
+        let first = try await exchange(share)
+        XCTAssertEqual(first["channel"] as? String, a)
+        share["channel"] = b
+        let second = try await exchange(share)
+        let pageID = try XCTUnwrap(second["page_id"] as? String)
+        XCTAssertNotEqual(pageID, first["page_id"] as? String)
+        let closed = try await exchange(["channel": a, "type": "close"])
+        XCTAssertEqual(closed["type"] as? String, "closed")
+        let read = Task { try await browser.call("browser_observe", arguments: ["page_id": pageID]) }
+        let request = try await Task.detached { try BrowserEngineNativeHost.readFrame(socket) }.value
+        XCTAssertEqual(request["channel"] as? String, b)
+        let id = try XCTUnwrap(request["id"] as? String)
+        try BrowserEngineNativeHost.writeFrame(["channel": a, "type": "response", "id": id, "result": ["text": "wrong"]], to: socket)
+        var reply = try XCTUnwrap(request["params"] as? Object)
+        reply["text"] = "right"
+        try BrowserEngineNativeHost.writeFrame(["channel": b, "type": "response", "id": id, "result": reply], to: socket)
+        let result = try await read.value
+        XCTAssertEqual(result["text"] as? String, "right")
+    }
+
     func testCancelOnlyTargetsThePendingWaitAndKeepsThePageConnected() async throws {
         let browser = BrowserUse()
         defer { browser.close() }

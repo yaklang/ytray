@@ -254,7 +254,7 @@ namespace YTray.Core.BrowserUse
                     throw new BrowserUseException("handoff_page_unavailable",
                         "The original tab is no longer connected. Ask the user to select the tab again.", handoffId: id);
                 }
-                foreach (var page in pages) page.InvalidateCapture();
+                foreach (var page in pages) page.ResetAfterHandoff();
                 Finish(handoff, "resumed");
             }
         }
@@ -283,6 +283,11 @@ namespace YTray.Core.BrowserUse
                 _stopped.Add(page.WorkflowScope);
                 if (_handoffs.TryGetValue(page.WorkflowScope, out var handoff)) Finish(handoff, "stopped");
             }
+        }
+
+        internal bool CanReconnect(BrowserUseSession page)
+        {
+            lock (_gate) return !_stopped.Contains(page.WorkflowScope) && !_handoffs.ContainsKey(page.WorkflowScope);
         }
 
         internal void Disconnected(BrowserUseSession page, IEnumerable<BrowserUseSession> pages)
@@ -360,7 +365,7 @@ namespace YTray.Core.BrowserUse
 
         private static JObject HandoffOutcome(string id, string page, string status) => new JObject
         {
-            ["handoff_id"] = id, ["page_id"] = page, ["status"] = status,
+            ["handoff_id"] = id, ["page_id"] = page, ["status"] = status, ["requires_observation"] = status == "resumed",
         };
 
         private static JObject Summary(BrowserUseSession page)

@@ -26,42 +26,57 @@ try {
   context.setDefaultTimeout(8_000);
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   // Stand in for the native peer and exercise the production extension request handlers.
-  await worker.evaluate(() => {
+  const multiplex = process.env.YTRAY_BROWSER_USE_LEGACY !== '1';
+  await worker.evaluate((multiplex) => {
     const ports = new Map();
     const hellos = new Map();
     const replies = new Map();
     const selections = new Map();
     let nextPage = 0;
+    const fixture = { ports, hellos, replies, selections, connections: 0 };
     chrome.runtime.connectNative = () => {
+      fixture.connections++;
       const listeners = new Set();
       const disconnectListeners = new Set();
+      const routes = new Map();
       const send = (message) => listeners.forEach((callback) => callback(message));
-      let key;
+      const disconnect = () => {
+        for (const id of routes.values()) ports.delete(id);
+        routes.clear();
+        disconnectListeners.forEach((callback) => callback());
+      };
       return {
         onMessage: { addListener: (callback) => listeners.add(callback) },
         onDisconnect: { addListener: (callback) => disconnectListeners.add(callback) },
-        disconnect: () => {
-          if (ports.get(key) === send) ports.delete(key);
-          disconnectListeners.forEach((callback) => callback());
-        },
+        disconnect,
         postMessage: (message) => {
+          const channel = message.channel;
           if (message.type === 'instance' || message.type === 'share') {
-            key = message.type === 'instance' ? 'instance' : `page-${++nextPage}`;
-            ports.set(key, send);
+            const instance = message.type === 'instance';
+            if (instance) fixture.interrupt = disconnect;
+            const key = instance ? 'instance' : `page-${++nextPage}`;
+            routes.set(channel, key);
+            const deliver = (input) => send(channel ? { ...input, channel } : input);
+            ports.set(key, deliver);
             hellos.set(key, message);
-            queueMicrotask(() => send({
+            queueMicrotask(() => deliver({
               type: 'ready', version: 1, page_id: key, workflow: true, action_evidence: message.action_evidence === true,
+              page_channels: instance && multiplex && message.page_channels === true,
               frame_capture: message.frame_capture === true,
               verification_handoff: message.verification_handoff === true,
             }));
           }
           if (message.type === 'response') replies.get(message.id)?.(message);
-          if (message.type === 'element_selected') selections.set(key, message);
+          if (message.type === 'element_selected') selections.set(routes.get(channel), message);
+          if (message.type === 'close') {
+            ports.delete(routes.get(channel));
+            routes.delete(channel);
+          }
         },
       };
     };
-    globalThis.browserUseFixture = { ports, hellos, replies, selections };
-  });
+    globalThis.browserUseFixture = fixture;
+  }, multiplex);
   const [foreground] = context.pages();
   const popup = await context.newPage();
   await popup.goto(new URL('/popup.html', worker.url()).href);
@@ -120,6 +135,12 @@ try {
     call('instance', 'open', { url: origin + '/second', background: true, group_id }),
   ]);
   assert.equal((await hello(second.page_id)).group_id, group_id);
+  if (multiplex) {
+    assert.equal(await worker.evaluate(() => globalThis.browserUseFixture.connections), 1);
+    assert.notEqual((await hello(first.page_id)).channel, (await hello(second.page_id)).channel);
+  } else {
+    assert.equal((await hello(first.page_id)).channel, undefined);
+  }
   assert.notEqual(first.page_id, second.page_id);
   await target.waitForURL(origin + '/first');
   await secondTab.waitForURL(origin + '/second');
@@ -817,6 +838,46 @@ try {
   await embeddedDocument.waitForURL(origin + '/embedded-form?second=1');
   await nodeAction(embedded.page_id, 'click', modal, 'Confirm application', undefined, 'stale_node');
 
+  // The inner document can survive a parent history transition. Disallow
+  // actions from the old frame chain, then re-observe in the new context.
+  const parent = embeddedPage.frames().find((frame) => frame.url() === origin + '/embedded-form?second=1');
+  await parent.evaluate(() => {
+    const frame = document.createElement('iframe');
+    frame.src = '/embedded-form?depth=2';
+    document.body.prepend(frame);
+  });
+  const child = embeddedPage.frameLocator('iframe[title="Application"]').frameLocator('iframe[src$="depth=2"]');
+  await child.getByRole('button', { name: 'Prepare application' }).waitFor();
+  const nested = (await observe(embedded.page_id)).frames.find((frame) => frame.url.endsWith('?depth=2'));
+  assert.equal(nested.parent_frame_id, outer.frames[0].frame_id);
+  const read = () => call(embedded.page_id, 'observe', { frame_id: nested.frame_id, capture_id: randomUUID() });
+  const old = await read();
+  await parent.evaluate(() => history.replaceState({}, '', '?new-parent'));
+  await nodeAction(embedded.page_id, 'type', old, 'Applicant', { text: 'wrong' }, 'stale_node');
+  assert.equal(await child.getByLabel('Applicant').inputValue(), '');
+  const leaf = embeddedPage.frames().find((frame) => frame.url().endsWith('?depth=2'));
+  await leaf.evaluate(() => {
+    const panel = document.createElement('section');
+    document.body.prepend(panel);
+    const tree = panel.attachShadow({ mode: 'open' });
+    tree.innerHTML = '<div></div><div></div>';
+    [...tree.children].forEach((host, index) => {
+      const root = host.attachShadow({ mode: 'open' });
+      root.innerHTML = '<div id="stable"><div id="wrapper"><div id="editor" contenteditable aria-label="Editor ' + index + '">initial</div></div></div>';
+      const wrapper = root.getElementById('wrapper');
+      root.getElementById('editor').oninput = () => {
+        const next = wrapper.cloneNode(true);
+        wrapper.remove();
+        setTimeout(() => root.getElementById('stable').append(next), 30);
+      };
+    });
+  });
+  const doc = await read();
+  const outcome = await nodeAction(embedded.page_id, 'type', doc, 'Editor 0', { text: 'nested' });
+  assert.equal(outcome.recovered, true);
+  assert.equal(await child.locator('[aria-label="Editor 1"]').textContent(), 'initial');
+  await nodeAction(embedded.page_id, 'type', doc, 'Editor 0', { text: 'again' }, 'stale_node');
+
   assert.equal(await active(), foregroundId);
   assert.equal(await foreground.evaluate(() => document.activeElement?.id), 'marker');
   assert.deepEqual(await worker.evaluate(() => globalThis.browserUseFixture.focusChanges), []);
@@ -845,6 +906,37 @@ try {
   assert.equal(picked.nodes[0].node_id, picked.selected_node.node_id);
   await target.locator('#apply').evaluate((button) => button.replaceWith(button.cloneNode(true)));
   await call(first.page_id, 'observe_selection', { selection_id: selection.id, capture_id: randomUUID() }, 'stale_selection');
+  if (multiplex) {
+    // Revoking one channel must leave the instance and siblings connected.
+    const stopped = await popup.evaluate((tabId) => chrome.runtime.sendMessage({
+      action: 'browser-use.share.stop', payload: { tabId },
+    }), firstTabInfo.id);
+    assert.equal(stopped.ok, true);
+    assert.equal(await worker.evaluate((id) => globalThis.browserUseFixture.ports.has(id), first.page_id), false);
+    await observe(embedded.page_id);
+    const previous = await hello(embedded.page_id);
+    await worker.evaluate(() => globalThis.browserUseFixture.interrupt());
+    await secondTab.evaluate(() => history.pushState({}, '', '?changed-during-disconnect'));
+    const restored = await worker.evaluate(async (channel) => {
+      const { ports, hellos } = globalThis.browserUseFixture;
+      for (let i = 0; i < 140; i++) {
+        const entry = [...hellos].find(([key, input]) => ports.has(key) && input.resume_channel === channel);
+        if (entry) return entry;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }, previous.channel);
+    assert(restored);
+    assert.notEqual(restored[0], embedded.page_id);
+    assert.notEqual(restored[1].channel, previous.channel);
+    assert.equal(restored[1].group_id, previous.group_id);
+    await observe(restored[0]);
+    const live = await worker.evaluate(() => {
+      const { ports, hellos } = globalThis.browserUseFixture;
+      return [...ports.keys()].map((key) => hellos.get(key).url);
+    });
+    assert(!live.includes(target.url()));
+    assert(!live.includes(secondTab.url()));
+  }
   console.log(JSON.stringify({ frameworks: frameworks.map(({ framework }) => framework), rounds, requests: calls, observationBytes, collectorBytes, unexpectedFocusEvents: 0 }));
 } finally {
   await context?.close();

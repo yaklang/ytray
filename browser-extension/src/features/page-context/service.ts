@@ -238,11 +238,21 @@ async function collectDocumentContext(input: {
   const origins = new WeakMap<Element, [number, number]>();
   const scrollParent = (el: Element) => el.assignedSlot ?? el.parentElement
     ?? (el.parentNode instanceof ShadowRoot ? el.parentNode.host : null);
+  const enclosingRow = (el: Element): Element | null => {
+    let row = el.closest(rowSelector);
+    while (!row) {
+      const root = el.getRootNode();
+      if (!(root instanceof ShadowRoot)) break;
+      el = root.host;
+      row = el.closest(rowSelector);
+    }
+    return row;
+  };
   // A scroller can be inside the row, between the row and the control.
   const rowStart = (el: Element, row: Element | null) => !row || el === row ? row : scrollParent(el);
   const rowMoved = (el: Element) => {
     const seen = new Set<Element>();
-    for (let parent = rowStart(el, el.closest(rowSelector)); parent; parent = scrollParent(parent)) {
+    for (let parent = rowStart(el, enclosingRow(el)); parent; parent = scrollParent(parent)) {
       const origin = origins.get(parent);
       // Named form controls may shadow properties used for ancestry.
       if (!origin || seen.has(parent) || parent.scrollLeft !== origin[0] || parent.scrollTop !== origin[1]) return true;
@@ -252,7 +262,7 @@ async function collectDocumentContext(input: {
   };
   // For readback only, an editor may replace a short chain of named
   // wrappers. Require the same unique path back to a surviving container.
-  const editorParent = (parent: Element | null) => {
+  const editorParent = (parent: Element | null, root: Document | ShadowRoot) => {
     const path: Array<{ original: Element; selector: string; key: string }> = [];
     const key = (el: Element) => JSON.stringify([el.tagName, el.getAttribute('role'), el.getAttribute('aria-label'),
       el.getAttribute('data-testid'), el.getAttribute('data-row-key'), el.getAttribute('data-row-id')]);
@@ -260,17 +270,17 @@ async function collectDocumentContext(input: {
     while (anchor && path.length < 4 && anchor.id && anchor.id.length <= 128
       && !anchor.matches('form,body,html,[contenteditable],' + rowSelector)) {
       const selector = '#' + CSS.escape(anchor.id);
-      if (document.querySelectorAll(selector).length !== 1) break;
+      if (root.querySelectorAll(selector).length !== 1) break;
       path.push({ original: anchor, selector, key: key(anchor) });
       anchor = anchor.parentElement;
     }
     return (candidate: Element | null) => {
       for (const { original, selector, key: expected } of path) {
         if ((original.isConnected && candidate !== original) || !candidate || !candidate.matches(selector) || key(candidate) !== expected
-          || document.querySelectorAll(selector).length !== 1) return false;
+          || root.querySelectorAll(selector).length !== 1) return false;
         candidate = candidate.parentElement;
       }
-      return candidate === anchor && !!anchor?.isConnected;
+      return candidate === anchor && (anchor ? anchor.isConnected : root instanceof ShadowRoot && root.host.isConnected);
     };
   };
   let enabledMatches = 0;
@@ -379,17 +389,21 @@ async function collectDocumentContext(input: {
     // writing. Named editors and selects can recover solely for readback.
     const replaceable = element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement
       && ['text', 'search', 'email', 'url', 'tel', 'number', 'range'].includes(element.type));
-    if (input.shared && !input.selectionId && !shadowDepth && element.id && element.id.length <= 128
+    if (input.shared && !input.selectionId && element.id && element.id.length <= 128
       && (replaceable || element instanceof HTMLSelectElement
         || (summary.editable && name && element.matches('[aria-label],[aria-labelledby]')))) {
       const { id, parentElement } = element;
+      // IDs are local to the original root. A remounted host or another
+      // shadow tree with identical IDs cannot supply the readback.
+      const root = element.getRootNode() as Document | ShadowRoot;
       const initial = replaceable ? element.value : undefined;
       const selector = '#' + CSS.escape(id);
-      if (document.querySelectorAll(selector).length === 1) {
-        const sameParent = summary.editable ? editorParent(parentElement) : (next: Element | null) => next === parentElement;
+      if (root.querySelectorAll(selector).length === 1) {
+        const sameParent = summary.editable ? editorParent(parentElement, root) : (next: Element | null) => next === parentElement;
         fields.set(nodeId, (expected) => {
-          if (!replaceable && expected === undefined) return;
-          const candidates = document.querySelectorAll(selector);
+          if ((!replaceable || shadowDepth) && expected === undefined) return;
+          if (!root.isConnected) return;
+          const candidates = root.querySelectorAll(selector);
           // Only an empty slot may still be mounting. The caller checks the
           // original target identity (including form, row and accessible name).
           if (!candidates.length) return null;
@@ -403,7 +417,8 @@ async function collectDocumentContext(input: {
     if (input.shared) {
       const owner = (candidate: Element) => summary.editable ? candidate.closest('form') : (candidate as HTMLInputElement).form;
       const form = owner(element);
-      const row = element.closest(rowSelector);
+      const capturedRoot = shadowDepth ? element.getRootNode() : document;
+      const row = enclosingRow(element);
       for (let parent = rowStart(element, row); parent && !origins.has(parent); parent = scrollParent(parent)) {
         origins.set(parent, [parent.scrollLeft, parent.scrollTop]);
       }
@@ -417,7 +432,7 @@ async function collectDocumentContext(input: {
       if (selected === 'true' || selected === 'false') summary.selected = selected === 'true';
       if (checked === 'true' || checked === 'false') summary.checked ??= checked === 'true';
       targets.set(nodeId, (candidate) => candidate.isConnected && candidate.ownerDocument === document
-        && owner(candidate) === form && candidate.closest(rowSelector) === row
+        && candidate.getRootNode() === capturedRoot && owner(candidate) === form && enclosingRow(candidate) === row
         && identity(candidate, accessibleName(candidate), row, targetContext(candidate, row)) === original);
     }
     nodes.set(nodeId, element);
@@ -1974,6 +1989,9 @@ export async function actOnSharedPage(
       }
     }
     const result = injection?.result;
+    if (!result?.ok && inputPhase === 'readback' && result?.code === 'stale_node') {
+      throw new ExtensionError('action_unconfirmed', '输入后目标已重建，无法核对内容。请重新观察，不要重复输入');
+    }
     if (!result?.ok) throw new ExtensionError(result?.code || 'target_unavailable', result?.message || '页面操作状态未知，请先重新观察');
     return result;
   };

@@ -44,12 +44,17 @@ namespace YTray.Core.BrowserUse
             lock (_files) return _fileOwner == client && ids.All(id => _approved.Contains((string)id!));
         }
 
+        private readonly BrowserUseInstanceConnection? _instance;
+        private readonly string? _channel;
+        private readonly Action? _releaseChannel;
         private readonly NamedPipeServerStream _pipe;
         private readonly object _gate = new object();
         private readonly TaskCompletionSource<bool> _ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly SemaphoreSlim _writer = new SemaphoreSlim(1, 1);
         private long _captureSequence;
         private long _documentVersion;
+        private int _handoffGeneration;
+        internal int HandoffGeneration { get { lock (_gate) return _handoffGeneration; } }
         private bool _requiresObservation;
         private readonly LinkedList<JObject> _selections = new LinkedList<JObject>();
         private string? _captureId;
@@ -82,8 +87,12 @@ namespace YTray.Core.BrowserUse
         internal JObject Info { get { lock (_gate) return (JObject)_info.DeepClone(); } }
         internal bool IsConnected => !_closed && _ready.Task.Status == TaskStatus.RanToCompletion && _ready.Task.Result;
 
-        internal BrowserUseSession(NamedPipeServerStream pipe, JObject share, string pageId, BrowserUseEnrollment? enrollment)
+        internal BrowserUseSession(NamedPipeServerStream pipe, JObject share, string pageId, BrowserUseEnrollment? enrollment,
+            BrowserUseInstanceConnection? connection = null, string? channel = null, Action? releaseChannel = null)
         {
+            _instance = connection;
+            _channel = channel;
+            _releaseChannel = releaseChannel;
             _pipe = pipe;
             Id = pageId;
             var instanceId = ReadString(share, "instance_id", 36);
@@ -100,6 +109,8 @@ namespace YTray.Core.BrowserUse
             _managed = ticket != null;
             if (_managed && (ticket?.Type != JTokenType.String || enrollment?.Accepts(instance, (string?)ticket) != true))
                 throw new InvalidDataException("This browser was not enrolled by YTray.");
+            if (connection != null && (!_managed || connection.Id != instance))
+                throw new InvalidDataException("Page does not belong to this browser connection.");
             SupportsFiles = _managed && SupportsActionEvidence && SupportsVerificationHandoff
                 && share["file_transfer"]?.Type == JTokenType.Boolean && share.Value<bool>("file_transfer");
             SupportsTargetedObservation = share["targeted_observation"]?.Type == JTokenType.Boolean && share.Value<bool>("targeted_observation");
@@ -154,7 +165,7 @@ namespace YTray.Core.BrowserUse
             if (SupportsActionEvidence) ready["action_evidence"] = true;
             if (SupportsFrameCapture) ready["frame_capture"] = true;
             if (SupportsVerificationHandoff) ready["verification_handoff"] = true;
-            await BrowserUseWire.WriteAsync(_pipe, ready, cancellation).ConfigureAwait(false);
+            await SendAsync(ready, cancellation).ConfigureAwait(false);
             _ready.TrySetResult(true);
         }
 
@@ -163,6 +174,17 @@ namespace YTray.Core.BrowserUse
             lock (_gate)
                 if (_closed || _captureId == null || capture != _captureId)
                     throw new BrowserUseException("stale_node", "Observe this page again before sharing files.");
+        }
+
+        internal void ResetAfterHandoff()
+        {
+            lock (_gate)
+            {
+                _handoffGeneration++;
+                InvalidateCapture();
+                _selections.Clear();
+            }
+            lock (_files) { _fileOwner = null; _approved = Array.Empty<string>(); }
         }
 
         internal void InvalidateCapture()
@@ -190,59 +212,71 @@ namespace YTray.Core.BrowserUse
             while (true)
             {
                 var response = await BrowserUseWire.ReadAsync(_pipe, cancellation).ConfigureAwait(false);
-                TaskCompletionSource<JObject> reply;
-                lock (_gate)
-                {
-                    var type = (string?)response["type"];
-                    if (_managed && (type == "page_changed" || type == "page_metadata"))
-                    {
-                        var url = ReadString(response, "url", 8_192);
-                        if (!string.Equals(ReadOrigin(url), Origin, StringComparison.OrdinalIgnoreCase))
-                            throw new InvalidDataException("Browser Use navigation crossed the enrolled origin");
-                        _info["url"] = url;
-                        _info["title"] = ReadString(response, "title", 1_000);
-                        if (type == "page_changed")
-                        {
-                            _documentVersion++;
-                            _captureId = null;
-                            _pendingCaptureId = null;
-                            _selections.Clear();
-                        }
-                        continue;
-                    }
-                    if (SupportsWorkflow && type == "element_selected")
-                    {
-                        var selectionId = ReadString(response, "id", 32);
-                        if (!BrowserUseTools.IsReferenceId(selectionId))
-                            throw new InvalidDataException("Invalid browser selection ID");
-                        _selections.AddFirst(new JObject
-                        {
-                            ["id"] = selectionId, ["page_id"] = Id, ["instance_id"] = InstanceId.ToString("D"),
-                            ["instance_label"] = _info["instance_label"]!.DeepClone(),
-                            ["label"] = ReadString(response, "label", 120),
-                            ["selected_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                        });
-                        if (_selections.Count > 12) _selections.RemoveLast();
-                        continue;
-                    }
-                    if ((string?)response["type"] != "response" || _pending == null || (string?)response["id"] != _pendingId
-                        || (!(response["result"] is JObject) && !(response["error"] is JObject)))
-                        throw new InvalidDataException("Unexpected Browser Use response");
-                    reply = _pending;
-                    if (_pendingCaptureId != null && response["result"] is JObject result && response["error"] == null)
-                    {
-                        _captureId = _pendingCaptureId;
-                        _captureFrame = SupportsFrameCapture ? result.Value<int?>("frame_id") ?? 0 : 0;
-                        result["capture_id"] = _captureId;
-                    }
-                    _pending = null;
-                    _pendingId = null;
-                    _pendingCaptureId = null;
-                }
-                // An observation can resume synchronously. Release the session
-                // lock before invoking any continuation, including cancellation.
-                reply.TrySetResult(response);
+                Receive(response);
             }
+        }
+
+        internal void Receive(JObject response)
+        {
+            TaskCompletionSource<JObject> reply;
+            lock (_gate)
+            {
+                var type = (string?)response["type"];
+                if (_managed && (type == "page_changed" || type == "page_metadata"))
+                {
+                    var url = ReadString(response, "url", 8_192);
+                    if (!string.Equals(ReadOrigin(url), Origin, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Browser Use navigation crossed the enrolled origin");
+                    _info["url"] = url;
+                    _info["title"] = ReadString(response, "title", 1_000);
+                    if (type == "page_changed")
+                    {
+                        _documentVersion++;
+                        _captureId = null;
+                        _pendingCaptureId = null;
+                        _selections.Clear();
+                    }
+                    return;
+                }
+                if (SupportsWorkflow && type == "element_selected")
+                {
+                    var selectionId = ReadString(response, "id", 32);
+                    if (!BrowserUseTools.IsReferenceId(selectionId))
+                        throw new InvalidDataException("Invalid browser selection ID");
+                    _selections.AddFirst(new JObject
+                    {
+                        ["id"] = selectionId, ["page_id"] = Id, ["instance_id"] = InstanceId.ToString("D"),
+                        ["instance_label"] = _info["instance_label"]!.DeepClone(),
+                        ["label"] = ReadString(response, "label", 120),
+                        ["selected_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    });
+                    if (_selections.Count > 12) _selections.RemoveLast();
+                    return;
+                }
+                if ((string?)response["type"] != "response" || _pending == null || (string?)response["id"] != _pendingId
+                    || (!(response["result"] is JObject) && !(response["error"] is JObject)))
+                    throw new InvalidDataException("Unexpected Browser Use response");
+                reply = _pending;
+                if (_pendingCaptureId != null && response["result"] is JObject result && response["error"] == null)
+                {
+                    _captureId = _pendingCaptureId;
+                    _captureFrame = SupportsFrameCapture ? result.Value<int?>("frame_id") ?? 0 : 0;
+                    result["capture_id"] = _captureId;
+                }
+                _pending = null;
+                _pendingId = null;
+                _pendingCaptureId = null;
+            }
+            // An observation can resume synchronously. Release the session
+            // lock before invoking any continuation, including cancellation.
+            reply.TrySetResult(response);
+        }
+
+        private Task SendAsync(JObject frame, CancellationToken cancellation)
+        {
+            if (_instance == null) return BrowserUseWire.WriteAsync(_pipe, frame, cancellation);
+            frame["channel"] = _channel;
+            return _instance.WriteAsync(frame, cancellation);
         }
 
         // A cancellation can race the end of a read and the next request.
@@ -250,7 +284,7 @@ namespace YTray.Core.BrowserUse
         private async Task WriteRequestAsync(JObject frame)
         {
             await _writer.WaitAsync().ConfigureAwait(false);
-            try { await BrowserUseWire.WriteAsync(_pipe, frame, CancellationToken.None).ConfigureAwait(false); }
+            try { await SendAsync(frame, CancellationToken.None).ConfigureAwait(false); }
             finally { _writer.Release(); }
         }
 
@@ -323,11 +357,12 @@ namespace YTray.Core.BrowserUse
             {
                 if (_closed) return;
                 _closed = true;
-                _pipe.Dispose();
+                if (_instance == null) _pipe.Dispose();
                 _ready.TrySetResult(false);
                 pending = _pending;
                 _pending = null;
             }
+            _releaseChannel?.Invoke();
             pending?.TrySetCanceled();
         }
     }

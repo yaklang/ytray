@@ -74,7 +74,11 @@ final class BrowserUse {
         let instance: UUID
         let id: String
         let socket: FileHandle
-        let source: DispatchSourceRead
+        let source: DispatchSourceRead?
+        let channel: String?
+        let channelTicket: String?
+        var pages: [String: Peer] = [:]
+        var openingOrigin: String?
         var buffer = Data()
         var pending: (id: String, reply: CheckedContinuation<Object, Error>)?
         var title: String
@@ -92,10 +96,15 @@ final class BrowserUse {
         var captureFrame = 0
         var touched = false
         var stopped = false
+        var handoffGeneration = 0
         var handoff: String?
         var reason = "manual"
 
-        init(instance: UUID, id: String, hello: Object, socket: FileHandle) {
+        init(instance: UUID, id: String, hello: Object, socket: FileHandle, channel: String? = nil) {
+            self.channel = channel
+            // NativeControlServer has verified this instance and ticket.
+            self.channelTicket = hello["type"] as? String == "instance" && hello["page_channels"] as? Bool == true
+                ? hello["managed_ticket"] as? String : nil
             self.instance = instance
             self.id = id
             self.socket = socket
@@ -109,8 +118,14 @@ final class BrowserUse {
             self.supportsAppend = hello["append_input"] as? Bool == true
             self.title = String((hello["title"] as? String ?? "").prefix(160))
             self.url = hello["url"] as? String ?? ""
-            source = DispatchSource.makeReadSource(fileDescriptor: socket.fileDescriptor, queue: .main)
-            source.setCancelHandler { try? socket.close() }
+            source = channel == nil ? DispatchSource.makeReadSource(fileDescriptor: socket.fileDescriptor, queue: .main) : nil
+            source?.setCancelHandler { try? socket.close() }
+        }
+
+        func write(_ message: Object) throws {
+            var frame = message
+            if let channel { frame["channel"] = channel }
+            try BrowserEngineNativeHost.writeFrame(frame, to: socket)
         }
 
         var origin: String? { Self.origin(of: url) }
@@ -164,6 +179,13 @@ final class BrowserUse {
     }
 
     private var peers: [String: Peer] = [:]
+    private struct Grant: Equatable {
+        let instance: UUID
+        let channel: String
+        let url: String
+        let group: String?
+    }
+    private var resumable: [Grant] = []
     private var receipts: [Receipt] = []
     private var finished: [Object] = []
     private var sequence = 0
@@ -192,21 +214,26 @@ final class BrowserUse {
         if let old = peers[id] { disconnect(old) }
         let peer = Peer(instance: instance, id: id, hello: hello, socket: socket)
         peers[id] = peer
-        peer.source.setEventHandler { [weak self, weak peer] in
+        peer.source?.setEventHandler { [weak self, weak peer] in
             guard let self, let peer else { return }
             do { try self.receive(peer) } catch { self.disconnect(peer) }
         }
-        peer.source.resume()
-        do {
-            try BrowserEngineNativeHost.writeFrame([
-                "type": "ready", "version": 1, "page_id": id, "workflow": true, "action_evidence": true,
-                "verification_handoff": true, "frame_capture": hello["frame_capture"] as? Bool == true,
-            ], to: socket)
-        } catch { disconnect(peer) }
+        peer.source?.resume()
+        do { try ready(peer, hello) } catch { disconnect(peer) }
+    }
+
+    private func ready(_ peer: Peer, _ hello: Object) throws {
+        var reply: Object = [
+            "type": "ready", "version": 1, "page_id": peer.id, "workflow": true, "action_evidence": true,
+            "verification_handoff": true, "frame_capture": hello["frame_capture"] as? Bool == true,
+        ]
+        if peer.channelTicket != nil { reply["page_channels"] = true }
+        try peer.write(reply)
     }
 
     func close() {
         for peer in Array(peers.values) { disconnect(peer) }
+        resumable.removeAll()
         receipts.removeAll()
         finished.removeAll()
     }
@@ -214,7 +241,25 @@ final class BrowserUse {
     private func disconnect(_ peer: Peer) {
         guard peers[peer.id] === peer else { return }
         peers[peer.id] = nil
-        peer.source.cancel()
+        if let channel = peer.channel {
+            if let owner = peers[peer.instance.uuidString], owner.pages[channel] === peer {
+                owner.pages[channel] = nil
+                try? peer.write(["type": "closed"])
+            }
+        } else {
+            if peer.channelTicket != nil {
+                resumable.removeAll { $0.instance == peer.instance }
+                for (key, page) in peer.pages {
+                    if !page.stopped && page.handoff == nil {
+                        resumable.append(Grant(instance: page.instance, channel: key, url: page.url, group: page.groupID?.uuidString))
+                    }
+                    disconnect(page)
+                }
+                peer.pages.removeAll()
+                if resumable.count > 64 { resumable.removeFirst(resumable.count - 64) }
+            }
+            peer.source?.cancel()
+        }
         peer.pending?.reply.resume(throwing: MCPToolError.unavailable("页面已断开，操作结果未知。请重新观察，勿重复提交。"))
         peer.pending = nil
     }
@@ -234,37 +279,84 @@ final class BrowserUse {
             let body = peer.buffer.dropFirst(4).prefix(size)
             peer.buffer.removeFirst(size + 4)
             guard let message = try JSONSerialization.jsonObject(with: body) as? Object else { throw CocoaError(.fileReadCorruptFile) }
-            switch message["type"] as? String {
-            case "page_changed", "page_metadata":
-                guard let url = message["url"] as? String, let origin = peer.origin,
-                      Peer.origin(of: url) == origin else { throw CocoaError(.fileReadCorruptFile) }
-                if message["type"] as? String == "page_changed" {
-                    peer.capture = nil
-                    peer.document += 1
+            if message["channel"] != nil {
+                guard let channel = message["channel"] as? String, channel.utf8.count == 32,
+                      channel.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                      let ticket = peer.channelTicket else { throw CocoaError(.fileReadCorruptFile) }
+                if let page = peer.pages[channel] {
+                    if message["type"] as? String == "close" { disconnect(page); continue }
+                    do { try deliver(message, to: page) } catch { disconnect(page) }
+                } else if message["type"] as? String == "share" {
+                    try share(message, on: peer, channel: channel, ticket: ticket)
                 }
-                peer.title = String((message["title"] as? String ?? "").prefix(160))
-                peer.url = url
-            case "element_selected": continue
-            case "response":
-                guard let pending = peer.pending, message["id"] as? String == pending.id else { throw CocoaError(.fileReadCorruptFile) }
-                peer.pending = nil
-                if let result = message["result"] as? Object {
-                    pending.reply.resume(returning: result)
-                } else {
-                    peer.capture = nil
-                    let error = message["error"] as? Object
-                    if error?["code"] as? String == "cancelled" {
-                        pending.reply.resume(throwing: WaitCancelled())
-                    } else if error?["code"] as? String == "action_unconfirmed" {
-                        pending.reply.resume(returning: ["status": "unverified", "reason": "action_unconfirmed"])
-                    } else if error?["code"] as? String == "group_unavailable", peer.id == peer.instance.uuidString {
-                        pending.reply.resume(returning: ["code": "group_unavailable"])
-                    } else {
-                        pending.reply.resume(throwing: MCPToolError.unavailable(error?["message"] as? String ?? "操作未确认，请重新观察"))
-                    }
-                }
-            default: throw CocoaError(.fileReadCorruptFile)
+            } else {
+                try deliver(message, to: peer)
             }
+        }
+    }
+
+    private func share(_ hello: Object, on owner: Peer, channel: String, ticket: String) throws {
+        func reject() throws {
+            try owner.write(["type": "rejected", "channel": channel])
+        }
+        guard peers.count < 64, hello["version"] as? Int == 1,
+              UUID(uuidString: hello["instance_id"] as? String ?? "") == owner.instance,
+              hello["managed_ticket"] as? String == ticket,
+              hello["verification_handoff"] as? Bool == true, hello["action_evidence"] as? Bool == true,
+              let url = hello["url"] as? String, let origin = Peer.origin(of: url) else { return try reject() }
+        let group = UUID(uuidString: hello["group_id"] as? String ?? "")
+        if hello["group_id"] != nil && group == nil { return try reject() }
+        if hello["resume_channel"] != nil {
+            guard let previous = hello["resume_channel"] as? String, hello["open_id"] == nil,
+                  hello["opener_action_id"] == nil,
+                  let index = resumable.firstIndex(of: Grant(instance: owner.instance, channel: previous,
+                                                            url: url, group: group?.uuidString)) else { return try reject() }
+            resumable.remove(at: index)
+        }
+        if hello["open_id"] != nil {
+            guard let id = hello["open_id"] as? String, id == owner.pending?.id,
+                  owner.openingOrigin == origin else { return try reject() }
+            owner.openingOrigin = nil
+        }
+        sequence += 1
+        let page = Peer(instance: owner.instance, id: prefix + String(sequence), hello: hello, socket: owner.socket, channel: channel)
+        owner.pages[channel] = page
+        peers[page.id] = page
+        try ready(page, hello)
+    }
+
+    private func deliver(_ message: Object, to peer: Peer) throws {
+        switch message["type"] as? String {
+        case "page_changed", "page_metadata":
+            guard let url = message["url"] as? String, let origin = peer.origin,
+                  Peer.origin(of: url) == origin else { throw CocoaError(.fileReadCorruptFile) }
+            if message["type"] as? String == "page_changed" {
+                peer.capture = nil
+                peer.document += 1
+            }
+            peer.title = String((message["title"] as? String ?? "").prefix(160))
+            peer.url = url
+        case "element_selected": return
+        case "response":
+            if peer.channelTicket != nil, peer.pending?.id != message["id"] as? String { return }
+            guard let pending = peer.pending, message["id"] as? String == pending.id else { throw CocoaError(.fileReadCorruptFile) }
+            peer.pending = nil
+            if let result = message["result"] as? Object {
+                pending.reply.resume(returning: result)
+            } else {
+                peer.capture = nil
+                let error = message["error"] as? Object
+                if error?["code"] as? String == "cancelled" {
+                    pending.reply.resume(throwing: WaitCancelled())
+                } else if error?["code"] as? String == "action_unconfirmed" {
+                    pending.reply.resume(returning: ["status": "unverified", "reason": "action_unconfirmed"])
+                } else if error?["code"] as? String == "group_unavailable", peer.id == peer.instance.uuidString {
+                    pending.reply.resume(returning: ["code": "group_unavailable"])
+                } else {
+                    pending.reply.resume(throwing: MCPToolError.unavailable(error?["message"] as? String ?? "操作未确认，请重新观察"))
+                }
+            }
+        default: throw CocoaError(.fileReadCorruptFile)
         }
     }
 
@@ -275,13 +367,19 @@ final class BrowserUse {
         let id = requestID ?? reference()
         let timeout = Task {
             try await Task.sleep(nanoseconds: 15_000_000_000)
-            if peer.pending?.id == id { disconnect(peer) }
+            guard let pending = peer.pending, pending.id == id else { return }
+            if peer.channelTicket != nil {
+                peer.pending = nil
+                peer.openingOrigin = nil
+                pending.reply.resume(throwing: MCPToolError.unavailable("打开标签页超时，请先检查已打开的页面"))
+            } else { disconnect(peer) }
         }
         defer { timeout.cancel() }
         return try await withCheckedThrowingContinuation { reply in
             peer.pending = (id, reply)
             do {
-                try BrowserEngineNativeHost.writeFrame(["id": id, "type": "request", "method": method, "params": params], to: peer.socket)
+                if method == "open" { peer.openingOrigin = Peer.origin(of: params["url"] as? String ?? "") }
+                try peer.write(["id": id, "type": "request", "method": method, "params": params])
             } catch { disconnect(peer) }
         }
     }
@@ -318,8 +416,11 @@ final class BrowserUse {
         default: throw MCPToolError.invalidArguments("未知任务操作")
         }
         peer.capture = nil
+        peer.handoffGeneration += 1
+        peer.approvedFileIDs.removeAll()
+        peer.fileOwner = nil
         if let handoff = peer.handoff {
-            finished.append(["handoff_id": handoff, "page_id": peer.id, "status": peer.stopped ? "stopped" : "resumed"])
+            finished.append(["handoff_id": handoff, "page_id": peer.id, "status": peer.stopped ? "stopped" : "resumed", "requires_observation": !peer.stopped])
             if finished.count > 32 { finished.removeFirst() }
             peer.handoff = nil
         }
@@ -459,7 +560,8 @@ final class BrowserUse {
                 ?? (input["wait_for"] as? String).map { "wait:" + $0 } ?? ""
             do {
                 let view = try await perform(name, arguments: input, client: client, confirmFiles: confirmFiles, request: request)
-                return client.project(view, detail: detail, since: since, scope: scope)
+                let generation = peers[input["page_id"] as? String ?? ""]?.handoffGeneration ?? 0
+                return client.project(view, detail: detail, since: since, scope: "\(generation)/" + scope)
             } catch is WaitCancelled {
                 return ["code": "cancelled", "message": "已取消等待"]
             }
@@ -571,6 +673,7 @@ final class BrowserUse {
                 throw MCPToolError.unavailable("原标签组不可用，请先列出页面确认打开结果")
             }
             guard let id = opened["page_id"] as? String, let page = peers[id], page.instance == browser.instance,
+                  (browser.channelTicket == nil || page.channel.flatMap({ browser.pages[$0] }) === page),
                   page.openID == action else {
                 throw MCPToolError.unavailable("无法确认打开的标签页，请先列出页面")
             }
@@ -657,7 +760,7 @@ final class BrowserUse {
                 let id = reference()
                 client.waits[request] = { [weak page] in
                     guard let page, page.pending?.id == id else { return }
-                    try? BrowserEngineNativeHost.writeFrame(["type": "cancel_observation", "id": id], to: page.socket)
+                    try? page.write(["type": "cancel_observation", "id": id])
                 }
                 defer { client.waits.removeValue(forKey: request) }
                 result = try await send(page, method, params, requestID: id)
@@ -680,6 +783,7 @@ final class BrowserUse {
             if result["status"] as? String == "unverified" {
                 page.capture = nil
                 result["requires_observation"] = true
+                result["automatic_replay_allowed"] = false
                 receipt.readbackAfter = DispatchTime.now().uptimeNanoseconds
             }
         }

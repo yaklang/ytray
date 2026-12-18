@@ -8,6 +8,7 @@ import { isWorkflowReference, pickWorkflowElement, readWorkflowPage } from './wo
 import { actionFrameId, beginActionEvidence, clearActionEvidence, discardActionEvidence, markActionDispatched, requestExpectation, verifyActionEvidence } from './action-evidence';
 import { listSharedFrames, resolveSharedFrame, type SharedDocument } from './frame-capture';
 import { clearFiles, receiveFileChunk, setSharedFiles } from './files';
+import { PageChannels, type PagePort } from './page-channels';
 import { hasSliderVerification } from './verification';
 
 declare const __YTRAY_BROWSER_PORT__: number;
@@ -38,7 +39,7 @@ interface SharedPage {
   verificationHandoff?: boolean;
   capture?: { id: string; document: PageDocument; fillable: Set<string> };
   pageId?: string;
-  port?: NativePort;
+  port?: PagePort;
   connected: boolean;
   navigating: boolean;
   documentEpoch: number;
@@ -46,6 +47,13 @@ interface SharedPage {
 }
 
 const sharedPages = new Map<number, SharedPage>();
+interface InterruptedPage {
+  document: PageDocument;
+  group?: BrowserUseGroup;
+  channel: string;
+}
+const interrupted = new Map<number, InterruptedPage>();
+let channels: PageChannels | undefined;
 const manualOnlyTabs = new Set<number>();
 const openingTabs = new Set<number>();
 let managedBrowser: ManagedBrowser | undefined;
@@ -133,6 +141,7 @@ export async function setBrowserUseObserver(tabId: number, enabled: boolean) {
 }
 
 export async function revokeBrowserUseShare(tabId: number) {
+  interrupted.delete(tabId);
   manualOnlyTabs.add(tabId);
   const page = sharedPages.get(tabId);
   if (page) await stopSharing(page);
@@ -146,6 +155,7 @@ export async function shareBrowserUseTab(tabId: number, url: string) {
   if (!tab.active || tab.url !== url) {
     throw new ExtensionError('stale_document', '请切到要共享的网页，等页面加载后再试');
   }
+  interrupted.delete(tabId);
   manualOnlyTabs.delete(tabId);
   await rememberManualTabs();
   await shareTab(tab, tab.incognito ? undefined : managedBrowser);
@@ -167,7 +177,7 @@ async function tabVisibility(document: PageDocument): Promise<string> {
   return result?.result ?? 'unknown';
 }
 
-async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?: { id?: string; group?: BrowserUseGroup; openerAction?: string }): Promise<SharedPage> {
+async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?: { id?: string; group?: BrowserUseGroup; openerAction?: string; resume?: InterruptedPage }): Promise<SharedPage> {
   const { id: tabId, url } = tab;
   if (!tabId || tab.pendingUrl || !canShare(url)) {
     throw new ExtensionError('stale_document', '请等目标网页加载后再试');
@@ -180,6 +190,11 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
   if (openingTabs.has(tabId) && !opened) throw new ExtensionError('share_connecting', '正在连接目标标签页');
   if (managed && (managed !== managedBrowser || manualOnlyTabs.has(tabId))) {
     throw new ExtensionError('page_not_shared', '标签页已停止共享');
+  }
+  const resume = opened?.resume;
+  if (resume && (interrupted.get(tabId) !== resume || !channels || frame.documentId !== resume.document.target.documentId
+    || url !== resume.document.url || tab.incognito || (resume.group && tab.groupId !== resume.group.chromeId))) {
+    throw new ExtensionError('stale_document', '中断前的文档已变化，请重新共享');
   }
   const previous = sharedPages.get(tabId);
   if (previous) {
@@ -194,23 +209,25 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
   try {
     const identity = managed ?? (await getState()).bridge.managedInstance;
     if (sharedPages.get(tabId) !== page) throw new ExtensionError('page_not_shared', '标签页已停止共享');
-    const port = browser.runtime.connectNative(NATIVE_HOST);
-    page.port = port;
     await new Promise<void>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new ExtensionError('ytray_unavailable', '连接 YTray 超时，请检查浏览器控制 MCP 是否已开启')), 5_000);
       const complete = (error?: Error) => {
         clearTimeout(deadline);
         if (error) reject(error); else resolve();
       };
-      port.onDisconnect.addListener(() => {
-        const message = browser.runtime.lastError?.message;
+      let port: PagePort;
+      const closed = (lost: boolean, channel?: string, message?: string) => {
         if (page.port === port && page.connected) {
-          void stopSharing(page);
+          if (channel && lost && !page.navigating && page.managed === managedBrowser && !manualOnlyTabs.has(tabId)) {
+            interrupted.set(tabId, { channel, document: page.document, group: page.group });
+          }
+          if (channel && !interrupted.has(tabId)) pauseAutomaticAccess(tabId);
+          else void stopSharing(page);
           if (page.managed) scheduleManagedTabs(2_000);
         }
         complete(new ExtensionError('ytray_unavailable', '无法连接 YTray，请先在 MCP 页开启浏览器控制' + (message ? `（${message}）` : '')));
-      });
-      port.onMessage.addListener((input: unknown) => {
+      };
+      const message = (input: unknown) => {
         if (page.port !== port || !input || typeof input !== 'object') return;
         const message = input as Record<string, unknown>;
         if (message.type === 'rejected') {
@@ -239,10 +256,20 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
             if (controller && page.waiting?.controller === controller) page.waiting = undefined;
           });
         }
-      });
+      };
+      if (managed && channels) {
+        port = channels.open({ message, closed });
+      } else {
+        const dedicated = browser.runtime.connectNative(NATIVE_HOST);
+        port = dedicated;
+        dedicated.onMessage.addListener(message);
+        dedicated.onDisconnect.addListener(() => closed(true, undefined, browser.runtime.lastError?.message));
+      }
+      page.port = port;
       try {
         port.postMessage({
           type: 'share',
+          ...(resume ? { resume_channel: resume.channel } : {}),
           version: 1,
           select_tab: true,
           workflow: true,
@@ -370,12 +397,14 @@ function connectManagedInstance(managed: ManagedBrowser): void {
   instancePort = port;
   instanceReady = false;
   let rejected = false;
-  const timeout = setTimeout(() => port.disconnect(), 5_000);
+  const timeout = setTimeout(() => { disconnect(); port.disconnect(); }, 5_000);
   const disconnect = () => {
     clearTimeout(timeout);
     if (instancePort !== port) return;
     instancePort = undefined;
     instanceReady = false;
+    channels?.disconnected();
+    channels = undefined;
     // Older YTray versions support only page connections. They can still use the old tools.
     instanceReconnectAfter = Date.now() + (rejected ? 30_000 : 2_000);
     scheduleManagedTabs(rejected ? 30_000 : 2_000);
@@ -387,13 +416,20 @@ function connectManagedInstance(managed: ManagedBrowser): void {
   port.onMessage.addListener((input: unknown) => {
     if (instancePort !== port || !input || typeof input !== 'object') return;
     const message = input as Record<string, unknown>;
+    if ('channel' in message) {
+      channels?.receive(message);
+      return;
+    }
     if (message.type === 'rejected') {
       rejected = true;
       disconnect();
       port.disconnect();
     } else if (message.type === 'ready' && message.version === 1) {
       clearTimeout(timeout);
+      if (instanceReady) return;
       instanceReady = true;
+      if (message.page_channels === true) channels = new PageChannels(port);
+      scheduleManagedTabs();
     } else if (instanceReady && message.type === 'request' && message.method === 'open'
       && typeof message.id === 'string' && /^[0-9a-f]{32}$/.test(message.id)) {
       const { id } = message;
@@ -406,7 +442,7 @@ function connectManagedInstance(managed: ManagedBrowser): void {
     }
   });
   try {
-    port.postMessage({ type: 'instance', version: 1, open_options: true, host_port: __YTRAY_BROWSER_PORT__, instance_id: managed.instanceId, managed_ticket: managed.ticket });
+    port.postMessage({ type: 'instance', version: 1, open_options: true, page_channels: true, host_port: __YTRAY_BROWSER_PORT__, instance_id: managed.instanceId, managed_ticket: managed.ticket });
   } catch (error) {
     disconnect();
     port.disconnect();
@@ -496,7 +532,7 @@ async function startActionEvidence(page: SharedPage, top: PageDocument, target: 
   beginActionEvidence(id, target.target, { url: target.url, text: snapshot.text, controls: snapshot.controls }, collect);
 }
 
-async function answerRequest(page: SharedPage, port: NativePort, id: string, method: unknown, input: unknown, signal?: AbortSignal): Promise<void> {
+async function answerRequest(page: SharedPage, port: PagePort, id: string, method: unknown, input: unknown, signal?: AbortSignal): Promise<void> {
   let response: object;
   let evidenceId: string | undefined;
   try {
@@ -829,11 +865,34 @@ function scheduleManagedTabs(delay = 0): void {
 async function connectManagedTabs(): Promise<void> {
   const managed = managedBrowser;
   if (!managed || !await browser.permissions.contains({ permissions: ['nativeMessaging'] })) return;
+  if (managed !== managedBrowser) return;
   connectManagedInstance(managed);
+  // Tab and navigation notifications can pre-empt the retry timer. Keep
+  // the original deadline even if the browser is quiet afterwards.
+  if (!instancePort && instanceReconnectAfter > Date.now()) {
+    scheduleManagedTabs(instanceReconnectAfter - Date.now());
+    if (interrupted.size) return;
+  }
+  // Wait for capability negotiation before creating any automatic page ports.
+  if (instancePort && !instanceReady) return;
+  if (instanceReady) {
+    for (const [tabId, prior] of interrupted) {
+      if (sharedPages.has(tabId)) continue;
+      try {
+        const tab = await browser.tabs.get(tabId);
+        if (managed !== managedBrowser || interrupted.get(tabId) !== prior) continue;
+        await shareTab(tab, managed, { group: prior.group, resume: prior });
+        if (interrupted.get(tabId) === prior) interrupted.delete(tabId);
+      } catch {
+        // Never fall back to a new automatic grant after a refused resume.
+        if (interrupted.get(tabId) === prior) pauseAutomaticAccess(tabId);
+      }
+    }
+  }
   const tabs = await browser.tabs.query({ active: true });
   if (managed !== managedBrowser) return;
   for (const tab of tabs) {
-    if (!tab.id || tab.incognito || !canShare(tab.url) || manualOnlyTabs.has(tab.id) || openingTabs.has(tab.id) || sharedPages.has(tab.id)) continue;
+    if (!tab.id || tab.incognito || !canShare(tab.url) || interrupted.has(tab.id) || manualOnlyTabs.has(tab.id) || openingTabs.has(tab.id) || sharedPages.has(tab.id)) continue;
     try { await shareTab(tab, managed); }
     catch (error) {
       if (!['stale_document', 'policy_denied', 'share_connecting', 'page_not_shared'].includes(errorCode(error))) throw error;
@@ -854,6 +913,8 @@ export async function bindManagedBrowserUse(instanceId: string, badge: string, t
     const port = instancePort;
     instancePort = undefined;
     instanceReady = false;
+    interrupted.clear();
+    channels = undefined;
     port?.disconnect();
     await Promise.all([...sharedPages.values()].filter((page) => page.managed).map(stopSharing));
   }
@@ -870,6 +931,7 @@ export async function bindManagedBrowserUse(instanceId: string, badge: string, t
 }
 
 function pauseAutomaticAccess(tabId: number): void {
+  interrupted.delete(tabId);
   manualOnlyTabs.add(tabId);
   void rememberManualTabs().catch(() => undefined);
   const page = sharedPages.get(tabId);
@@ -925,12 +987,16 @@ export function initializeBrowserUse(): void {
     if (page) void stopSharing(page);
   };
   browser.tabs.onRemoved.addListener((tabId) => {
+    interrupted.delete(tabId);
     openingTabs.delete(tabId);
     if (manualOnlyTabs.delete(tabId)) void rememberManualTabs().catch(() => undefined);
     stop(tabId);
   });
   browser.tabs.onReplaced.addListener((newTabId, oldTabId) => {
-    if (manualOnlyTabs.delete(oldTabId) || sharedPages.has(oldTabId) || openingTabs.delete(oldTabId)) pauseAutomaticAccess(newTabId);
+    const recovering = interrupted.delete(oldTabId);
+    if (manualOnlyTabs.delete(oldTabId) || recovering || sharedPages.has(oldTabId) || openingTabs.delete(oldTabId)) {
+      pauseAutomaticAccess(newTabId);
+    }
     stop(oldTabId);
   });
   browser.tabs.onCreated.addListener((tab) => {
@@ -954,7 +1020,10 @@ export function initializeBrowserUse(): void {
     const page = sharedPages.get(tabId);
     if (!page) return;
     if (frameId !== 0) {
-      if (page.capture?.document.target.frameId === frameId) void clearFrameCapture(page);
+      const capture = page.capture?.document;
+      if (capture?.target.frameId === frameId || capture?.ancestors?.some((parent) => parent.frameId === frameId)) {
+        void clearFrameCapture(page);
+      }
       return;
     }
     if (page.managed) navigationStarted(page); else void stopSharing(page);
@@ -963,7 +1032,9 @@ export function initializeBrowserUse(): void {
     const page = sharedPages.get(tabId);
     if (frameId !== 0) {
       const capture = page?.capture?.document;
-      if (page && capture?.target.frameId === frameId && (capture.target.documentId !== documentId || capture.url !== url)) {
+      const previous = capture?.target.frameId === frameId ? { ...capture.target, url: capture.url }
+        : capture?.ancestors?.find((parent) => parent.frameId === frameId);
+      if (page && previous && (previous.documentId !== documentId || previous.url !== url)) {
         void clearFrameCapture(page);
       }
       return;

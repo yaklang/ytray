@@ -794,6 +794,88 @@ namespace YTray.Tests
         }
 
         [TestMethod]
+        public async Task InstanceChannelsCheckEachGrantAndCloseOnlyTheAffectedPage()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "ytray-channels-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var enrollment = new BrowserUseEnrollment(root);
+                var instance = Guid.NewGuid();
+                using var server = new BrowserUseServer(root, "", 0, enrollment: enrollment);
+                using var mcp = new McpClient(server);
+                var token = mcp.deadline.Token;
+                var session = await mcp.Connect(new JObject());
+                using var host = new NamedPipeClientStream(".", BrowserUseNativeHost.PipeName(server.BoundPort),
+                    PipeDirection.InOut, PipeOptions.Asynchronous);
+                await host.ConnectAsync(5_000, token);
+                async Task<JObject> Exchange(JObject frame)
+                {
+                    await BrowserUseWire.WriteAsync(host, frame, token);
+                    return await BrowserUseWire.ReadAsync(host, token);
+                }
+                var hello = new JObject
+                {
+                    ["type"] = "instance", ["version"] = 1, ["page_channels"] = true,
+                    ["instance_id"] = instance.ToString("D"), ["managed_ticket"] = enrollment.Issue(instance),
+                };
+                Assert.AreEqual(true, (bool?)(await Exchange(hello))["page_channels"]);
+                var a = Guid.NewGuid().ToString("N");
+                var b = Guid.NewGuid().ToString("N");
+                var share = new JObject(hello)
+                {
+                    ["type"] = "share", ["channel"] = a, ["title"] = "One", ["instance_label"] = "Test",
+                    ["url"] = "https://example.test/one", ["workflow"] = true,
+                };
+                var other = Guid.NewGuid();
+                foreach (var wrong in new[]
+                {
+                    new JObject(share) { ["managed_ticket"] = enrollment.Issue(other) },
+                    new JObject(share) { ["managed_ticket"] = enrollment.Issue(other), ["instance_id"] = other.ToString("D") },
+                    new JObject(share) { ["open_id"] = Guid.NewGuid().ToString("N") },
+                    new JObject(share) { ["resume_channel"] = b },
+                })
+                {
+                    var rejected = await Exchange(wrong);
+                    Assert.AreEqual("rejected", (string?)rejected["type"]);
+                    Assert.AreEqual(a, (string?)rejected["channel"]);
+                }
+                var first = await Exchange(share);
+                var second = await Exchange(new JObject(share) { ["channel"] = b, ["url"] = "https://example.test/two" });
+                Assert.AreEqual(a, (string?)first["channel"]);
+                Assert.AreEqual(b, (string?)second["channel"]);
+                Assert.AreNotEqual((string?)first["page_id"], (string?)second["page_id"]);
+                var one = mcp.Post(mcp.Call(2, "browser_observe", new JObject { ["page_id"] = first["page_id"] }), session);
+                var requestA = await BrowserUseWire.ReadAsync(host, token);
+                var two = mcp.Post(mcp.Call(3, "browser_observe", new JObject { ["page_id"] = second["page_id"] }), session);
+                var requestB = await BrowserUseWire.ReadAsync(host, token);
+                Assert.AreEqual(a, (string?)requestA["channel"]);
+                Assert.AreEqual(b, (string?)requestB["channel"]);
+                // No cross-delivery even with a valid request ID from another page.
+                var reply = new JObject { ["type"] = "response", ["channel"] = a, ["id"] = requestB["id"],
+                    ["result"] = new JObject { ["title"] = "Wrong" } };
+                Assert.AreEqual("closed", (string?)(await Exchange(reply))["type"]);
+                await BrowserUseWire.WriteAsync(host, reply, token);
+                reply["channel"] = b;
+                reply["result"]!["title"] = "Right";
+                await BrowserUseWire.WriteAsync(host, reply, token);
+                using var failed = await one;
+                using var ok = await two;
+                var failure = JObject.Parse(await failed.Content.ReadAsStringAsync())["result"]!["structuredContent"]!;
+                Assert.AreEqual("page_disconnected", (string?)failure["code"]);
+                var view = JObject.Parse(await ok.Content.ReadAsStringAsync())["result"]!["structuredContent"]!;
+                Assert.AreEqual("Right", (string?)view["title"]);
+                Assert.AreEqual("closed", (string?)(await Exchange(new JObject { ["type"] = "close", ["channel"] = b }))["type"]);
+                for (var i = 0; i < 18; i++)
+                {
+                    var key = Guid.NewGuid().ToString("N");
+                    Assert.AreEqual("ready", (string?)(await Exchange(new JObject(share) { ["channel"] = key }))["type"]);
+                    Assert.AreEqual("closed", (string?)(await Exchange(new JObject { ["type"] = "close", ["channel"] = key }))["type"]);
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        [TestMethod]
         public async Task InstanceOpenClaimsOnePageForTheRequestedOrigin()
         {
             var directory = Path.Combine(Path.GetTempPath(), "ytray-browser-open-" + Guid.NewGuid().ToString("N"));
