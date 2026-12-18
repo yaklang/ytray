@@ -52,6 +52,13 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertFalse(updater.isBusy)
     }
 
+    func testSwiftPackageDoesNotUseInstalledAppData() {
+        XCTAssertTrue(AppEnvironment.isDevelopmentBuild)
+        XCTAssertEqual(AppEnvironment.defaultApplicationDirectory.lastPathComponent, "YTrayDev")
+        XCTAssertFalse(AppEnvironment.launchAtLoginEnabled)
+        XCTAssertFalse(AppEnvironment.bundledExtensionAutoInstallEnabled)
+    }
+
     @MainActor func testBackgroundPreferenceAndDevelopmentIsolation() {
         let suite = "YTrayUpdaterTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

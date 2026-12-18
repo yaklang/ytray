@@ -889,7 +889,7 @@ final class InstanceStore: NSObject, ObservableObject {
         guard instance.status == .running else { return }
         do {
             let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("YTray", isDirectory: true)
+                .appendingPathComponent(Self.applicationDirectoryName, isDirectory: true)
             let output = try await ScreenshotService.capture(debugPort: instance.debugPort,
                                                              instanceID: instance.id,
                                                              outputDirectory: pictures)

@@ -40,7 +40,7 @@ namespace YTray
             if (!_initializeServices) return;
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             // Install diagnostics before argument parsing and store construction so even an early
-            // startup failure leaves an actionable log under %LOCALAPPDATA%\YTray\Logs.
+            // startup failure is logged in the correct build's data directory.
             CrashGuard.Install(this, StatePersistence.DefaultApplicationDirectory);
 
             var args = Environment.GetCommandLineArgs();
@@ -173,10 +173,9 @@ namespace YTray
             _launchAtLogin = new LaunchAtLoginManager();
             _tray = new TrayApp(_store, _launchAtLogin);
             _trayInstance.Listen(Dispatcher, ShowTrayTarget);
-            var firstLaunchOutcome = _launchAtLogin.EnableOnFirstLaunchIfNeeded(
-                _store.Settings,
-                _store.SaveSettings
-            );
+            var firstLaunchOutcome = YTrayBuildInfo.IsDevelopment
+                ? FirstLaunchAtLoginOutcome.None
+                : _launchAtLogin.EnableOnFirstLaunchIfNeeded(_store.Settings, _store.SaveSettings);
             if (firstLaunchOutcome == FirstLaunchAtLoginOutcome.Enabled)
             {
                 MessageBox.Show(
@@ -254,6 +253,7 @@ namespace YTray
             var payload = JsonConvert.SerializeObject(new
             {
                 application = "YTray",
+                applicationDirectory = StatePersistence.DefaultApplicationDirectory,
                 updateEngineSha256 = NativeAppUpdater.EngineHash,
                 version = YTrayBuildInfo.Version,
                 framework = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,

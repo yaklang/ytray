@@ -30,6 +30,7 @@ namespace YTray.Views
         public ManagerView(InstanceStore store, LaunchAtLoginManager launchAtLogin)
         {
             InitializeComponent();
+            Title = YTrayBuildInfo.ApplicationName;
             WindowChromeHelper.Attach(this);
             _store = store;
             _launchAtLogin = launchAtLogin;
@@ -119,14 +120,14 @@ namespace YTray.Views
             VersionButton.Tag = available ? "Available" : "Current";
             VersionUpdateDot.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
             VersionButton.ToolTip = appAvailable
-                ? $"发现 YTray 新版本 v{version}，当前版本 v{_updater.CurrentVersion}"
+                ? $"发现 {Title} 新版本 v{version}，当前版本 v{_updater.CurrentVersion}"
                 : extensionAvailable ? "Yakit Browser Agent 有可用更新"
-                : $"YTray v{_updater.CurrentVersion} · 查看版本与更新";
+                : $"{Title} v{_updater.CurrentVersion} · 查看版本与更新";
             AutomationProperties.SetName(VersionButton, available
-                ? "YTray 有可用更新"
-                : $"YTray 当前版本 v{_updater.CurrentVersion}");
+                ? $"{Title} 有可用更新"
+                : $"{Title} 当前版本 v{_updater.CurrentVersion}");
 
-            UpdatePopupTitle.Text = "YTray v" + version;
+            UpdatePopupTitle.Text = Title + " v" + version;
             UpdatePopupBadge.Visibility = appAvailable ? Visibility.Visible : Visibility.Collapsed;
             UpdatePopupStatus.Text = _updater.StatusText;
             UpdatePopupStatus.SetResourceReference(ForegroundProperty,

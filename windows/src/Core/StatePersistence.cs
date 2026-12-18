@@ -90,8 +90,8 @@ namespace YTray.Core
             }
         }
 
-        /// <summary>The Windows application data directory under %LOCALAPPDATA%\YTray.</summary>
+        /// <summary>Per-build application data under %LOCALAPPDATA%.</summary>
         public static string DefaultApplicationDirectory =>
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "YTray");
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), YTrayBuildInfo.ApplicationName);
     }
 }
