@@ -6,6 +6,18 @@ import XCTest
 final class NativeDesktopTests: XCTestCase {
     private let frame = CGRect(x: 10, y: 20, width: 640, height: 568)
 
+    func testTakeoverIsStickyAndScopedToOneForegroundAction() throws {
+        let input = DesktopInputGuard()
+        try input.check()
+        DispatchQueue.global().sync { input.interrupt() }
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try input.check()) { error in
+                XCTAssertEqual((error as? DesktopOperationError)?.code, "user_intervened")
+            }
+        }
+        try DesktopInputGuard().check()
+    }
+
     func testPublicWindowMatchingRequiresUniqueGeometryAndTitle() throws {
         let candidates: [NativeWindowMatcher.Candidate] = [
             .init(frame: frame, title: "A"), .init(frame: frame, title: "B"),

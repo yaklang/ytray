@@ -4,12 +4,43 @@ using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Newtonsoft.Json.Linq;
 using YTray.Core.SystemControl;
+using YTray.Native;
 
 namespace YTray.Tests
 {
     [TestClass]
     public class ControlContextTests
     {
+        [TestMethod, TestCategory("ControlProtocol")]
+        public void RegionChecksChildBoundsIndependentlyAndPreservesFocusAndLinkDetails()
+        {
+            var source = JObject.Parse(@"{'window_bounds':{'x':-800,'y':100,'width':800,'height':600},'screenshot_width':400,'screenshot_height':300}");
+            var region = ControlRegion.Create(source, JObject.Parse(@"{'region':{'x':100,'y':50,'width':100,'height':50}}"))!;
+            var outside = JObject.Parse(@"{'x':-720,'y':205,'w':90,'h':30}");
+            var overlap = JObject.Parse(@"{'x':-605,'y':205,'w':20,'h':20}");
+            Assert.IsFalse(region.NeedsControlDetails("Text", outside, false));
+            Assert.IsTrue(region.NeedsControlDetails("Edit", overlap, false));
+            Assert.IsTrue(region.NeedsControlDetails("Hyperlink", outside, false));
+            Assert.IsTrue(region.NeedsControlDetails("Edit", outside, true));
+            Assert.IsTrue(region.NeedsControlDetails("Edit", new JObject(), false));
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
+        public void WindowFiltersDoNotSubstituteAnIdenticallyNamedProcess()
+        {
+            var windows = new[] {
+                new WindowsControlTarget { Pid = 11, Title = "Draft", Executable = "example.exe" },
+                new WindowsControlTarget { Pid = 22, Title = "Draft", Executable = "example.exe" },
+                new WindowsControlTarget { Pid = 22, Title = "Choose", Executable = "example.exe" }
+            };
+            var args = new JObject { ["app"] = "draft", ["pid"] = 22 };
+            Assert.AreSame(windows[1], SystemControlController.FilterWindows(windows, args).Single());
+            args["pid"] = 33;
+            Assert.IsFalse(SystemControlController.FilterWindows(windows, args).Any());
+            args.Remove("pid");
+            Assert.AreEqual(2, SystemControlController.FilterWindows(windows, args).Count());
+        }
+
         private static JObject Element(int index, string role, string label, int y = 140, bool web = true) => new JObject {
             ["element_index"] = index, ["role"] = role, ["label"] = label, ["enabled"] = true, ["in_web_content"] = web,
             ["frame"] = new JObject { ["x"] = 30, ["y"] = y, ["w"] = 120, ["h"] = 24 }
@@ -17,6 +48,25 @@ namespace YTray.Tests
         private static JObject Page(params JObject[] elements) => new JObject {
             ["window_bounds"] = new JObject { ["x"] = 10, ["y"] = 20, ["width"] = 640, ["height"] = 480 }, ["elements"] = new JArray(elements)
         };
+        [TestMethod, TestCategory("ControlProtocol")]
+        public void WaitingUsesVisibleEnabledNativeLabelsAndValuesOnly()
+        {
+            var target = Element(3, "Button", "Finish");
+            target["enabled"] = false;
+            var state = Page(target);
+            state["tree_markdown"] = "Finish";
+            Assert.IsFalse(ControlContext.HasReadyMatch(state, "Finish"));
+            var row = (JObject)state["elements"]![0]!;
+            row["enabled"] = true;
+            row["offscreen"] = true;
+            Assert.IsFalse(ControlContext.HasReadyMatch(state, "Finish"));
+            row["offscreen"] = false;
+            Assert.IsTrue(ControlContext.HasReadyMatch(state, "finish"));
+            row["value"] = "Done 42";
+            Assert.IsTrue(ControlContext.HasReadyMatch(state, "Done 42"));
+            Assert.IsFalse(ControlContext.HasReadyMatch(state, "Done 43"));
+        }
+
         [TestMethod, TestCategory("ControlProtocol")]
         public void CompactSnapshotKeepsUsableControlsAndOriginalIndexesWithoutChromeOrOffscreenNoise()
         {
@@ -113,6 +163,25 @@ namespace YTray.Tests
             Assert.AreEqual(1080, ControlRegion.Create(source, options)!.ImageBounds.Value<double>("width"));
             options["region"]!["x"] = 1280;
             Assert.ThrowsExactly<YTray.Models.ControlException>(() => ControlRegion.Create(source, options));
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
+        public void CropClipsFractionalPixelsAndTranslatesPointsAndVerificationTogether()
+        {
+            var source = JObject.Parse(@"{'window_bounds':{'x':-1200,'y':-800,'width':1000,'height':800},'screenshot_width':500,'screenshot_height':400}");
+            var region = ControlRegion.Create(source, JObject.Parse(@"{'region':{'x':420.5,'y':340.25,'width':110,'height':27.5}}"))!;
+            Assert.AreEqual(-359, region.ScreenBounds.X);
+            Assert.AreEqual(-119.5, region.ScreenBounds.Y);
+            Assert.AreEqual(new System.Drawing.Rectangle(420, 340, 80, 28), region.PixelBounds);
+            var args = JObject.Parse(@"{'x':0,'y':0.5,'to_x':79,'to_y':27}");
+            var checks = JObject.Parse(@"{'target_region':{'x':1,'y':2},'verify_regions':[{'x':10,'y':11}]}");
+            ControlRegion.TranslateToWindow(new JObject { ["x"] = 420, ["y"] = 340 }, args, checks);
+            Assert.AreEqual(420, args.Value<int>("x"));
+            Assert.AreEqual(340.5, args.Value<double>("y"));
+            Assert.AreEqual(499, args.Value<int>("to_x"));
+            Assert.AreEqual(367, args.Value<int>("to_y"));
+            Assert.AreEqual(421, checks["target_region"]!.Value<int>("x"));
+            Assert.AreEqual(351, checks["verify_regions"]![0]!.Value<int>("y"));
         }
 
         [TestMethod, TestCategory("ControlProtocol")]

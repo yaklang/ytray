@@ -17,10 +17,84 @@ namespace YTray.Native
         [StructLayout(LayoutKind.Sequential)] private struct Mouse { internal int X, Y; internal uint Wheel, Flags, Time; internal UIntPtr Extra; }
         [StructLayout(LayoutKind.Sequential)] private struct Keyboard { internal ushort Key, Scan; internal uint Flags, Time; internal UIntPtr Extra; }
         private static Input Key(ushort key, bool up = false) => new Input { Type = 1, Data = new InputUnion { Keyboard = new Keyboard { Key = key, Flags = up ? 2u : 0u } } };
+        // Act and its native input calls run synchronously on one worker thread.
+        // A cursor move need not advance the session timestamp. Keep the original
+        // position across all batches, including while SendInput updates that timestamp.
+        [ThreadStatic] private static ForegroundGuard? _guard;
+        [StructLayout(LayoutKind.Sequential)] private struct LastInput { internal uint Size, Time; }
+        [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LastInput input);
+        private static uint LastInputTime()
+        {
+            var input = new LastInput { Size = (uint)Marshal.SizeOf(typeof(LastInput)) };
+            if (!GetLastInputInfo(ref input)) throw new ControlException("InputUnavailable", "无法检查当前输入状态");
+            return input.Time;
+        }
+
+        internal sealed class ForegroundGuard : IDisposable
+        {
+            private readonly Func<uint> _clock;
+            private readonly WindowsAutomation.NativePoint _origin;
+            private readonly bool _desktop;
+            private uint _baseline;
+            private bool _sent;
+            internal ForegroundGuard(Func<uint>? clock = null)
+            {
+                _clock = clock ?? LastInputTime;
+                _baseline = _clock();
+                _desktop = clock == null;
+                if (_desktop && !GetCursorPos(out _origin))
+                    throw new ControlException("InputUnavailable", "无法确认鼠标位置，请重新观察。");
+                _guard = this;
+            }
+            internal void Check()
+            {
+                if (_clock() != _baseline || _desktop && (!GetCursorPos(out var point)
+                    || point.X != _origin.X || point.Y != _origin.Y || UserHoldingInput()))
+                    throw new ControlException("UserIntervened", "检测到其他输入，已停止后续操作，请重新观察。", _sent ? "Unknown" : "NotStarted");
+            }
+            private static bool UserHoldingInput()
+            {
+                static bool Down(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
+                // A held pointer button or modifier can change the meaning of
+                // the next gesture even when there have been no recent events.
+                return Down(1) || Down(2) || Down(4) || Down(16) || Down(17) || Down(18) || Down(91) || Down(92);
+            }
+            internal void Submitted()
+            {
+                _sent = true;
+                _baseline = _clock(); // SendInput also advances the timestamp.
+            }
+            public void Dispose() { _guard = null; }
+        }
+
+        // A shortcut is downs followed by the matching ups in reverse order.
+        // Unicode text consists of independent down/up pairs.
+        internal static int PendingKeyUps(int sent, int count, bool unicode) =>
+            unicode ? sent % 2 : Math.Min(sent, count - sent);
+
         private static void Send(params Input[] inputs)
         {
-            if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) != inputs.Length)
-                throw new ControlException("InputFailed", "Windows 未能完整发送输入，请重新观察；必要时使用“修复控制权限”。", "Unknown");
+            _guard?.Check();
+            var size = Marshal.SizeOf(typeof(Input));
+            var sent = (int)SendInput((uint)inputs.Length, inputs, size);
+            if (sent == inputs.Length) { _guard?.Submitted(); return; }
+            if (sent > 0) {
+                if (inputs[0].Type == 1) {
+                    var unicode = (inputs[0].Data.Keyboard.Flags & 4) != 0;
+                    var pending = PendingKeyUps(sent, inputs.Length, unicode);
+                    if (pending > 0) SendInput((uint)pending, inputs.Skip(unicode ? sent : inputs.Length - pending).Take(pending).ToArray(), size);
+                } else {
+                    // Release a partially submitted gesture. Never move the pointer again.
+                    var down = 0u;
+                    for (var i = 0; i < sent; i++) {
+                        var flags = inputs[i].Data.Mouse.Flags;
+                        if ((flags & 0x2a) != 0) down = flags & 0x2a;
+                        if ((flags & 0x54) != 0) down = 0;
+                    }
+                    if (down != 0) SendInput(1, new[] { MouseEvent(down << 1) }, size);
+                }
+            }
+            throw new ControlException("InputFailed", "Windows 未能完整发送输入，请重新观察。", sent == 0 ? "NotStarted" : "Unknown");
         }
         internal static bool TrySendEmptyMouseInput()
         {
@@ -47,6 +121,7 @@ namespace YTray.Native
         }
         internal static void RequireForeground(IntPtr window, WindowsControlTarget? popup = null)
         {
+            _guard?.Check();
             popup?.RequireVisibleOwned();
             var foreground = GetForegroundWindow();
             if (window != IntPtr.Zero && foreground != window && popup?.IsOwnedBy(foreground) != true)
@@ -56,6 +131,8 @@ namespace YTray.Native
             bool includeOwnedWindows = true, WindowsControlTarget? popup = null)
         {
             if (foreground) {
+                if ((GetAsyncKeyState(button == "right" ? 2 : button == "middle" ? 4 : 1) & 0x8000) != 0)
+                    throw new ControlException("PointerBusy", "鼠标按键正被按住，请松开后重新观察。");
                 var down = button == "right" ? 8u : button == "middle" ? 32u : 2u;
                 for (var i = 0; i < count; i++) {
                     if (i > 0) {
@@ -79,7 +156,8 @@ namespace YTray.Native
                 Post(window, message + 1, IntPtr.Zero, packed);
             }
         }
-        internal static void Text(IntPtr window, string text, bool foreground, WaitHandle? cancellation = null, bool postCharacters = false)
+        internal static void Text(IntPtr window, string text, bool foreground, WaitHandle? cancellation = null, bool postCharacters = false,
+            Action? recheckFocus = null)
         {
             ControlCancellation.Check(cancellation);
             if (text.Length > 65536) throw new ControlException("InvalidArguments", "一次输入最多 65536 个字符");
@@ -99,6 +177,7 @@ namespace YTray.Native
                                 throw new ControlException("FocusChanged", "字符消息的接收窗口已变化，请重新观察");
                         }
                         ControlCancellation.Check(cancellation, sentCharacters);
+                        _guard?.Check();
                         Post(receiver, 0x102, new IntPtr(text[index]), new IntPtr(1));
                         sentCharacters = true;
                         if (char.IsHighSurrogate(text[index]) && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1]))
@@ -109,9 +188,17 @@ namespace YTray.Native
                 }
                 return;
             }
-            var input = new List<Input>(Math.Min(512, text.Length * 2));
+            const int batchSize = 256; // 128 UTF-16 units, never split a surrogate pair.
+            var input = new List<Input>(Math.Min(batchSize, text.Length * 2));
             var sent = false;
             void SendTextBatch() {
+                // Give the receiver a chance to process the previous batch.
+                // The foreground HWND alone does not identify the focused editor.
+                if (sent) {
+                    if (cancellation == null) Thread.Sleep(8);
+                    else cancellation.WaitOne(8); // Mark the previous batch as sent before reporting cancellation.
+                    recheckFocus?.Invoke();
+                }
                 RequireForeground(window);
                 var batch = input.ToArray();
                 ControlCancellation.Check(cancellation, sent);
@@ -124,7 +211,7 @@ namespace YTray.Native
                     var character = text[index];
                     input.Add(new Input { Type = 1, Data = new InputUnion { Keyboard = new Keyboard { Scan = character, Flags = 4 } } });
                     input.Add(new Input { Type = 1, Data = new InputUnion { Keyboard = new Keyboard { Scan = character, Flags = 6 } } });
-                    if (input.Count >= 512 && !(char.IsHighSurrogate(character) && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1])))
+                    if (input.Count >= batchSize && !(char.IsHighSurrogate(character) && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1])))
                         SendTextBatch();
                 }
                 if (input.Count > 0) SendTextBatch();
@@ -139,11 +226,14 @@ namespace YTray.Native
                 if (held.Length != 0) throw new ControlException("BackgroundUnavailable", "后台组合键不可用，请使用默认前台模式");
                 var scan = MapVirtualKey(code, 0);
                 ControlCancellation.Check(cancellation);
+                _guard?.Check();
                 Post(window, 0x100, new IntPtr(code), new IntPtr(1 | (scan << 16)));
                 Post(window, 0x101, new IntPtr(code), new IntPtr(unchecked((int)(0xc0000001u | (scan << 16)))));
                 return;
             }
             RequireForeground(window);
+            if (held.Concat(new[] { code }).Any(k => (GetAsyncKeyState(k) & 0x8000) != 0))
+                throw new ControlException("UserIntervened", "组合键正被按住，请松开后重新观察。");
             var input = new List<Input>(2 + 2 * held.Length);
             foreach (var modifier in held) input.Add(Key(modifier));
             input.Add(Key(code)); input.Add(Key(code, true));
@@ -151,11 +241,7 @@ namespace YTray.Native
             input.AddRange(release);
             var batch = input.ToArray();
             ControlCancellation.Check(cancellation);
-            try { Send(batch); }
-            catch (ControlException) {
-                if (release.Length != 0) try { Send(release); } catch (ControlException) { }
-                throw;
-            }
+            Send(batch);
         }
         internal static void Drag(IntPtr window, Point start, Point end, WaitHandle? cancellation)
         {
@@ -184,14 +270,7 @@ namespace YTray.Native
             RequireForeground(window);
             ControlCancellation.Check(cancellation);
             // Batch the gesture and pointer restoration so physical mouse events cannot interleave.
-            var packet = inputs.ToArray();
-            var sent = SendInput((uint)packet.Length, packet, Marshal.SizeOf(typeof(Input)));
-            if (sent != packet.Length) {
-                if (sent >= 2 && sent < packet.Length - 1) Send(MouseEvent(leftUp), AbsoluteMove(original, screen));
-                else if (sent > 0) Send(AbsoluteMove(original, screen));
-                throw new ControlException("InputFailed", "Windows 未完整投递拖拽，请重新观察。", sent >= 2 ? "Unknown" : "NotStarted");
-            }
-            CorrectPointerRounding(original);
+            Send(inputs.ToArray());
         }
 
         internal static void Scroll(IntPtr window, int x, int y, string direction, int amount, bool foreground, WaitHandle? cancellation = null)
@@ -237,20 +316,13 @@ namespace YTray.Native
             events[events.Length - 1] = AbsoluteMove(original, screen);
             ControlCancellation.Check(cancellation);
             Send(events);
-            CorrectPointerRounding(original);
-        }
-        private static void CorrectPointerRounding(WindowsAutomation.NativePoint original)
-        {
-            // The normalized Windows coordinates can round by a pixel. Correct
-            // that rounding only while the pointer is still at the return point.
-            if (GetCursorPos(out var restored) && (restored.X != original.X || restored.Y != original.Y)
-                && Math.Abs(restored.X - original.X) <= 1 && Math.Abs(restored.Y - original.Y) <= 1)
-                SetCursorPos(original.X, original.Y);
         }
         private static Input AbsoluteMove(WindowsAutomation.NativePoint point, System.Drawing.Rectangle screen)
         {
+            // Aim at the pixel centre in the 65536-unit coordinate space.
+            // Do not apply any out-of-batch correction after returning control.
             int Normalize(int pixel, int origin, int length) =>
-                (int)Math.Max(0, Math.Min(65535, ((pixel - origin) * 65535L + length - 2) / Math.Max(1, length - 1)));
+                (int)Math.Max(0, Math.Min(65535, ((pixel - origin) * 65536L + 32768) / length));
             return new Input { Data = new InputUnion { Mouse = new Mouse {
                 X = Normalize(point.X, screen.Left, screen.Width), Y = Normalize(point.Y, screen.Top, screen.Height),
                 Flags = 0xe001 // MOVE | MOVE_NOCOALESCE | VIRTUALDESK | ABSOLUTE
@@ -263,7 +335,6 @@ namespace YTray.Native
         [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, [In] Input[] input, int size);
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out WindowsAutomation.NativePoint point);
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
-        [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(WindowsAutomation.NativePoint point);
         [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();

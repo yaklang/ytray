@@ -59,7 +59,8 @@ namespace YTray.Core.SystemControl
                                     var window = new IntPtr(parameters.Value<long>("window_id"));
                                     System.Windows.Rect? region = null;
                                     if (parameters["region"] is JObject rectangle) region = new System.Windows.Rect(rectangle.Value<double>("x"), rectangle.Value<double>("y"), rectangle.Value<double>("w"), rectangle.Value<double>("h"));
-                                    result = WindowsFocusContext.ReadAsync(window, region, (parameters["controls"] as JArray)?.OfType<JObject>().ToArray()).GetAwaiter().GetResult();
+                                    result = WindowsFocusContext.ReadAsync(window, region, (parameters["controls"] as JArray)?.OfType<JObject>().ToArray(),
+                                        parameters.Value<bool>("complete_control_view")).GetAwaiter().GetResult();
                                     ControlCancellation.Check(cancellation);
                                     break;
                                 }

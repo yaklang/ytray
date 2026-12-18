@@ -174,6 +174,7 @@ final class SwiftDesktopBackend: DesktopControlBackend {
                 let result: [String: Any]
                 do { result = try await performAction(name, args: normalized, generation: id) }
                 catch let error as DesktopOperationError {
+                    if error.code == "user_intervened" { desktopCapture = nil; worker.clear() }
                     var failure = error.toolResult
                     var state = failure["structuredContent"] as? [String: Any] ?? [:]
                     state["execution_state"] = "Unknown"
@@ -218,38 +219,53 @@ final class SwiftDesktopBackend: DesktopControlBackend {
         defer { if generation == id, indicator.revision != indicatorRevision { indicator.finish() } }
         let previous = NSWorkspace.shared.frontmostApplication
         let target = desktop ? nil : try NativeAXWorker.windowTarget(args)
+        let input = foreground ? DesktopInputGuard() : nil
+        var monitor: Any?
+        if let input {
+            let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                                              .leftMouseDragged, .rightMouseDragged, .scrollWheel, .keyDown, .flagsChanged]
+            monitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { event in
+                if event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) {
+                    input.interrupt()
+                }
+            }
+            if monitor == nil { throw DesktopOperationError("input_unavailable", "无法监测前台输入接管") }
+        }
+        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
         defer {
             // Restore only our own temporary activation; respect a user's intervening app switch.
-            if foreground, args["restore_focus"] as? Bool != false, let target, let previous, !previous.isTerminated, generation == id,
+            if foreground, input?.interrupted != true, args["restore_focus"] as? Bool != false, let target, let previous, !previous.isTerminated, generation == id,
                NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
                previous.processIdentifier != target.pid {
                 previous.activate(options: [])
             }
         }
         if foreground, let target {
-            try await worker.run(id) { try $0.raiseWindow(target, tool: name, args: args); return [:] }
+            try await worker.run(id, input: input) { try $0.raiseWindow(target, tool: name, args: args); return [:] }
             try lease.check(id)
-            try await activateApplication(target, generation: id)
+            try input?.check()
+            try await activateApplication(target, generation: id, input: input)
             try lease.check(id)
         }
         let capture = desktopCapture
-        let result = try await worker.run(id) { try $0.act(name, args: args, generation: id, desktopCapture: capture) }
+        let result = try await worker.run(id, input: input) { try $0.act(name, args: args, generation: id, desktopCapture: capture) }
         if foreground {
             // CGEvent posting is asynchronous. Keep the admitted target active long
             // enough to consume the final key-up before restoring our activation.
             try await Task.sleep(nanoseconds: 40_000_000)
             try lease.check(id)
+            try input?.check()
         }
         return result
     }
 
-    private func activateApplication(_ target: NativeAXWorker.Target, generation id: UUID) async throws {
+    private func activateApplication(_ target: NativeAXWorker.Target, generation id: UUID, input: DesktopInputGuard? = nil) async throws {
         try lease.check(id)
         guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else {
             throw DesktopOperationError("foreground_unavailable", "目标应用已退出")
         }
         if !app.isActive, !app.activate(options: []) {
-            try await worker.run(id) { try $0.activateApplication(target); return [:] }
+            try await worker.run(id, input: input) { try $0.activateApplication(target); return [:] }
         }
         try lease.check(id)
     }

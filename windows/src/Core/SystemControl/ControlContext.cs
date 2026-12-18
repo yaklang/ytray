@@ -150,6 +150,13 @@ namespace YTray.Core.SystemControl
             } else result.FocusText += " | selection: " + selection;
         }
         private static string Role(JObject e) => ((string?)e["role"] ?? "").ToLowerInvariant();
+        internal static bool HasReadyMatch(JObject? source, string query)
+        {
+            if (source?["elements"] is not JArray elements) return false;
+            return elements.OfType<JObject>().Any(e => e.Value<bool?>("enabled") != false && Visible(e, source["window_bounds"] as JObject)
+                && (((string?)e["label"])?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
+                    || ((string?)e["value"])?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0));
+        }
         private static bool Editable(JObject e) => Role(e) is "edit" or "combobox" or "textbox";
         private static int Priority(JObject e) => Editable(e) ? 0 : Role(e) is "button" or "checkbox" or "radiobutton" or "menuitem" ? 1 : Role(e) == "tabitem" ? 2 : 3;
         private static bool Visible(JObject e, JObject? viewport)

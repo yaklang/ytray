@@ -68,15 +68,20 @@ namespace YTray.Core.SystemControl
                     new JObject { ["type"] = "integer", ["minimum"] = field is "x" or "y" ? 0 : 1, ["maximum"] = 4096 }))) };
             JObject Input() {
                 var p = Window();
+                p["wait_for"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 160,
+                    ["description"] = "After input, briefly wait for a visible enabled control label or value in this application window. Returns wait_status ready or timeout. Timeout does not mean the input failed." };
                 p["state_id"] = Property("string", "Pass the state_id returned with the control number or image. Superseded states are rejected. Window-image clicks can recheck the latest image after its freshness period.");
                 p["include_screenshot"] = Screenshot();
                 return p;
             }
             var read = Window(); read["include_screenshot"] = Property("boolean", "Omit to capture only if no usable native layout is available. True also requests an image when controls are available. False reads controls only and never activates the window. Desktop images require true.");
-            read["query"] = Property("string", "Optional text filter for the controls.");
+            read["query"] = Property("string", "Optional text filter. Briefly wait for matching native controls if none are available yet.");
             var activate = Window(); activate["include_screenshot"] = NativeFirstScreenshot();
             read["max_image_dimension"] = new JObject { ["type"] = "integer", ["minimum"] = 100, ["maximum"] = 4096 };
             read["detail"] = new JObject { ["type"] = "string", ["enum"] = new JArray("compact", "full"), ["description"] = "Default compact: visible controls and short text. Use query for a specific control or full for the complete tree." };
+            read["since_state_id"] = Property("string", "Only with prefer_dxgi:true if you retain the previous crop. image_delta.unchanged omits the PNG. Otherwise paste a returned patch at image_delta.x,y. No image_delta means a full crop. Use the reconstructed image for actions.");
+            read["prefer_dxgi"] = Property("boolean", "Opt in to incremental updates for repeated cropped screenshots of a visible foreground client on the primary display. Requires crop_screenshot:true. Falls back to window capture.");
+            read["crop_screenshot"] = Property("boolean", "Requires region and include_screenshot:true. Return only that image area. Pass state_id and local pixels from the returned image for points and verification rectangles.");
             read["region"] = new JObject { ["type"] = "object", ["description"] = "Read only controls/text intersecting this rectangle in window-image pixels (same max_image_dimension, default 1400). Defaults to no screenshot. No prior capture is required.",
                 ["properties"] = new JObject { ["x"] = new JObject { ["type"] = "number", ["minimum"] = 0 }, ["y"] = new JObject { ["type"] = "number", ["minimum"] = 0 },
                     ["width"] = new JObject { ["type"] = "number", ["minimum"] = 0.01 }, ["height"] = new JObject { ["type"] = "number", ["minimum"] = 0.01 } },
@@ -112,7 +117,11 @@ namespace YTray.Core.SystemControl
                 placement[dimension] = new JObject { ["type"] = "integer", ["minimum"] = 100, ["maximum"] = 20000 };
             var tools = new JArray {
                 Tool("list_apps", "Find desktop apps and their running/window status, including a matching notification-area icon when available. Use an app name or EXE with launch_app.", new JObject { ["query"] = Property("string", "Optional app name filter.") }),
-                Tool("list_windows", "List open windows and their window_id values.", new JObject { ["app"] = Property("string", "Optional app name or EXE filter.") }),
+                Tool("list_windows", "List open windows. Use pid to narrow the list to one process, then verify the window title and state.", new JObject {
+                    ["app"] = Property("string", "Optional title or EXE filter."),
+                    ["pid"] = new JObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = int.MaxValue,
+                        ["description"] = "Optional process ID, for example from browser_list_instances. Combined with app when supplied." }
+                }),
                 Tool("get_window_state", "Read native controls and try a window screenshot if the layout is unavailable or an image is requested. Background capture failures return screenshot_error with the layout. Explicit foreground mode permits a main-window capture retry. Visible owned popups have their own window_id, state_id and image coordinates in related_windows.", read, "window_id"),
                 Tool("get_desktop_state", "List windows and primary-display bounds. Request a screenshot before choosing desktop coordinates.", new JObject {
                     ["include_screenshot"] = Screenshot(), ["max_image_dimension"] = new JObject { ["type"] = "integer", ["minimum"] = 100, ["maximum"] = 4096 } }),
@@ -177,6 +186,9 @@ namespace YTray.Core.SystemControl
             var definition = PublicTools().OfType<JObject>().FirstOrDefault(t => (string?)t["name"] == name)
                 ?? throw new ControlException("UnknownTool", "未找到工具，请重新读取 tools/list");
             ControlJson.Validate(arguments, (JObject)definition["inputSchema"]!);
+            if (arguments["wait_for"] is JToken wait && (arguments.Value<long>("window_id") == 0
+                || string.IsNullOrWhiteSpace((string?)wait) || wait.ToString().Length > 160))
+                throw new ControlException("InvalidArguments", "wait_for 需要应用窗口和 1 至 160 个字符的目标文字。");
             var timing = new ControlTiming();
             try { await _interaction.WaitAsync(cancellation).ConfigureAwait(false); }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
@@ -300,14 +312,19 @@ namespace YTray.Core.SystemControl
                 }
                 if (name == "list_apps") return await ListSimpleAppsAsync((string?)arguments["query"] ?? "", timing, cancellation).ConfigureAwait(false);
                 if (name == "list_windows") {
-                    var filter = (string?)arguments["app"] ?? "";
-                    var windows = CurrentWindows().Where(w => filter.Length == 0 || w.Executable.Contains(filter, StringComparison.OrdinalIgnoreCase) || w.Title.Contains(filter, StringComparison.OrdinalIgnoreCase));
+                    var windows = FilterWindows(CurrentWindows(), arguments);
                     // Keep the v1 alias in structured lists for installed clients. New schemas
                     // and every new action use the ordinary, stable HWND window_id instead.
                     return ControlJson.Result(new JObject { ["windows"] = new JArray(windows.Select(w => { var item = WindowsApplicationControl.WindowJson(w); item["target_ref"] = w.Reference; return item; })), ["desktop_window_id"] = 0 });
                 }
                 var windowId = (long?)arguments["window_id"] ?? 0;
                 var foreground = UseForeground(arguments);
+                if (arguments["since_state_id"] != null && !arguments.Value<bool>("prefer_dxgi"))
+                    throw new ControlException("InvalidArguments", "since_state_id 需要 prefer_dxgi:true");
+                if (arguments.Value<bool>("prefer_dxgi") && !arguments.Value<bool>("crop_screenshot"))
+                    throw new ControlException("InvalidRegion", "局部更新需要 crop_screenshot:true");
+                if (arguments.Value<bool>("crop_screenshot") && (arguments["region"] == null || !arguments.Value<bool>("include_screenshot")))
+                    throw new ControlException("InvalidRegion", "裁剪截图需要同时提供 region 和 include_screenshot:true");
                 if (name == "get_window_state" && windowId == 0 && arguments["region"] != null)
                     throw new ControlException("InvalidRegion", "region 用于应用窗口，请提供 list_windows 返回的 window_id");
                 if (name == "launch_app") {
@@ -351,6 +368,18 @@ namespace YTray.Core.SystemControl
                     var raw = target == null
                         ? await ObserveSimpleAsync(null, arguments, timing, cancellation).ConfigureAwait(false)
                         : await ObserveWindowAsync(target, arguments, foreground, timing, cancellation).ConfigureAwait(false);
+                    // Never retry an action, activate a different window or capture
+                    // a series of screenshots while waiting for a native control.
+                    if (target != null && !string.IsNullOrWhiteSpace((string?)arguments["query"])
+                        && arguments["region"] == null && raw["structuredContent"]?["elements"] is JArray initial
+                        && initial.Count == 0 && raw.Value<bool?>("isError") != true) {
+                        raw = await WaitForNativeAsync(target, (string)arguments["query"]!, timing, cancellation, raw).ConfigureAwait(false);
+                        // The last probe already owns the latest element tokens and state.
+                        // Re-read only when the caller needs a different projection or capture.
+                        if (!raw.Value<bool>("isError") && (arguments.Value<bool?>("include_screenshot") != false
+                            || (string?)arguments["detail"] == "full" || arguments["max_image_dimension"] != null))
+                            raw = await ObserveWindowAsync(target, arguments, false, timing, cancellation).ConfigureAwait(false);
+                    }
                     if (target?.IsOwned == true && (string?)raw["structuredContent"]?["error"]?["code"] is "PopupChanged" or "TargetChanged")
                         throw WindowsControlTarget.PopupChanged();
                     return await PublicStateAsync(raw,
@@ -488,6 +517,15 @@ namespace YTray.Core.SystemControl
                 return reply;
             } finally { _operation.Release(); }
         }
+        internal static IEnumerable<WindowsControlTarget> FilterWindows(IEnumerable<WindowsControlTarget> windows, JObject args)
+        {
+            var filter = (string?)args["app"] ?? "";
+            var pid = (int?)args["pid"];
+            return windows.Where(w => (pid == null || w.Pid == pid)
+                && (filter.Length == 0 || w.Executable.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                    || w.Title.Contains(filter, StringComparison.OrdinalIgnoreCase)));
+        }
+
         private WindowsControlTarget[] CurrentWindows(string? executable = null)
         {
             var windows = WindowsControlTarget.Enumerate(executable, ManagerWindowHandle).Where(Allowed).ToArray();
@@ -567,11 +605,16 @@ namespace YTray.Core.SystemControl
             return retried;
         }
         private async Task<JObject> ObserveSimpleAsync(WindowsControlTarget? target, JObject? options, ControlTiming? timing, CancellationToken cancellation,
-            bool inspection = false, WindowCaptureMode capture = WindowCaptureMode.Requested)
+            bool inspection = false, WindowCaptureMode capture = WindowCaptureMode.Requested, int waitForChangeMs = 0)
         {
             for (var attempt = 0; ; attempt++) {
                 await ReadyAsync(cancellation).ConfigureAwait(false);
-                if (target != null) target = RegisterTarget(target.Handle.ToInt64());
+                if (target != null) {
+                    var current = RegisterTarget(target.Handle.ToInt64());
+                    if (target.Pid != current.Pid || target.Created != current.Created || target.Owner != current.Owner)
+                        throw new ControlException("TargetChanged", "窗口身份已改变，请重新观察。");
+                    target = current;
+                }
                 var args = new JObject { ["max_image_dimension"] = (int?)options?["max_image_dimension"] ?? 1400 };
                 if (target != null) {
                     args["target_ref"] = target.Reference;
@@ -588,7 +631,10 @@ namespace YTray.Core.SystemControl
                 try {
                     var textOnlyDesktop = target == null && options?["include_screenshot"]?.Value<bool>() != true;
                     var result = await CallLegacyAsync(target == null ? "get_desktop_state" : "get_window_state", args,
-                        waitForOperation: true, timing: timing, textOnlyDesktop: textOnlyDesktop, cancellation: cancellation, inspection: inspection, capture: capture).ConfigureAwait(false);
+                        waitForOperation: true, timing: timing, textOnlyDesktop: textOnlyDesktop, cancellation: cancellation, inspection: inspection, capture: capture,
+                        waitForChangeMs: waitForChangeMs, preferDxgi: options?.Value<bool>("prefer_dxgi") == true,
+                        sinceState: (string?)options?["since_state_id"], viewRegion: options?["region"] as JObject,
+                        cropScreenshot: options?.Value<bool>("crop_screenshot") == true).ConfigureAwait(false);
                     ControlCancellation.Check(cancellation);
                     if (result["isError"]?.Value<bool>() == true && attempt == 0 && (!IsRunning || IsConnectionFailure(result))) {
                         if (IsRunning) StopRuntime("正在恢复控制连接。", "Reconnecting");
@@ -600,6 +646,46 @@ namespace YTray.Core.SystemControl
                 finally { if (timing != null) timing.State += timing.Clock.ElapsedMilliseconds - readAt; }
             }
         }
+        // All probes are read-only and stay bound to the original window. For an
+        // explicit lookup even disabled controls are relevant. After input, wait
+        // for a visible, enabled match before handing the next step to the caller.
+        private async Task<JObject> WaitForNativeAsync(WindowsControlTarget target, string query, ControlTiming timing,
+            CancellationToken cancellation, JObject? initial = null)
+        {
+            var probe = new JObject { ["query"] = query, ["_controls_only"] = true, ["include_screenshot"] = false };
+            var wait = Stopwatch.StartNew();
+            var raw = initial ?? await ObserveSimpleAsync(target, probe, timing, cancellation).ConfigureAwait(false);
+            for (var delay = 60; !raw.Value<bool>("isError"); delay = Math.Min(delay * 2, 300)) {
+                var source = raw["structuredContent"] as JObject;
+                if (source?["elements"] is not JArray controls ||
+                    (initial != null ? controls.Count > 0 : ControlContext.HasReadyMatch(source, query))) break;
+                var remaining = 1500 - (int)wait.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                raw = await ObserveSimpleAsync(target, probe, timing, cancellation,
+                    waitForChangeMs: Math.Min(remaining, delay)).ConfigureAwait(false);
+            }
+            return raw;
+        }
+
+        private async Task<JObject> ObserveAfterInputAsync(WindowsControlTarget target, string query, string message,
+            JObject options, ControlTiming timing, CancellationToken cancellation)
+        {
+            var raw = await WaitForNativeAsync(target, query, timing, cancellation).ConfigureAwait(false);
+            var read = new JObject { ["query"] = query };
+            // A miss needs the surrounding context for recovery. Capture an image
+            // only once, when explicitly requested, and judge the final state again.
+            if (!raw.Value<bool>("isError") && (options.Value<bool>("include_screenshot")
+                || !ControlContext.HasReadyMatch(raw["structuredContent"] as JObject, query))) {
+                read = options;
+                raw = await ObserveSimpleAsync(target, read, timing, cancellation).ConfigureAwait(false);
+            }
+            if (raw.Value<bool>("isError")) return raw;
+            var status = ControlContext.HasReadyMatch(raw["structuredContent"] as JObject, query) ? "ready" : "timeout";
+            var result = await PublicStateAsync(raw, target, message + "\nwait_status: " + status, read, timing, cancellation).ConfigureAwait(false);
+            result["structuredContent"]!["wait_status"] = status;
+            return result;
+        }
+
         private static bool IsConnectionFailure(JObject result)
         {
             var code = (string?)result["structuredContent"]?["error"]?["code"];
@@ -615,8 +701,11 @@ namespace YTray.Core.SystemControl
                 try { target = RegisterTarget(target.Handle.ToInt64()); }
                 catch (ControlException) {
                     var remaining = CurrentWindows(target.Executable);
-                    if (remaining.Length == 0) return ControlJson.Result(new JObject { ["message"] = message, ["windows"] = new JArray(), ["window_closed"] = true });
-                    target = remaining[0];
+                    var matches = remaining.Where(w => w.Pid == target.Pid && w.Created == target.Created
+                        && w.Owner == target.Owner && w.Title == target.Title && !string.IsNullOrWhiteSpace(w.Title)).ToArray();
+                    if (matches.Length != 1) return ControlJson.Result(new JObject { ["message"] = message,
+                        ["windows"] = new JArray(remaining.Select(WindowsApplicationControl.WindowJson)), ["window_closed"] = true });
+                    target = matches[0];
                 }
             }
             var navigationOptions = options == null ? new JObject() : (JObject)options.DeepClone();
@@ -648,7 +737,7 @@ namespace YTray.Core.SystemControl
                         if (lastReady == stamp && waiting.ElapsedMilliseconds >= (title == oldTitle ? 700 : 350)) break;
                         lastReady = stamp;
                     } else lastReady = null;
-                    await Task.Delay(120, cancellation).ConfigureAwait(false);
+                    await Task.Delay(lastReady != null ? 80 : waiting.ElapsedMilliseconds < 400 ? 60 : 200, cancellation).ConfigureAwait(false);
                     raw = await ObserveSimpleAsync(target, navigationOptions, timing, cancellation).ConfigureAwait(false);
                 }
                 // Poll only text while a page settles; capture one image for the final
@@ -679,7 +768,7 @@ namespace YTray.Core.SystemControl
             if (noActivate) state["no_activate"] = true;
             if (source["observation_id"] is JToken id) state["state_id"] = id.DeepClone();
             if (message != null) state["message"] = message;
-            foreach (var field in new[] { "window_bounds", "screenshot_width", "screenshot_height", "image_width", "image_height", "coordinate_space", "layout_status", "screenshot_source", "screenshot_error", "foreground_for_capture", "error" })
+            foreach (var field in new[] { "window_bounds", "screenshot_width", "screenshot_height", "image_width", "image_height", "image_crop", "coordinate_space", "layout_status", "screenshot_source", "image_update", "image_delta", "screenshot_error", "foreground_for_capture", "error" })
                 if (source[field] != null) state[field] = source[field]!.DeepClone();
             var full = (string?)options?["detail"] == "full";
             var region = raw["isError"]?.Value<bool>() == true ? null : ControlRegion.Create(source, options);
@@ -702,6 +791,9 @@ namespace YTray.Core.SystemControl
             var text = (message == null ? "" : message + "\n") + "window_id: " + state["window_id"] + " · " + state["title"] + "\n"
                 + (state["state_id"] is JToken stateId ? "state_id: " + stateId + "\n" : "")
                 + (context.FocusText.Length == 0 ? "" : context.FocusText + "\n") + (region == null ? "" : "Region: " + region.ImageBounds.ToString(Formatting.None) + "\n") + context.Text;
+            if (state["image_crop"] != null) text += "\nUse local pixels in this cropped image and its state_id for points and verification rectangles.";
+            if (state["image_delta"] is JObject delta)
+                text += "\nApply to previous crop before choosing coordinates: " + delta.ToString(Formatting.None);
             if (noActivate) text += "\nThis window opts out of automatic activation. Verify the keyboard focus before sending keys or text.";
             if (context.Truncated) text += region == null ? "\nMore: get_window_state(query:\"control text\") or detail:\"full\"." : "\nMore: narrow the region, add query, or use detail:\"full\".";
             if ((string?)state["screenshot_error"] is string captureError) text += "\n" + captureError;
@@ -756,7 +848,12 @@ namespace YTray.Core.SystemControl
                 if (region != null) {
                     var frame = region.ScreenBounds;
                     args["region"] = new JObject { ["x"] = frame.X, ["y"] = frame.Y, ["w"] = frame.Width, ["h"] = frame.Height };
-                    args["controls"] = source["elements"]?.DeepClone();
+                    args["complete_control_view"] = source.Value<bool>("_complete_control_view");
+                    // Hit testing only needs intersecting controls. Keep all
+                    // links so off-region aliases still participate in dedup.
+                    if (source["elements"] is JArray controls)
+                        args["controls"] = new JArray(controls.OfType<JObject>().Where(item =>
+                            (string?)item["role"] == "Hyperlink" || region.Includes(item)));
                 }
                 var connection = _connection;
                 if (connection != null) {
@@ -796,6 +893,8 @@ namespace YTray.Core.SystemControl
             lock (_sync) _observations.TryGetValue(reference, out previous);
             var coordinates = input["x"] != null || input["y"] != null;
             var boundState = (string?)input["state_id"];
+            if (coordinates && previous?.View["image_crop"] != null && boundState == null)
+                throw new ControlException("StaleObservation", "裁剪坐标需要绑定该截图的 state_id");
             var verifyCapture = UsesScreenshotVerification(name, input, target);
             if (target?.IsOwned == true && name == "click" && coordinates) {
                 if (!verifyCapture) throw new ControlException("ScreenshotRequired", "点击弹层请提供弹层截图的 window_id、state_id 和像素坐标。");
@@ -903,7 +1002,7 @@ namespace YTray.Core.SystemControl
             var browserEnter = (submit || name == "press_key" && (string?)args["key"] == "return") && target != null
                 && WindowsApplicationControl.IsBrowserExecutable(target.Executable);
             return await FinishSimpleAsync(result, target, name, input, timing, cancellation, browserEnter, (string?)view["window_title"],
-                verifyCapture ? Math.Max(previous!.Width, previous.Height) : null).ConfigureAwait(false);
+                verifyCapture ? Math.Max(previous!.WindowImageWidth, previous.WindowImageHeight) : null).ConfigureAwait(false);
         }
         private static bool UsesScreenshotVerification(string name, JObject input, WindowsControlTarget? target) => target != null && input["state_id"] != null
             && (name == "drag" || name == "click" && input["x"] != null && input["y"] != null);
@@ -999,8 +1098,10 @@ namespace YTray.Core.SystemControl
                 } else {
                     JObject? popupReadback;
                     try {
-                        popupReadback = await UpdatedAsync(target, message, navigate && !failed, oldTitle, options,
-                            waitForUpdate: !failed && !waited, timing: timing, cancellation: cancellation).ConfigureAwait(false);
+                        popupReadback = !failed && target != null && (string?)options["wait_for"] is string query
+                            ? await ObserveAfterInputAsync(target, query.Trim(), message, options, timing, cancellation).ConfigureAwait(false)
+                            : await UpdatedAsync(target, message, navigate && !failed, oldTitle, options,
+                                waitForUpdate: !failed && !waited, timing: timing, cancellation: cancellation).ConfigureAwait(false);
                     } catch (ControlException error) when (owner != null && !cancellation.IsCancellationRequested
                         && error.Code is "PopupChanged" or "TargetChanged") {
                         popupReadback = null;

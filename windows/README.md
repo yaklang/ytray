@@ -76,6 +76,8 @@ YTray 通过已注册的 Native Messaging Host 与扩展连接。工具按浏览
 
 默认后台单击使用控件的调用、切换或选择能力，滚动使用控件的滚动能力。`type_text` 在后台通过 `element_index` 定位可读、可写的控件，默认追加文字。传入 `replace:true` 可替换整个值，传入空字符串可清空。YTray 会读回控件确认替换结果。结果无法确认时返回 `TextNotVerified`，此时先重新观察，再决定是否需要重试。`press_key`、`submit:true` 和 `input_method` 需要显式前台模式。前台默认使用 Unicode 键盘输入，兼容的窗口可选 `input_method:"window_message"` 并分步选择、输入、核对和提交。
 
+前台操作期间，YTray 在派发前检查最近输入时间、指针位置以及鼠标键和修饰键是否按住。连续键入时还会复查焦点。收到 `UserIntervened` 后停止后续输入，等用户交还控制再观察。若 `execution_state` 为 `Unknown` 或 `text_sent` 为真，先核对实际结果，避免重复输入或提交。已经交给 Windows 的同批事件可能继续完成，包括已提交的拖动。YTray 不会在批次结束后再次把鼠标移回旧位置。
+
 前台操作会收起 YTray 的置顶小组件。控制进程收到目标窗口的名称或值变化事件后读回状态，也会在短时间内未收到事件时读回。窗口标题在观察后从 HWND 重新读取，避免页面跳转后仍显示旧标题。组件退出、底层连接失效和桌面重新可用时自动恢复。
 
 每次成功的观察在文字和 `structuredContent` 中返回 `state_id`。`click`、`type_text`、`press_key` 和 `scroll` 都可携带该字段。控件编号的观察有效期为 30 秒，桌面坐标和截图滚动的坐标有效期为 10 秒。同一窗口出现更新的观察、窗口移动或控制进程重连后，旧状态会被拒绝，客户端可从错误返回的最新界面重新选取目标。用截图坐标时，按原截图的像素尺寸选点。
@@ -100,13 +102,15 @@ MCP 客户端可发送 `notifications/cancelled`，其中 `params.requestId` 使
 
 「电脑控制 → 查看 Trace」左侧列出任务与会话。右侧可按步骤或时长选择调用，详情显示目标、参数、执行结果，以及各阶段的起点和耗时。需要核对协议字段时可打开原始请求或响应。带同一个 `task_id` 的调用跨 MCP 会话合在一起，会话标识保留在每次调用详情里。省略 `task_id` 的操作按会话显示。独立的 `system_status` 连接检查保存在原始记录中。记录保存在当前用户的 YTray `ComputerControl\Trace` 目录，保留最近 300 次或 24 MiB。响应包含文本、原生界面和图像类型，图片字节留在原回包中。完成记录异步写入，重启后可继续查看。
 
-Agent 为每个任务生成全局唯一的 `task_id`，重连后继续使用同一标识。`structuredContent.task` 返回调用历史和当前断点，`structuredContent.operation.steps` 包含实际阶段、状态和耗时。失败后可先用同一 `task_id` 读取 `get_window_state` 确认已发生的动作。窗口已关闭或启动结果不明时可读取 `list_windows`。决定下一步后，把 `task.checkpoint.id` 作为 `resume_from` 传给该调用。恢复只执行这次明确请求的操作。旧客户端省略 `task_id` 时仍可查看单次操作的流水线。
+保留 `Mcp-Session-Id` 即可沿用当前会话的默认任务。同一连接上并行处理多个任务，或需在重连后恢复时，请为每个任务传入稳定且唯一的 `task_id`。`structuredContent.task` 返回调用历史和当前断点，`structuredContent.operation.steps` 包含实际阶段、状态和耗时。失败后可先用同一 `task_id` 读取 `get_window_state` 确认已发生的动作。窗口已关闭或启动结果不明时可读取 `list_windows`。决定下一步后，把 `task.checkpoint.id` 作为 `resume_from` 传给该调用。恢复只执行这次明确请求的操作。旧客户端省略 `task_id` 时仍可查看单次操作的流水线。
 
 `system_status` 返回 `version`、`build_id`、`worker_build_id` 和 `worker_pid`，可核对实际加载的主程序与控制进程是否为同一构建。构建标识来自已加载程序集，重启后更新，不依赖界面中的版本号或磁盘上的文件时间。
 
 远程观看与本地观看使用相同的操作反馈。提示层不设置 Windows 的系统级屏幕捕获排除，避免 UU 远程、远程桌面和录屏把光标、卡片及边缘光过滤掉。YTray 复制屏幕图像时只短暂隐藏与截图区域相交的提示层，截图结束立即恢复。
 
 默认上下文为当前窗口的完整精简快照：只显示可见控件、短文本和当前值，去掉容器层级、隐藏扩展、屏幕外内容及重复标签；保留原控件编号。控件正文只在 `content[].text` 中出现一次，`structuredContent` 保留 `window_id`、标题、窗口列表、图片尺寸和裁剪信息，不再重复整棵树。读取具体控件可用 `get_window_state({"window_id":123,"query":"搜索"})`；`detail:"full"` 返回完整树，并兼容 `structuredContent.tree_markdown` 字段。快照不依赖客户端历史，也没有增量游标。
+
+在应用窗口调用 `click`、`type_text`、`press_key` 或 `scroll` 时可指定 `wait_for`。例如点击后等待“已保存”出现。只在原窗口内查找可见、可用的控件名称或值，返回 `wait_status` 和新的窗口状态。等待超时不会重做任何输入。详见 [等待与恢复](../docs/browser-use.md#等待与恢复)。
 
 近期控件引用先核验当前控件身份和位置。组合输入只在结束后观察一次界面。默认滚动可用窗口几何定位，坐标输入可用近期有效截图，页面加载期间按文本轮询并按需截取最终画面。组合输入失败会停止后续步骤，保留底层具体错误原因和错误步骤。若提交失败但文本已输入，错误中会标记 `text_sent:true`，客户端可从当前界面确认后继续。
 
@@ -115,6 +119,22 @@ Agent 为每个任务生成全局唯一的 `task_id`，重连后继续使用同�
 每次应用窗口的最终观察带一行焦点与文本选区摘要，例如 `Focus: [45] | selected: "yaklang.io"`。选中文字最多显示 160 字符，正文不在元数据中重复；`structuredContent.focus` 只保留状态、控件编号和选区状态。窗口未在前台时明确返回 `other_window`，控件不支持选区或提供者未及时响应时返回 `unavailable`，不会把未知选区当作空选区。补充读取有 200 ms 上限，不参与内部输入预检和加载轮询，也不会改变焦点或选区。
 
 `get_window_state` 可传 `region:{x,y,width,height}`，按控件边界读取与区域相交的可访问控件及文字。坐标沿用整个窗口图片的像素坐标，默认长边 1400；若截图使用其他 `max_image_dimension`，区域读取传相同值。区域坐标由当前窗口尺寸计算，不依赖之前的截图或客户端状态。区域读取默认不附截图；显式 `include_screenshot:true` 仍返回完整窗口图片，便于继续使用同一坐标系。原控件编号可直接用于下一次输入；`query`、`detail:"full"` 仍可结合使用。区域外的选中文字不带入结果，区域内也只报告选区状态。缺少文字或达到读取上限时会明确标记；图片/画布未暴露的文字不会被当作 OCR 结果。
+
+若只需局部图片，传 `region`、`include_screenshot:true` 和 `crop_screenshot:true`。例如 `{"window_id":123,"region":{"x":100,"y":105,"width":210,"height":109},"max_image_dimension":400,"include_screenshot":true,"crop_screenshot":true}`。裁剪在缩放后进行，向外取整并限制在窗口内。
+
+- `image_crop` 表示实际裁剪框在完整图片中的位置。`screenshot_width`、`screenshot_height` 是完整图片尺寸。`image_width`、`image_height` 是返回图片的尺寸，`coordinate_space` 为 `window_region_pixels`。
+- 点击、滚动、拖动两端、`target_region` 和 `verify_regions` 都使用返回图片左上角为原点的局部像素，传入同一张图的 `state_id`。无需自行加上偏移。越界、状态过期、显示配置变化时重新观察。
+- 裁剪只影响本次观察的返回图片。工作进程仍保留完整窗口图用于复核。后续动作的回读或失败恢复可返回完整窗口图，按新状态重新选点。
+
+**可选的连续裁剪更新**
+
+反复观察同一区域时，可在上例加 `prefer_dxgi:true`。默认关闭。只有已获桌面授权、窗口处于前台且无遮挡、客户区完全位于未旋转的主屏、裁剪框完全落在客户区等条件满足时才尝试。`screenshot_source:"dxgi_screen"` 表示通过 [DXGI 桌面复制](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) 获取更新范围，再用 GDI 读取窗口客户区像素。`image_update` 的 `full`、`partial`、`unchanged` 描述工作进程处理的客户区变化。只传 `prefer_dxgi` 时，截图成功仍返回整张裁剪图。
+
+能保留并拼图的客户端，可从第二次起同时传 `since_state_id`，值为上次裁剪图对应的 `state_id`。按 `structuredContent.image_delta` 解读响应。
+
+- `base_state_id` 必须与本地缓存对应。`unchanged:true` 时沿用图像，本次没有 PNG。否则把新 PNG 覆盖到旧裁剪图的 `x,y`，覆盖宽高为 `width,height`。
+- 没有 `image_delta` 且截图成功时，用本次完整裁剪图替换缓存。基准失效、窗口或区域变化、空闲约 5 秒、设备不可用、遮挡或补丁节省过小时都可能返回整张裁剪图。遇到 `screenshot_error`、基准不匹配或图片缺失，丢弃缓存并去掉 `since_state_id` 重新观察。
+- 每次都更新到最新的 `state_id`，包括图像未变时。`image_width` 和 `image_height` 对应拼好的图。动作一律使用拼好后整张裁剪图的局部坐标，不能直接用补丁坐标。动作前仍重新检查目标和画面。
 
 同一完整 HTTP/HTTPS 目标的标题、URL、缩略图等链接在精简快照中只保留一个原始编号，优先保留焦点链接或可读标题。不同路径、查询参数、锚点保持区分；`duplicate_links_omitted` 报告合并数量，`detail:"full"` 保留全部别名。区域读取会核对前台控件的命中位置，剔除确认被编辑框/按钮覆盖的文字及重复 URL 别名；保留有名称的主要操作控件。刷新后也不会把已确认在屏幕外的标签重新作为无坐标文字带回来。
 

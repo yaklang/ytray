@@ -64,6 +64,7 @@ namespace YTray.Native
             };
             if (previous.Target.Handle != target.Handle || previous.Target.Pid != target.Pid || previous.Target.Created != target.Created || previous.Target.Owner != target.Owner)
                 throw Changed(Detail("window_identity"));
+            if (!previous.Target.SameDisplay(target)) throw Changed(Detail("display_changed"));
             if (!previous.Target.Bounds.Equals(target.Bounds))
                 throw Changed(BoundsChanged(previous.Target.Bounds, target.Bounds));
             if (previous.Target.Title != target.Title) throw Changed(Detail("window_title"));
@@ -186,11 +187,14 @@ namespace YTray.Native
             return area.Width > 0 && area.Height > 0 ? area : image;
         }
 
-        private static (int Count, Rectangle Bounds) FindChangedPixels(Bitmap before, Bitmap after, Rectangle area, WaitHandle? cancellation)
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int memcmp(IntPtr a, IntPtr b, UIntPtr bytes);
+
+        internal static (int Count, Rectangle Bounds) FindChangedPixels(Bitmap before, Bitmap after, Rectangle area, WaitHandle? cancellation, Point? afterOrigin = null)
         {
             var first = before.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
             try {
-                var second = after.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                var second = after.LockBits(new Rectangle(afterOrigin ?? area.Location, area.Size), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
                 try {
                     var left = new byte[area.Width * 3];
                     var right = new byte[left.Length];
@@ -198,8 +202,11 @@ namespace YTray.Native
                     var minX = area.Width; var minY = area.Height; var maxX = -1; var maxY = -1;
                     for (var row = 0; row < area.Height; row++) {
                         if (row % 64 == 0) ControlCancellation.Check(cancellation);
-                        Marshal.Copy(IntPtr.Add(first.Scan0, row * first.Stride), left, 0, left.Length);
-                        Marshal.Copy(IntPtr.Add(second.Scan0, row * second.Stride), right, 0, right.Length);
+                        var a = first.Scan0 + row * first.Stride;
+                        var b = second.Scan0 + row * second.Stride;
+                        if (memcmp(a, b, (UIntPtr)(uint)left.Length) == 0) continue;
+                        Marshal.Copy(a, left, 0, left.Length);
+                        Marshal.Copy(b, right, 0, right.Length);
                         for (var x = 0; x < area.Width; x++) {
                             var pixel = x * 3;
                             if (left[pixel] == right[pixel] && left[pixel + 1] == right[pixel + 1] && left[pixel + 2] == right[pixel + 2]) continue;

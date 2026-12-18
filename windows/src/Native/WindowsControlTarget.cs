@@ -22,7 +22,11 @@ namespace YTray.Native
         internal string Executable = "";
         internal string Title = "";
         internal Rect Bounds;
+        private IntPtr _monitor;
+        private uint _dpi;
+        internal bool SameDisplay(WindowsControlTarget other) => _monitor == other._monitor && _dpi == other._dpi;
         internal bool IsOwned => Owner != IntPtr.Zero;
+        internal bool IsLayered => (GetWindowLong(Handle, -20) & 0x80000) != 0; // WS_EX_LAYERED
         internal bool IsNonActivating => (GetWindowLong(Handle, -20) & 0x08000000) != 0; // GWL_EXSTYLE, WS_EX_NOACTIVATE
         internal JObject Json() => new JObject { ["target_ref"] = Reference, ["pid"] = Pid, ["window_id"] = Handle.ToInt64().ToString(),
             ["title"] = Title, ["executable"] = Executable, ["bounds"] = new JObject { ["x"] = Bounds.Left, ["y"] = Bounds.Top, ["width"] = Bounds.Right - Bounds.Left, ["height"] = Bounds.Bottom - Bounds.Top } };
@@ -54,12 +58,15 @@ namespace YTray.Native
         {
             if (!IsWindow(handle)) throw new ControlException("TargetChanged", "窗口已关闭，请重新发现目标");
             GetWindowThreadProcessId(handle, out var pid);
-            using var process = Process.GetProcessById((int)pid);
-            var executable = ProcessExecutable(process);
+            if (pid == 0) throw new ControlException("TargetChanged", "窗口已关闭，请重新发现目标");
+            var executable = ProcessExecutable(pid, out var created);
             var bounds = ReadBounds(handle);
             var title = new StringBuilder(1024); GetWindowText(handle, title, title.Capacity);
-            return new WindowsControlTarget { Handle = handle, Owner = SameProcessOwner(handle, pid), Pid = process.Id,
-                Created = process.StartTime.ToUniversalTime().Ticks, Executable = executable, Title = title.ToString(), Bounds = bounds };
+            if (GetWindowThreadProcessId(handle, out var ownerPid) == 0 || ownerPid != pid)
+                throw new ControlException("TargetChanged", "窗口已关闭或切换进程，请重新发现目标");
+            return new WindowsControlTarget { _monitor = MonitorFromWindow(handle, 2), _dpi = GetDpiForWindow(handle),
+                Handle = handle, Owner = SameProcessOwner(handle, pid), Pid = (int)pid,
+                Created = created, Executable = executable, Title = title.ToString(), Bounds = bounds };
         }
 
         internal List<IntPtr> VisibleOwnedHandles()
@@ -117,13 +124,28 @@ namespace YTray.Native
 
         internal static ControlException PopupChanged() =>
             new ControlException("PopupChanged", "关联弹层已关闭或归属已变化，请重新观察主窗口。");
-        internal static string ProcessExecutable(Process process)
+        private static int Session(uint pid)
         {
-            if (process.SessionId != Process.GetCurrentProcess().SessionId) throw new ControlException("DesktopUnavailable", "拒绝跨 Windows 会话控制");
-            var native = OpenProcess(0x1000, false, (uint)process.Id); if (native == IntPtr.Zero) throw new Win32Exception();
+            if (!ProcessIdToSessionId(pid, out var session)) throw new Win32Exception();
+            return session;
+        }
+        internal static string ProcessExecutable(Process process) => ProcessExecutable((uint)process.Id, out _);
+
+        // On .NET Framework a Process lookup and SessionId can each enumerate
+        // the system. Read creation time, path and token from one live handle.
+        private static string ProcessExecutable(uint pid, out long created)
+        {
+            var native = OpenProcess(0x1000, false, pid); if (native == IntPtr.Zero) throw new Win32Exception();
             try {
-                var path = new StringBuilder(32768); var size = path.Capacity;
-                if (!QueryFullProcessImageName(native, 0, path, ref size)) throw new Win32Exception();
+                if (Session(pid) != Session(GetCurrentProcessId())) throw new ControlException("DesktopUnavailable", "拒绝跨 Windows 会话控制");
+                if (!GetProcessTimes(native, out var start, out _, out _, out _)) throw new Win32Exception();
+                created = DateTime.FromFileTimeUtc(start).Ticks;
+                var path = new StringBuilder(512); var size = path.Capacity;
+                if (!QueryFullProcessImageName(native, 0, path, ref size)) {
+                    if (Marshal.GetLastWin32Error() != 122) throw new Win32Exception();
+                    path = new StringBuilder(32768); size = path.Capacity;
+                    if (!QueryFullProcessImageName(native, 0, path, ref size)) throw new Win32Exception();
+                }
                 if (!OpenProcessToken(native, 8, out var token)) throw new Win32Exception();
                 try {
                     using var identity = new WindowsIdentity(token);
@@ -142,7 +164,7 @@ namespace YTray.Native
             var current = Resolve(Handle);
             if (IsOwned && current.Owner != Owner) throw PopupChanged();
             if (current.Pid != Pid || current.Created != Created || !string.Equals(current.Executable, Executable, StringComparison.OrdinalIgnoreCase)
-                || requireGeometry && !current.Bounds.Equals(Bounds)) throw new ControlException("TargetChanged", "窗口身份或几何信息已改变，请重新观察");
+                || requireGeometry && (!current.Bounds.Equals(Bounds) || !current.SameDisplay(this))) throw new ControlException("TargetChanged", "窗口身份或几何信息已改变，请重新观察");
         }
         internal static Rect ReadBounds(IntPtr window)
         {
@@ -153,7 +175,7 @@ namespace YTray.Native
         internal bool IsDisplayed => IsWindowVisible(Handle) && !IsIconic(Handle)
             && (DwmGetWindowAttribute(Handle, 14, out var cloaked, 4) != 0 || cloaked == 0);
         internal bool IsCaptureRestricted => GetWindowDisplayAffinity(Handle, out var affinity) && affinity != 0;
-        internal IntPtr FindOccluder(IntPtr ignoreWindow)
+        internal IntPtr FindOccluder(IntPtr ignoreWindow, int tolerance = 2)
         {
             var bounds = VisibleBounds(Handle);
             var above = GetWindow(Handle, 3); // GW_HWNDPREV: higher in Z order.
@@ -165,14 +187,14 @@ namespace YTray.Native
                 // explicitly omitted by Windows capture. They do not cover the image.
                 if ((GetWindowLong(above, -20) & 0x80020) == 0x80020 && GetWindowDisplayAffinity(above, out var affinity) && affinity == 0x11) continue;
                 var other = VisibleBounds(above);
-                if (Math.Min(bounds.Right, other.Right) - Math.Max(bounds.Left, other.Left) > 2 && Math.Min(bounds.Bottom, other.Bottom) - Math.Max(bounds.Top, other.Top) > 2) return above;
+                if (Math.Min(bounds.Right, other.Right) - Math.Max(bounds.Left, other.Left) > tolerance && Math.Min(bounds.Bottom, other.Bottom) - Math.Max(bounds.Top, other.Top) > tolerance) return above;
             }
             return IntPtr.Zero;
         }
         internal static Rect VisibleBounds(IntPtr window) { if (DwmGetBounds(window, 9, out var bounds, Marshal.SizeOf(typeof(Rect))) == 0) return bounds; GetWindowRect(window, out bounds); return bounds; }
         internal static void RequireDesktop()
         {
-            var session = Process.GetCurrentProcess().SessionId;
+            var session = Session(GetCurrentProcessId());
             if (!WTSQuerySessionInformation(IntPtr.Zero, session, 8, out var state, out var bytes)) throw new ControlException("DesktopUnavailable", "无法检查交互会话");
             try { if (bytes < 4 || Marshal.ReadInt32(state) != 0) throw new ControlException("DesktopUnavailable", "会话已锁定、断开或不可交互"); }
             finally { WTSFreeMemory(state); }
@@ -205,7 +227,12 @@ namespace YTray.Native
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr handle, StringBuilder text, int size);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr handle);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
+        [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr handle, uint flags);
+        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr handle);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr handle, out Rect rect);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentProcessId();
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool ProcessIdToSessionId(uint pid, out int session);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(IntPtr process, out long start, out long exit, out long kernel, out long user);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder path, ref int size);
         [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);

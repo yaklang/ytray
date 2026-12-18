@@ -68,8 +68,9 @@ namespace YTray.Core.SystemControl
             SystemEvents.SessionSwitch += SessionChanged;
             SystemEvents.DisplaySettingsChanged += DisplayChanged;
         }
+        private int _displayRevision;
         private void DisplayChanged(object? sender, EventArgs e) {
-            lock (_sync) { _observations.Clear(); _targets.Clear(); }
+            lock (_sync) { _displayRevision++; _observations.Clear(); _targets.Clear(); }
             if (IsEnabled) { Activity = "显示设置已变化，下次操作会重新观察。"; Changed(); }
         }
         private void SessionChanged(object? sender, SessionSwitchEventArgs e) {
@@ -257,7 +258,8 @@ namespace YTray.Core.SystemControl
         }
         private async Task<JObject> CallLegacyAsync(string name, JObject arguments, string? expectedGeneration = null, bool waitForOperation = false,
             JObject? compact = null, ControlTiming? timing = null, bool textOnlyDesktop = false, CancellationToken cancellation = default, bool inspection = false,
-            WindowCaptureMode capture = WindowCaptureMode.Requested)
+            WindowCaptureMode capture = WindowCaptureMode.Requested, int waitForChangeMs = 0, JObject? viewRegion = null,
+            bool cropScreenshot = false, bool preferDxgi = false, string? sinceState = null)
         {
             RequirePublicGrant();
             ControlCancellation.Check(cancellation);
@@ -316,6 +318,22 @@ namespace YTray.Core.SystemControl
                 if ((string?)arguments["session_id"] is string session && session != _session || (string?)arguments["runtime_generation"] is string gen && gen != generation)
                     throw new ControlException("RuntimeGenerationMismatch", "会话代次不匹配");
                 var action = NativeControlSchema.Actions.Contains(name);
+                // Only controller-generated hints may cross the worker boundary.
+                if (name == "get_window_state" && viewRegion != null) {
+                    arguments = new JObject(arguments) { ["_view_region"] = viewRegion };
+                    if (cropScreenshot) arguments["_crop_screenshot"] = true;
+                    if (cropScreenshot && preferDxgi && _grant!.AllowDesktop) {
+                        arguments["_update_state"] = Guid.NewGuid().ToString("N");
+                        if (sinceState != null && arguments["target_ref"]?.Value<string>() is string key) {
+                            lock (_sync) {
+                                if (_observations.TryGetValue(key, out var previous) && previous.Generation == generation && previous.Id == sinceState)
+                                    arguments["_since_state"] = sinceState;
+                            }
+                        }
+                    }
+                }
+                if (name == "get_window_state" && waitForChangeMs > 0)
+                    arguments = new JObject(arguments) { ["_wait_for_change_ms"] = waitForChangeMs };
                 if (!action) return await ExecuteAsync(name, arguments, generation, timing: timing, textOnlyDesktop: textOnlyDesktop,
                     cancellation: cancellation, inspection: inspection, capture: capture).ConfigureAwait(false);
                 if (_grant!.ReadOnly) throw new ControlException("ScopeDenied", "只读会话不能输入");
@@ -339,6 +357,7 @@ namespace YTray.Core.SystemControl
             WindowCaptureMode capture = WindowCaptureMode.Requested)
         {
             ControlCancellation.Check(cancellation);
+            var displayRevision = Volatile.Read(ref _displayRevision);
             var arguments = (JObject)original.DeepClone(); var action = NativeControlSchema.Actions.Contains(name);
             var desktop = name == "get_desktop_state" || (string?)arguments["target_ref"] == "desktop_primary";
             WindowsControlTarget? target = null;
@@ -394,7 +413,11 @@ namespace YTray.Core.SystemControl
                 if (!desktop && arguments["element_token"] == null && arguments["x"] == null && !centeredScroll && name != "press_key" && name != "type_text") throw new ControlException("InvalidArguments", "窗口动作需要明确元素或截图坐标");
             }
             foreach (var key in new[] { "target_ref", "observation_id", "runtime_generation", "session_id", "request_id", "deadline", "capture_id" }) arguments.Remove(key);
-            if (observation != null && observation.Width > 0) arguments["_image_size"] = new JObject { ["width"] = observation.Width, ["height"] = observation.Height };
+            if (observation != null && observation.Width > 0) {
+                arguments["_image_size"] = new JObject { ["width"] = observation.WindowImageWidth, ["height"] = observation.WindowImageHeight };
+                if (arguments["x"] != null && observation.View["image_crop"] is JObject crop)
+                    ControlRegion.TranslateToWindow(crop, arguments, compact);
+            }
             if (arguments["x"] != null && observation?.View["window_bounds"] is JObject captureBounds) {
                 arguments["_observed_bounds"] = new JObject {
                     ["x"] = captureBounds["x"], ["y"] = captureBounds["y"], ["w"] = captureBounds["width"], ["h"] = captureBounds["height"]
@@ -436,6 +459,8 @@ namespace YTray.Core.SystemControl
             try {
                 ControlCancellation.Check(cancellation);
                 RequireGeneration(generation);
+                if (action && displayRevision != Volatile.Read(ref _displayRevision))
+                    throw new ControlException("StaleObservation", "显示设置已变化，请重新观察");
                 dispatched = action;
                 var operationId = action || capture != WindowCaptureMode.Requested ? timing?.Operation?.Id ?? 0 : 0;
                 var result = await CallNativeAsync(name, arguments, lifetime, timeout, cancellation, operationId).ConfigureAwait(false);
@@ -467,7 +492,7 @@ namespace YTray.Core.SystemControl
                 if (name == "get_window_state" && scopedCapture && target != null && (string?)structured["screenshot_source"] != "window_render"
                     && (structured["screenshot_source"] != null || structured["screenshot_error"] != null) && target.IsObscured(IntPtr.Zero)) {
                     result["content"] = new JArray((result["content"] as JArray ?? new JArray()).Where(c => (string?)c["type"] != "image").Select(c => c.DeepClone()));
-                    foreach (var field in new[] { "screenshot_source", "screenshot_mime_type", "capture_id" }) structured.Remove(field);
+                    foreach (var field in new[] { "screenshot_source", "screenshot_mime_type", "capture_id", "image_crop" }) structured.Remove(field);
                     structured["screenshot_frame_valid"] = false;
                     structured["capture_blocked_by_occlusion"] = true; structured["degraded"] = true;
                     structured["screenshot_error"] = "窗口被遮挡，截图已省略以避免返回覆盖窗口的内容；可继续使用控件信息。";
@@ -475,19 +500,20 @@ namespace YTray.Core.SystemControl
                 structured["session_id"] = _session; structured["runtime_generation"] = generation;
                 if (target != null) structured["target_ref"] = target.Reference;
                 if (!action && !inspection && (name == "get_window_state" || desktop) && result["isError"]?.Value<bool>() != true) {
-                    var fresh = new Observation { Id = Guid.NewGuid().ToString("N"), Generation = generation, Ticks = Stopwatch.GetTimestamp(), Target = target };
+                    var fresh = new Observation { Id = (string?)arguments["_update_state"] ?? Guid.NewGuid().ToString("N"), Generation = generation, Ticks = Stopwatch.GetTimestamp(), Target = target };
                     fresh.View = (JObject)structured.DeepClone();
                     foreach (var element in (structured["elements"] as JArray ?? new JArray()).OfType<JObject>()) if ((string?)element["element_token"] is string token) {
                         fresh.Tokens.Add(token);
                         if (element["frame"] is JObject frame) fresh.Points[token] = new System.Windows.Point((double?)frame["x"] + (double?)frame["w"] / 2 ?? 0, (double?)frame["y"] + (double?)frame["h"] / 2 ?? 0);
                     }
                     var image = (result["content"] as JArray)?.OfType<JObject>().FirstOrDefault(c => (string?)c["type"] == "image");
-                    if (image != null && structured["screenshot_frame_valid"]?.Value<bool>() != false) {
+                    var unchanged = structured["image_delta"]?["unchanged"]?.Value<bool>() == true && visualCaptureId != null;
+                    if ((image != null || unchanged) && structured["screenshot_frame_valid"]?.Value<bool>() != false) {
                         fresh.VisualCaptureId = visualCaptureId;
-                        fresh.Width = structured.Value<int>("screenshot_width");
-                        fresh.Height = structured.Value<int>("screenshot_height");
+                        fresh.Width = (int?)structured["image_crop"]?["width"] ?? structured.Value<int>("screenshot_width");
+                        fresh.Height = (int?)structured["image_crop"]?["height"] ?? structured.Value<int>("screenshot_height");
                         if (fresh.Width <= 0 || fresh.Height <= 0) {
-                            using var stream = new MemoryStream(Convert.FromBase64String((string)image["data"]!));
+                            using var stream = new MemoryStream(Convert.FromBase64String((string)image!["data"]!));
                             using var bitmap = System.Drawing.Image.FromStream(stream);
                             fresh.Width = bitmap.Width; fresh.Height = bitmap.Height;
                         }
@@ -495,11 +521,13 @@ namespace YTray.Core.SystemControl
                     lock (_sync) {
                         ControlCancellation.Check(cancellation);
                         RequireGeneration(generation);
+                        if (displayRevision != _displayRevision)
+                            throw new ControlException("StaleObservation", "读取期间显示设置已变化，请重新观察");
                         _observations[desktop ? "desktop_primary" : target!.Reference] = fresh;
                     }
                     structured["observation_id"] = fresh.Id; structured["capture_id"] = fresh.Id;
                     structured["image_width"] = fresh.Width; structured["image_height"] = fresh.Height;
-                    structured["coordinate_space"] = desktop ? "primary_display_pixels" : "window_capture_pixels";
+                    structured["coordinate_space"] = desktop ? "primary_display_pixels" : structured["image_crop"] != null ? "window_region_pixels" : "window_capture_pixels";
                     structured["observation_ttl_seconds"] = 30; structured["capture_ttl_seconds"] = 10;
                 }
                 if (action) {
@@ -514,7 +542,7 @@ namespace YTray.Core.SystemControl
             } catch (Exception error) {
                 var failure = error as ControlException ?? new ControlException("DriverFailure", "Driver 调用失败", dispatched ? "Unknown" : "NotStarted");
                 if (dispatched && failure.ExecutionState == "NotStarted" && failure.Code != "ViewChanged" && failure.Code != "Cancelled"
-                    && failure.Code != "PopupChanged")
+                    && failure.Code != "PopupChanged" && failure.Code != "UserIntervened")
                     failure = new ControlException(failure.Code, failure.Message, "Unknown", failure.Verification);
                 var result = failure.Result(); ((JObject)result["structuredContent"]!)["request_id"] = original["request_id"];
                 return result;
@@ -586,6 +614,18 @@ namespace YTray.Core.SystemControl
             Trace.Dispose();
             // The saved switch and DPAPI credential survive normal application exit.
         }
-        private sealed class Observation { internal string Id = "", Generation = ""; internal long Ticks; internal WindowsControlTarget? Target; internal int Width, Height; internal string? VisualCaptureId; internal JObject View = new JObject(); internal HashSet<string> Tokens = new HashSet<string>(); internal Dictionary<string, System.Windows.Point> Points = new Dictionary<string, System.Windows.Point>(); }
+        private sealed class Observation
+        {
+            internal string Id = "", Generation = "";
+            internal long Ticks;
+            internal WindowsControlTarget? Target;
+            internal int Width, Height;
+            internal string? VisualCaptureId;
+            internal JObject View = new JObject();
+            internal HashSet<string> Tokens = new HashSet<string>();
+            internal Dictionary<string, System.Windows.Point> Points = new Dictionary<string, System.Windows.Point>();
+            internal int WindowImageWidth => View["image_crop"] == null ? Width : View.Value<int>("screenshot_width");
+            internal int WindowImageHeight => View["image_crop"] == null ? Height : View.Value<int>("screenshot_height");
+        }
     }
 }
