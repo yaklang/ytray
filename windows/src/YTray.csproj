@@ -22,6 +22,11 @@
     <WinSparkleArchitecture Condition="'$(WinSparkleArchitecture)' == ''">x64</WinSparkleArchitecture>
     <YTrayBundledExtensionDirectory Condition="'$(YTrayBundledExtensionDirectory)' == ''">Assets\BundledExtension</YTrayBundledExtensionDirectory>
   </PropertyGroup>
+  <!-- A locally optimized build must not inherit the installed app's storage. -->
+  <PropertyGroup Condition="'$(YTrayProductionBuild)' == 'true' and '$(Configuration)' == 'Release'">
+    <DefineConstants>$(DefineConstants);YTRAY_PRODUCTION</DefineConstants>
+    <OutputPath>bin\Production\$(PlatformTarget)\</OutputPath>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="HandyControl" Version="3.5.1" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />

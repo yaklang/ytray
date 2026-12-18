@@ -100,8 +100,7 @@ namespace YTray.Core
             if (_library != IntPtr.Zero) return;
             var bytes = VerifiedEngineBytes();
             // Extract only an embedded, pinned engine. Remote metadata never selects a DLL.
-            var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "YTray", "UpdateEngine", EngineHash);
+            var directory = Path.Combine(StatePersistence.DefaultApplicationDirectory, "UpdateEngine", EngineHash);
             Directory.CreateDirectory(directory);
             foreach (var license in new[] {
                 (Resource: "WinSparkleLicense", File: "WinSparkle-LICENSE.txt"),

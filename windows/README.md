@@ -227,8 +227,10 @@ windows/
 pwsh -File windows/build.ps1
 # Release:
 pwsh -File windows/build.ps1 -Release
-# 生成单文件 windows/artifacts/amd64/YTray-{版本}-windows-amd64.exe：
+# 生成带插件的本地开发包，输出到 windows/artifacts/dev/amd64/
 pwsh -File windows/build.ps1 -Release -Test -Package
+# 生成使用正式数据目录的安装包及配套 EXE，输出到 windows/artifacts/amd64/
+pwsh -File windows/build.ps1 -Release -Test -Package -Installer
 # 构建 + 测试:
 pwsh -File windows/build.ps1 -Test
 ```
@@ -308,6 +310,10 @@ pwsh -File windows/build.ps1 -Test
 该验证实际点击小组件、向导和确认弹窗，检查直连、自定义启动、历史恢复的插件启用状态、页面脚本注入、内置插件的实例身份绑定及截图。代理测试使用不会向外转发的本地测试服务器，真实返回 HTTP 407 并核对 Chrome 提交的认证信息。还覆盖部分插件加载失败后的取消、重试、历史保留和认证阻断。输出包含明暗弹窗截图和 `extension-api-smoke.txt`。详情见 [接口验证说明](docs/chrome-extension-api-review.md)。
 
 ## 数据位置
+
+直接运行 `dotnet build` 的产物或不带 `-Installer` 的本地构建时，窗口和托盘显示 `YTrayDev`。Debug 和 Release 都使用 `%LOCALAPPDATA%\YTrayDev\`，插件、浏览器用户目录、设置和历史与正式版分开。开发版不迁移旧数据，不自动开启开机启动，不通过正式更新源升级应用。手动开启开机启动使用独立的 `YTrayDev` 启动项。
+
+正式安装包和随包构建的 EXE 使用下列目录。两种构建仍共用桌面单实例锁、MCP 端口和浏览器原生宿主名称。切换测试前，请从托盘退出当前实例。旧测试 EXE 需要从新源码重新构建才能使用隔离目录。
 
 ```text
 %LOCALAPPDATA%\YTray\

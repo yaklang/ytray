@@ -218,13 +218,10 @@ namespace YTray.Core
 
         private static bool IsProductionProcess()
         {
-#if DEBUG
-            return false;
-#else
-            return System.Reflection.Assembly.GetEntryAssembly() == typeof(AppUpdateService).Assembly
+            return !YTrayBuildInfo.IsDevelopment
+                && System.Reflection.Assembly.GetEntryAssembly() == typeof(AppUpdateService).Assembly
                 && !Environment.GetCommandLineArgs().Any(a => a.StartsWith("--capture-", StringComparison.Ordinal)
                     || a.StartsWith("--verify-", StringComparison.Ordinal) || a.StartsWith("--smoke-", StringComparison.Ordinal));
-#endif
         }
 
         internal void Start()

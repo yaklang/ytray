@@ -16,7 +16,7 @@ namespace YTray.Core
     public sealed class WindowsLaunchAtLoginBackend : ILaunchAtLoginBackend
     {
         internal const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        internal const string ValueName = "YTray";
+        internal static string ValueName => YTrayBuildInfo.ApplicationName;
 
         private static string ExecutablePath =>
             Process.GetCurrentProcess().MainModule?.FileName
