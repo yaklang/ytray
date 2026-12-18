@@ -28,6 +28,7 @@ async function collectDocumentContext(input: {
     || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== input.shared.id)) return;
   const MAX_SCANNED_ELEMENTS = 10_000;
   const MAX_NODES = 400;
+  const QUERY_LIMIT = 24;
   const MAX_FORMS = 50;
   const MAX_HEADINGS = 80;
   const MAX_BODY_TEXT = 20 * 1024;
@@ -50,7 +51,7 @@ async function collectDocumentContext(input: {
   const registryKey = Symbol.for('com.yaklang.browser.context.registry.v1');
   const nodes = new Map<string, Element>();
   const summaries = new Map<string, PageNodeSummary>();
-  const fields = new Map<string, (expected?: string) => Element | undefined>();
+  const fields = new Map<string, (expected?: string) => Element | null | undefined>();
   const targets = new Map<string, (candidate: Element) => boolean>();
   const nodeIds = new WeakMap<Element, string>();
   const semanticOccurrences = new Map<string, number>();
@@ -142,10 +143,20 @@ async function collectDocumentContext(input: {
     // A recycled row can keep both the button object and its generic label.
     // Compare a nearby heading, not the entire page or the field's own editable contents.
     const sibling = el.previousElementSibling;
-    const heading = row?.querySelector('[role="rowheader"],th[scope="row"]')
-      ?? row?.querySelector('th,[role="heading"],td,[role="cell"],[role="gridcell"]')
-      ?? ((row || el.parentElement && Element.prototype.matches.call(el.parentElement, 'section,article')) && sibling?.matches('span,strong,h1,h2,h3,h4,h5,h6') ? sibling : null);
-    return heading && !heading.contains(el) && !heading.closest('[contenteditable]') ? trim(heading.textContent) : '';
+    const headingText = (cell: Element | null) => cell && !cell.contains(el) && !cell.closest('[contenteditable]')
+      && cell.closest(rowSelector) === row ? trim(cell.textContent) : '';
+    if (row) {
+      const header = headingText(row.querySelector('[role="rowheader"],th[scope="row"]'));
+      if (header) return header;
+      // Skip selection columns and the target's own cell in recycled grids.
+      const cells = row.querySelectorAll('th,[role="heading"],td,[role="cell"],[role="gridcell"]');
+      for (let i = 0; i < Math.min(8, cells.length); i++) {
+        const text = headingText(cells[i]);
+        if (text) return text;
+      }
+    }
+    return (row || el.parentElement && Element.prototype.matches.call(el.parentElement, 'section,article'))
+      && sibling?.matches('span,strong,h1,h2,h3,h4,h5,h6') ? headingText(sibling) : '';
   };
   const targetContext = (element: Element, row: Element | null) => {
     const group = element.closest('fieldset,[role="group"],[role="radiogroup"],[role="listbox"],[role="tree"]');
@@ -165,7 +176,7 @@ async function collectDocumentContext(input: {
       el.getAttribute('data-testid'), editableText ? '' : name,
       link instanceof HTMLAnchorElement ? [link.href, link.target] : null,
       form && Element.prototype.getAttribute.call(form, 'action'), el.getAttribute('formaction'), row?.id, row?.getAttribute('data-row-key'),
-      row?.getAttribute('data-row-id'), row?.getAttribute('aria-rowindex'), context]);
+      row?.getAttribute('data-row-id'), row?.getAttribute('aria-rowindex'), row?.getAttribute('aria-posinset'), context]);
   };
   const semanticBase = (element: Element, name: string) => {
     const tag = element.tagName.toLowerCase();
@@ -186,7 +197,10 @@ async function collectDocumentContext(input: {
     }
     return `${tag}|${element.getAttribute('role') || ''}|${element.getAttribute('type') || ''}|${trim(href, 180)}|${name}`;
   };
+  let enabledMatches = 0;
+  let disabledMatches = 0;
   let omittedMatches = 0;
+  const omittedLabels = new Set<string>();
   const register = (element: Element, shadowDepth: number) => {
     const existing = nodeIds.get(element);
     if (existing) return summaries.get(existing);
@@ -196,7 +210,7 @@ async function collectDocumentContext(input: {
     }
     const name = accessibleName(element);
     // Keep room for late matches without enlarging the document's action registry.
-    if (input.focus && (input.filter || nodes.size >= MAX_NODES - 24)) {
+    if (input.focus && (input.filter || nodes.size >= MAX_NODES - QUERY_LIMIT)) {
       const label = name || trim(element.getAttribute('name')) || selectorHint(element);
       if (!label.toLowerCase().includes(input.focus)) {
         if (!input.filter) limitsReached.add('interactive_nodes');
@@ -205,15 +219,26 @@ async function collectDocumentContext(input: {
     }
     const style = getComputedStyle(element);
     const visible = element.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-    const unavailable = input.shared ? disabled(element) : Boolean((element as HTMLInputElement).disabled || element.getAttribute('aria-disabled') === 'true');
     const viaLabel = input.shared && !visible && element instanceof HTMLInputElement && element.type === 'file'
       && Array.from(element.labels || []).some((label) =>
         label.getClientRects().length > 0 && getComputedStyle(label).visibility === 'visible');
-    // A long run of hidden or disabled matches must not exhaust the action
-    // registry. Keep space for enabled matches without growing MAX_NODES.
-    if (input.focus && nodes.size >= MAX_NODES - (input.filter ? 24 : 1)
-      && (unavailable || (!visible && !viaLabel))) {
-      if ((visible || viaLabel) && input.filter) omittedMatches++;
+    if (input.filter && !visible && !viaLabel) return undefined;
+    // Query results put enabled matches first. Count the rest through the
+    // scan limit, without building identities or recovery closures for them.
+    const full = input.filter && enabledMatches >= QUERY_LIMIT;
+    const unavailable = !full && (input.shared ? disabled(element)
+      : Boolean((element as HTMLInputElement).disabled || element.getAttribute('aria-disabled') === 'true'));
+    if (input.filter) {
+      if (full || (unavailable && disabledMatches >= QUERY_LIMIT)) {
+        omittedMatches++;
+        omittedLabels.add(name || trim(element.getAttribute('name')) || selectorHint(element));
+        limitsReached.add('interactive_nodes');
+        return undefined;
+      }
+      if (unavailable) disabledMatches++;
+      else enabledMatches++;
+    } else if (input.focus && nodes.size >= MAX_NODES - 1 && (unavailable || (!visible && !viaLabel))) {
+      // Keep one slot for a late enabled match during wait_for.
       limitsReached.add('interactive_nodes');
       return undefined;
     }
@@ -279,6 +304,9 @@ async function collectDocumentContext(input: {
       if (document.querySelectorAll(selector).length === 1) {
         fields.set(nodeId, (expected = value) => {
           const candidates = document.querySelectorAll(selector);
+          // Only an empty slot may still be mounting. Ambiguous or changed
+          // candidates fail immediately, even if the value happens to match.
+          if (!candidates.length) return null;
           const next = candidates[0];
           if (candidates.length !== 1 || !(next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement)
             || next.tagName !== element.tagName || next.parentElement !== parentElement || next.form !== form
@@ -720,11 +748,11 @@ async function collectDocumentContext(input: {
     const repeated = new Set<string>();
     for (const node of ordered) {
       const name = label(node);
-      if (labels.has(name)) repeated.add(name);
+      if (labels.has(name) || omittedLabels.has(name)) repeated.add(name);
       labels.add(name);
     }
     const hints = new Map(declarations.map(({ first, name }) => [first, { name, api, mode: 'dom_only' }]));
-    const nodes = ordered.slice(0, filter ? 24 : 160).map((node) => ({
+    const nodes = ordered.slice(0, filter ? QUERY_LIMIT : 160).map((node) => ({
       ...(hints.has(node.nodeId) ? { webmcp: hints.get(node.nodeId) } : {}),
       node_id: node.nodeId,
       tag: node.tag,
@@ -1180,13 +1208,13 @@ async function operateRegisteredNode(input: {
     captureId?: string;
     nodes?: Map<string, Element>;
     summaries?: Map<string, PageNodeSummary>;
-    fields?: Map<string, (expected?: string) => Element | undefined>;
+    fields?: Map<string, (expected?: string) => Element | null | undefined>;
     targets: Map<string, (candidate: Element) => boolean>;
     disabled: (element: Element) => boolean;
     readOnly: (element: Element) => boolean;
     editorText: (element: HTMLElement) => string;
     matchesValue: (element: Element, expected: string) => boolean;
-    recovered?: Set<string>;
+    recovered?: Map<string, Element>;
   } | undefined;
   if (input.operation === 'scrollPage') {
     window.scrollBy({ top: input.deltaY, behavior: 'instant' });
@@ -1197,19 +1225,22 @@ async function operateRegisteredNode(input: {
   if (!registry || registry.captureId !== input.captureId) {
     return { ok: false as const, code: 'stale_node', message: '上下文快照已经失效，请重新采集页面上下文' };
   }
-  const original = registry.nodes?.get(input.nodeId);
+  // A confirmed replacement can serve another explicit replace request.
+  // Clicks, appends and native input keep the original observation target.
+  const replace = input.operation === 'setValue' && !input.inputOptions?.native
+    && (!input.inputOptions?.mode || input.inputOptions.mode === 'replace');
+  const prior = replace ? registry.recovered?.get(input.nodeId) : undefined;
+  const original = prior ?? registry.nodes?.get(input.nodeId);
+  const readback = input.inputPhase === 'readback' && input.expectedValue !== undefined;
+  let replacement: Element | null | undefined;
   if (shared && original && !original.isConnected && input.operation === 'setValue'
-    && ((!input.inputPhase && !input.inputOptions?.native && (!input.inputOptions?.mode || input.inputOptions.mode === 'replace'))
-      || (input.inputPhase === 'readback' && input.expectedValue !== undefined))) {
-    // A remount after input is read-only. Never dispatch the edit again.
-    const replacement = registry.fields?.get(input.nodeId)?.(input.expectedValue);
-    if (replacement) {
-      registry.nodes?.set(input.nodeId, replacement);
-      registry.fields?.delete(input.nodeId);
-      (registry.recovered ??= new Set()).add(input.nodeId);
+    && (readback || (replace && !input.inputPhase && !prior))) {
+    replacement = registry.fields?.get(input.nodeId)?.(input.expectedValue);
+    if (replacement === null && readback) {
+      return { ok: false as const, code: 'stale_node', message: '输入框尚未重新出现，请核对网页', pendingRemount: true };
     }
   }
-  const element = registry.nodes?.get(input.nodeId);
+  const element = replacement ?? original;
   const summary = registry.summaries?.get(input.nodeId);
   if (!element || !summary || !element.isConnected) {
     return { ok: false as const, code: 'stale_node', message: '页面元素已被替换或移除，请重新采集页面上下文' };
@@ -1217,6 +1248,7 @@ async function operateRegisteredNode(input: {
   const currentTarget = () => !shared || (isSharedDocument() && registry === Reflect.get(globalThis, registryKey)
     && registry.targets.get(input.nodeId)?.(element));
   if (!currentTarget()) return { ok: false as const, code: 'stale_node', message: '目标控件已变化，请重新观察' };
+  if (replacement) (registry.recovered ??= new Map()).set(input.nodeId, replacement);
   const safeAttributes = new Set(['id', 'name', 'type', 'role', 'href', 'action', 'method', 'placeholder', 'autocomplete', 'disabled', 'required', 'checked', 'aria-label', 'aria-labelledby', 'aria-disabled', 'aria-required']);
   const attributes: Record<string, string> = {};
   for (const attribute of Array.from(element.attributes).slice(0, 80)) {
@@ -1469,6 +1501,10 @@ async function operateRegisteredNode(input: {
     }
     if (shared && input.feedback) element.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
     element.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value }));
+    // An input handler may recycle the live row before the change event.
+    if (shared && element.isConnected && !currentTarget()) {
+      return { ok: false as const, code: 'action_unconfirmed', message: '输入后目标已变化，请核对结果，不要重复输入' };
+    }
     element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
     if (input.inputOptions) return { ok: true as const, node, expectedValue: value, feedbackVisible };
     showFeedback(element, '输入');
@@ -1696,7 +1732,10 @@ export async function checkSharedFields(target: BrowserTarget, shared: SharedDoc
       if (location.href !== doc.url || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== doc.id
         || registry?.captureId !== capture) return [];
       return checks.filter(({ nodeId, expected }) => {
-        const element = registry.nodes.get(nodeId);
+        const original = registry.recovered?.get(nodeId) ?? registry.nodes.get(nodeId);
+        // A later edit can remount an already checked sibling. Verify the
+        // original fingerprint and the expected value without rebinding it.
+        const element = original?.isConnected ? original : registry.fields.get(nodeId)?.(expected);
         return element && registry.targets.get(nodeId)?.(element) && registry.matchesValue(element, expected);
       }).map(({ nodeId }) => nodeId);
     },
@@ -1717,7 +1756,7 @@ export async function actOnSharedPage(
   const input = 'captureId' in action ? action : { ...action, captureId: '', nodeId: '' };
   const feedback = ('captureId' in action || observing) && await trackActionFeedback(target, 'ISOLATED', observing).catch(() => false);
   const operate = async (inputPhase?: 'prepare' | 'commit' | 'readback', expectedValue?: string) => {
-    const [injection] = await browser.scripting.executeScript({
+    const inject = () => browser.scripting.executeScript({
       target: scriptingTarget(target),
       world: 'ISOLATED',
       func: operateRegisteredNode,
@@ -1725,6 +1764,15 @@ export async function actOnSharedPage(
     }).catch(() => {
       throw new ExtensionError('action_unconfirmed', '页面操作结果未确认，请重新观察再决定是否继续');
     });
+    let [injection] = await inject();
+    // Only poll the read-only phase. Never send another input event.
+    if (inputPhase === 'readback') {
+      for (const delay of [80, 160]) {
+        if (!injection?.result?.pendingRemount) break;
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        [injection] = await inject();
+      }
+    }
     const result = injection?.result;
     if (!result?.ok) throw new ExtensionError(result?.code || 'target_unavailable', result?.message || '页面操作状态未知，请先重新观察');
     return result;

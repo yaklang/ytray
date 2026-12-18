@@ -295,6 +295,56 @@ try {
   });
   await set('Body', 'Line one\nLine two', 'input_rejected');
   await secondTab.locator('#dynamic').evaluate((el) => el.remove());
+
+  // Make the slot empty for exactly one readback without relying on the
+  // background tab's timer resolution. The next read must not edit it again.
+  await secondTab.evaluate(() => {
+    const container = document.createElement('div');
+    const input = document.createElement('input');
+    input.id = 'pending-remount';
+    input.setAttribute('aria-label', 'Pending remount');
+    container.oninput = () => {
+      container.dataset.edits = String(Number(container.dataset.edits || 0) + 1);
+      const slot = document.createElement('template');
+      slot.id = 'pending-slot';
+      slot.content.append(input.cloneNode());
+      input.replaceWith(slot);
+    };
+    container.append(input);
+    document.body.append(container);
+  });
+  const pending = await longRead({ query: 'Pending remount' });
+  await worker.evaluate(() => {
+    const execute = chrome.scripting.executeScript;
+    globalThis.browserUseFixture.execute = execute;
+    chrome.scripting.executeScript = async (injection, ...args) => {
+      const results = await execute.call(chrome.scripting, injection, ...args);
+      if (results[0]?.result?.pendingRemount) {
+        await execute.call(chrome.scripting, {
+          target: injection.target, world: 'ISOLATED',
+          func: () => {
+            const slot = document.querySelector('#pending-slot');
+            slot.replaceWith(slot.content);
+          },
+        });
+      }
+      return results;
+    };
+  });
+  try {
+    const receipt = await call(second.page_id, 'type', {
+      capture_id: pending.capture_id, node_id: pending.nodes[0].node_id, text: 'kept',
+    });
+    assert(receipt.value_checked && receipt.recovered);
+    assert.equal(await secondTab.locator('#pending-remount').inputValue(), 'kept');
+    assert.equal(await secondTab.locator('#pending-remount').evaluate((el) => el.parentElement.dataset.edits), '1');
+  } finally {
+    await worker.evaluate(() => {
+      chrome.scripting.executeScript = globalThis.browserUseFixture.execute;
+      delete globalThis.browserUseFixture.execute;
+    });
+  }
+  await secondTab.locator('#pending-remount').evaluate((el) => el.parentElement.remove());
   await verifyLiveTargets(secondTab, second.page_id, call);
   const timeout = await call(second.page_id, 'observe', { capture_id: randomUUID(), wait_for: 'Never created' });
   assert.equal(timeout.wait_status, 'timeout');

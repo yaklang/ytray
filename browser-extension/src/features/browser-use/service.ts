@@ -506,11 +506,14 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new ExtensionError('invalid_arguments', '工具参数必须为对象');
     const actionId = page.workflow && page.managed && isWorkflowReference(params.action_id) ? params.action_id : undefined;
     let result;
-    const frame = await browser.webNavigation.getFrame({ tabId: page.tabId, frameId: 0 });
+    const [frame, { policy }] = await Promise.all([
+      browser.webNavigation.getFrame({ tabId: page.tabId, frameId: 0 }),
+      getEnterprisePolicy(),
+    ]);
     if (frame?.documentId !== document.target.documentId || frame.url !== document.url) {
       throw new ExtensionError('stale_document', '网页已更新，请重新观察');
     }
-    assertBrowserAccessPolicy((await getEnterprisePolicy()).policy, { origin: new URL(document.url).origin });
+    assertBrowserAccessPolicy(policy, { origin: new URL(document.url).origin });
     const mutation = method === 'fill' || method === 'set_files' || method === 'file_chunk' || method === 'click' || method === 'type' || method === 'scroll';
     if (mutation) {
       const { handoff } = await getState();

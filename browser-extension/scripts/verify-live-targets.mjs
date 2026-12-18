@@ -70,6 +70,58 @@ export async function verifyLiveTargets(page, id, call) {
   assert.equal(await region.locator('input').first().getAttribute('data-events'), '1');
   assert(!/alpha|beta/.test(JSON.stringify(batch)));
 
+  // A dependent field can be remounted by both the previous edit and
+  // its own handler. A later edit can also remount earlier fields.
+  await region.evaluate((section) => {
+    section.innerHTML = '<form><input id="chain1" aria-label="A1"><input id="chain2" aria-label="A2">' +
+      '<input id="chain3" aria-label="A3"></form>';
+    const form = section.querySelector('form');
+    form.oninput = (event) => {
+      form.dataset.events = (form.dataset.events || '') + event.target.id;
+      for (const field of form.querySelectorAll('input')) field.replaceWith(field.cloneNode());
+    };
+  });
+  const chain = await observe();
+  const edits = ['A1', 'A2', 'A3'].map((label) => ({ node_id: node(chain, label).node_id, text: 'new-' + label }));
+  const applied = await call(id, 'fill', {
+    action_id: randomUUID().replaceAll('-', ''), capture_id: chain.capture_id, fields: edits,
+  });
+  assert.equal(applied.status, 'applied');
+  assert.deepEqual(applied.checked_nodes, edits.map((field) => field.node_id));
+  assert.equal(await region.locator('form').getAttribute('data-events'), 'chain1chain2chain3');
+  assert.deepEqual(await region.locator('input').evaluateAll((fields) => fields.map((field) => field.value)),
+    edits.map((field) => field.text));
+  assert(!JSON.stringify(applied).includes('new-'));
+  await action(chain, 'A2', 'stale_node');
+
+  // Even a matching value in a new row must not confirm the original field.
+  await region.evaluate((section) => {
+    section.innerHTML = '<div role="row" data-row-key="one"><input id="row-input" aria-label="Note"></div>' +
+      '<input aria-label="Other">';
+    const [note, other] = section.querySelectorAll('input');
+    other.oninput = () => {
+      note.parentElement.dataset.rowKey = 'two';
+      note.replaceWith(note.cloneNode());
+    };
+  });
+  const switched = await observe();
+  const update = await call(id, 'fill', {
+    action_id: randomUUID().replaceAll('-', ''), capture_id: switched.capture_id,
+    fields: ['Note', 'Other'].map((label) => ({ node_id: node(switched, label).node_id, text: label })),
+  });
+  assert.equal(update.status, 'partial');
+  assert.deepEqual(update.unconfirmed_nodes, [node(switched, 'Note').node_id]);
+  assert.equal(update.automatic_replay_allowed, false);
+
+  await region.evaluate((section) => {
+    section.innerHTML = '<div role="row" data-row-key="one"><input aria-label="Moving"></div>';
+    const field = section.querySelector('input');
+    field.oninput = () => { field.parentElement.dataset.rowKey = 'two'; };
+    field.onchange = () => { field.dataset.changed = 'wrong row'; };
+  });
+  await action(await observe(), 'Moving', 'action_unconfirmed', 'once');
+  assert.equal(await region.locator('input').getAttribute('data-changed'), null);
+
   await region.evaluate((section) => {
     section.innerHTML = '<div role="group" aria-disabled="true"><button>Locked button</button>' +
       '<input aria-label="Locked input"></div><input readonly aria-label="Read only">' +
@@ -118,7 +170,8 @@ export async function verifyLiveTargets(page, id, call) {
 
   // Reusing the button object in a virtual grid must not transfer the action.
   await region.evaluate(section => {
-    section.innerHTML = '<div role="grid"><div role="row" aria-label="Record"><div role="gridcell">Alpha</div>' +
+    section.innerHTML = '<div role="grid"><div role="row" aria-label="Record">' +
+      '<div role="gridcell"><input type="checkbox"></div><div role="gridcell" id="row-name">Alpha</div>' +
       '<div role="gridcell"><button>Review row</button></div></div>' +
       '<div role="row"><div role="gridcell">Beta</div><div role="gridcell"><button>Review row</button></div></div></div>' +
       '<span id="group-label">Group B</span><div role="group" aria-labelledby="group-label"><button>Review row</button></div>';
@@ -126,7 +179,7 @@ export async function verifyLiveTargets(page, id, call) {
   });
   const grid = await observe({ query: 'Review row' });
   assert.deepEqual(grid.nodes.map(n => n.context), ['Record · Alpha', 'Beta', 'Group B']);
-  await region.locator('[role=gridcell]').first().evaluate(el => { el.textContent = 'Gamma'; });
+  await region.locator('#row-name').evaluate(el => { el.textContent = 'Gamma'; });
   await action(grid, 'Review row', 'stale_node');
   assert.equal(await region.getAttribute('data-reviewed'), null);
   const latest = await observe({ query: 'Review row' });
@@ -147,6 +200,16 @@ export async function verifyLiveTargets(page, id, call) {
   assert.equal(late.wait_status, 'ready');
   assert(!node(late, 'Late choice').disabled);
   await action(late, 'Late choice');
+
+  await region.evaluate((section) => {
+    section.innerHTML = '<button hidden>Bulk</button>'.repeat(410) +
+      '<button disabled>Bulk</button>'.repeat(420) +
+      '<button>Bulk</button>'.repeat(410) + '<button>Bulk last</button>';
+  });
+  const dense = await observe({ query: 'Bulk' });
+  assert.equal(dense.matched_controls, 831);
+  assert(dense.truncated && dense.nodes.length === 24 && dense.nodes.every((entry) => !entry.disabled));
+  assert.equal((await observe({ query: 'Bulk last' })).nodes.length, 1);
 
   // A declaration is a hint, never a permission to invoke or submit.
   await region.evaluate(section => {
