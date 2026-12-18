@@ -1,0 +1,24 @@
+[
+  {
+    "tag": "v0.3.5",
+    "version": "0.3.5",
+    "extension": "0.2.22",
+    "sha256": {
+      "darwin-amd64.dmg": "fc97e84d4b1f0f2ee24a4f63c95ad0c126917e5db70764eb0fd2c3b1647554dc",
+      "darwin-arm64.dmg": "bade26404dce647babc2c1e2824324caa822fb962c779ba0b923bd126b481e8c",
+      "windows-386-setup.exe": "f3233ba87ed96a8f2066dfc3070121d989bcf91d7f2dd1a903542db80a3556a5",
+      "windows-amd64-setup.exe": "a8541721e860ff2ea04c4e291bdd2f19aa25793086d088e600af7612354bfc9e"
+    }
+  },
+  {
+    "tag": "preview-0.3.6-pre.1",
+    "version": "0.3.6-pre.1",
+    "extension": "0.2.26",
+    "sha256": {
+      "darwin-amd64.dmg": "87bea387c77bcd981b7cedf81bf444938b402a0ee43566d9cc456db0f1327359",
+      "darwin-arm64.dmg": "48153318b4ccc44a2f5eaab739cb3f0a3e98a326047ba86fc48033246878ff39",
+      "windows-386-setup.exe": "364d6bafc307570b8b2775edddb72b65d099e5c9e9c39689e266fa9b3601de67",
+      "windows-amd64-setup.exe": "65578f1e99d83c0cbd868c259be473fab8afd17cfe0cb92c83cf130ab441a2ab"
+    }
+  }
+]
