@@ -231,6 +231,26 @@ try {
   const missing = await longRead({ query: 'not on this page' });
   assert.equal(missing.text, '');
   assert.deepEqual(missing.nodes, []);
+  // Late, hidden and nested matches share a query. Re-read after a DOM edit.
+  await secondTab.evaluate(() => {
+    const section = document.createElement('section');
+    section.id = 'sparse';
+    section.innerHTML = '<ul>' + '<li>Line<button>Inspect</button></li>'.repeat(1200) +
+      '<li><label>Lookup   終点 <input></label></li></ul>' +
+      '<div hidden><button>Lookup hidden</button></div><button disabled>Lookup disabled</button>' +
+      '<span id="label">Lookup label</span><button role="button" aria-labelledby="label"></button>';
+    const host = document.createElement('div');
+    host.attachShadow({ mode: 'open' }).innerHTML = '<button>Lookup shadow</button>';
+    section.prepend(host);
+    document.body.append(section);
+  });
+  const sparse = await longRead({ query: 'lookup' });
+  assert.equal(sparse.matched_controls, 4);
+  assert.deepEqual(sparse.nodes.map(n => n.label), ['Lookup shadow', 'Lookup 終点', 'Lookup label', 'Lookup disabled']);
+  await secondTab.evaluate(() => {
+    document.querySelector('#sparse').remove();
+  });
+  assert.equal((await longRead({ query: 'lookup' })).matched_controls, 0);
   // Simulate a lost isolated grant between two reads of the same document.
   const revoked = await worker.evaluate(async (tabId) => {
     const [injection] = await chrome.scripting.executeScript({
@@ -338,6 +358,44 @@ try {
     assert(receipt.value_checked && receipt.recovered);
     assert.equal(await secondTab.locator('#pending-remount').inputValue(), 'kept');
     assert.equal(await secondTab.locator('#pending-remount').evaluate((el) => el.parentElement.dataset.edits), '1');
+
+    // The first edit unmounts the next input. The second unmounts the first
+    // during final verification. A changed or duplicate successor must stop.
+    for (const variant of ['same', 'renamed', 'duplicate', 'cleared', 'handoff']) {
+      await secondTab.evaluate((variant) => {
+        const form = document.createElement('form');
+        form.id = 'dependent';
+        form.innerHTML = '<input id="dep1" aria-label="Dependent one"><input id="dep2" aria-label="Dependent two">';
+        form.dataset.events = '';
+        form.oninput = ({ target }) => {
+          form.dataset.events += target.id;
+          const other = form.querySelector(target.id === 'dep1' ? '#dep2' : '#dep1');
+          const slot = document.createElement('template');
+          slot.id = 'pending-slot';
+          const next = other.cloneNode();
+          slot.content.append(next);
+          if (variant === 'handoff') slot.content.append(document.createTextNode('请拖动滑块完成拼图'));
+          if (variant === 'renamed') next.name = 'unrelated';
+          if (variant === 'duplicate') slot.content.append(next.cloneNode());
+          if (variant === 'cleared' && target.id === 'dep2') next.value = '';
+          other.replaceWith(slot);
+        };
+        document.body.append(form);
+      }, variant);
+      const view = await longRead({ query: 'Dependent' });
+      const fields = view.nodes.map((node) => ({ node_id: node.node_id, text: node.label }));
+      const batch = await call(second.page_id, 'fill', {
+        action_id: randomUUID().replaceAll('-', ''), capture_id: view.capture_id, fields,
+      });
+      assert.equal(batch.status, variant === 'same' ? 'applied' : 'partial', variant);
+      if (variant === 'same') assert.deepEqual(batch.checked_nodes, fields.map((f) => f.node_id));
+      else assert.equal(batch.automatic_replay_allowed, false);
+      if (variant === 'handoff') assert.equal(batch.verification_required, 'slider');
+      if (variant === 'cleared') assert.deepEqual(batch.unconfirmed_nodes, [fields[0].node_id]);
+      const form = secondTab.locator('#dependent');
+      assert.equal(await form.getAttribute('data-events'), ['same', 'cleared'].includes(variant) ? 'dep1dep2' : 'dep1');
+      await form.evaluate((el) => el.remove());
+    }
   } finally {
     await worker.evaluate(() => {
       chrome.scripting.executeScript = globalThis.browserUseFixture.execute;

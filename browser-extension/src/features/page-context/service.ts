@@ -39,6 +39,10 @@ async function collectDocumentContext(input: {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const trim = (value: string | null | undefined, max = 240) => (value || '').replace(/\s+/g, ' ').trim().slice(0, max);
   const truncateUtf8 = (value: string, maxBytes: number) => {
+    // Avoid allocating a byte array per short ASCII fragment in long lists.
+    if (value.length <= maxBytes && !/[^\x00-\x7f]/.test(value)) {
+      return { value, byteLength: value.length, truncated: false };
+    }
     const bytes = encoder.encode(value);
     if (bytes.byteLength <= maxBytes) return { value, byteLength: bytes.byteLength, truncated: false };
     let end = maxBytes;
@@ -90,7 +94,9 @@ async function collectDocumentContext(input: {
     // request it if neither higher-priority naming source supplied a label.
     const aria = element.getAttribute('aria-label');
     if (aria || labelledText) return trim(aria || labelledText);
-    const labels = 'labels' in element
+    // Without an id only a wrapping label can name the control. Avoid
+    // enumerating the live HTML labels collection for every plain button.
+    const labels = 'labels' in element && (element.id || element.closest('label'))
       ? Array.from((element as HTMLInputElement).labels || []).map((label) => {
         if (!label.contains(element)) return label.textContent || '';
         // A wrapping label contributes its prose, not the field's options or current value.
@@ -155,8 +161,21 @@ async function collectDocumentContext(input: {
         if (text) return text;
       }
     }
-    return (row || el.parentElement && Element.prototype.matches.call(el.parentElement, 'section,article'))
-      && sibling?.matches('span,strong,h1,h2,h3,h4,h5,h6') ? headingText(sibling) : '';
+    if ((row || el.parentElement && Element.prototype.matches.call(el.parentElement, 'section,article'))
+      && sibling?.matches('span,strong,h1,h2,h3,h4,h5,h6')) {
+      const text = headingText(sibling);
+      if (text) return text;
+    }
+    // Virtual lists can recycle a button and only change a bare text node.
+    if (row && row !== el && !row.closest('[contenteditable]')) {
+      let child = row.firstChild;
+      for (let i = 0; child && i < 8; i++, child = child.nextSibling) {
+        if (child.nodeType !== Node.TEXT_NODE) continue;
+        const text = trim(child.nodeValue);
+        if (text) return text;
+      }
+    }
+    return '';
   };
   const targetContext = (element: Element, row: Element | null) => {
     const group = element.closest('fieldset,[role="group"],[role="radiogroup"],[role="listbox"],[role="tree"]');
@@ -337,13 +356,28 @@ async function collectDocumentContext(input: {
     return summary;
   };
 
-  let interactiveSelector = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]';
-  if (input.shared) interactiveSelector += ',[role="combobox"],[role="listbox"],[role="option"],[role="treeitem"],[role="menuitem"],[role="switch"],[role="textbox"],[role="slider"],[role="spinbutton"],[role="searchbox"]';
+  // Avoid matching the full selector list on every element. Use prototype
+  // accessors because named controls can shadow methods on their form.
+  const nativeControls = new Set(['button', 'input', 'select', 'textarea', 'summary']);
+  const roles = new Set(['button', 'link', 'checkbox', 'radio', 'tab']);
+  if (input.shared) {
+    for (const role of ['combobox', 'listbox', 'option', 'treeitem', 'menuitem', 'switch', 'textbox',
+      'slider', 'spinbutton', 'searchbox']) roles.add(role);
+  }
+  const isControl = (element: Element) => {
+    if (nativeControls.has(element.localName)) return true;
+    const { getAttribute, hasAttribute } = Element.prototype;
+    if (element.localName === 'a' && hasAttribute.call(element, 'href')) return true;
+    const role = getAttribute.call(element, 'role');
+    if (role && roles.has(role)) return true;
+    return hasAttribute.call(element, 'contenteditable')
+      && Element.prototype.matches.call(element, '[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]');
+  };
   let selected: PageNodeSummary | undefined;
   if (input.shared && input.selectionId) {
     const selections = Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.selections')) as Map<string, Element> | undefined;
     const element = selections?.get(input.selectionId);
-    if (element?.isConnected && element.ownerDocument === document && element.matches(interactiveSelector) && !element.closest('[inert]')) {
+    if (element?.isConnected && element.ownerDocument === document && isControl(element) && !element.closest('[inert]')) {
       let shadowDepth = 0;
       for (let root = element.getRootNode(); root instanceof ShadowRoot; root = root.host.getRootNode()) shadowDepth++;
       selected = register(element, shadowDepth);
@@ -395,7 +429,7 @@ async function collectDocumentContext(input: {
         && Element.prototype.matches.call(element, 'form[toolname][tooldescription]:not([toolautosubmit])')) {
         annotated.push(element);
       }
-      if (input.options.includeDom !== false && Element.prototype.matches.call(element, interactiveSelector)) {
+      if (isControl(element)) {
         const summary = register(element, shadowDepth);
         if (summary) {
           if (summary !== selected) interactive.push(summary);
@@ -408,7 +442,7 @@ async function collectDocumentContext(input: {
           if (/\b(account|profile|dashboard)\b|账户|账号|个人中心/i.test(label)) hasAccountControl = true;
         }
       }
-      if (input.options.includeDom !== false && /^H[1-6]$/.test(element.tagName) && headings.length < MAX_HEADINGS) {
+      if (!input.shared && /^H[1-6]$/.test(element.tagName) && headings.length < MAX_HEADINGS) {
         headings.push({ level: Number(element.tagName.slice(1)), text: trim(element.textContent, 500) });
       }
       if (!input.shared && input.options.includeDom !== false && element instanceof HTMLFormElement && forms.length < MAX_FORMS) {
@@ -1236,7 +1270,7 @@ async function operateRegisteredNode(input: {
   if (shared && original && !original.isConnected && input.operation === 'setValue'
     && (readback || (replace && !input.inputPhase && !prior))) {
     replacement = registry.fields?.get(input.nodeId)?.(input.expectedValue);
-    if (replacement === null && readback) {
+    if (replacement === null) {
       return { ok: false as const, code: 'stale_node', message: '输入框尚未重新出现，请核对网页', pendingRemount: true };
     }
   }
@@ -1719,28 +1753,40 @@ export async function observeSharedPage(target: BrowserTarget, shared: SharedDoc
   return view;
 }
 
-// Check the whole batch in one read-only pass over the same isolated registry.
-// Only node ids leave the page. No re-focus, setters, or retries on a mismatch.
+const remountDelays = [80, 160];
+
+// Always recheck the entire batch together. Only absent, previously unique
+// fields may still be mounting. A wrong value or ambiguous target is final.
 export async function checkSharedFields(target: BrowserTarget, shared: SharedDocument, captureId: string,
   fields: Array<{ nodeId: string; expected: string }>) {
-  const [read] = await browser.scripting.executeScript({
+  const read = () => browser.scripting.executeScript({
     target: scriptingTarget(target),
     world: 'ISOLATED',
     args: [shared, captureId, fields],
     func: (doc: SharedDocument, capture: string, checks: typeof fields) => {
       const registry = Reflect.get(globalThis, Symbol.for('com.yaklang.browser.context.registry.v1'));
       if (location.href !== doc.url || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== doc.id
-        || registry?.captureId !== capture) return [];
-      return checks.filter(({ nodeId, expected }) => {
+        || registry?.captureId !== capture) return;
+      const confirmed: string[] = [];
+      let missing = 0;
+      for (const { nodeId, expected } of checks) {
         const original = registry.recovered?.get(nodeId) ?? registry.nodes.get(nodeId);
-        // A later edit can remount an already checked sibling. Verify the
-        // original fingerprint and the expected value without rebinding it.
         const element = original?.isConnected ? original : registry.fields.get(nodeId)?.(expected);
-        return element && registry.targets.get(nodeId)?.(element) && registry.matchesValue(element, expected);
-      }).map(({ nodeId }) => nodeId);
+        if (element === null) missing++;
+        else if (element && registry.targets.get(nodeId)?.(element) && registry.matchesValue(element, expected)) {
+          confirmed.push(nodeId);
+        }
+      }
+      return { confirmed, pendingRemount: missing > 0 && confirmed.length + missing === checks.length };
     },
   });
-  return read?.result ?? [];
+  let [check] = await read();
+  for (const delay of remountDelays) {
+    if (!check?.result?.pendingRemount) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    [check] = await read();
+  }
+  return check?.result?.confirmed ?? [];
 }
 
 export async function actOnSharedPage(
@@ -1751,7 +1797,7 @@ export async function actOnSharedPage(
     | { operation: 'scrollPage'; deltaY: number },
   observing = false,
   actionId?: string,
-  hooks?: { beforeClick?: () => Promise<void>; onChecked?: (expected: string) => void },
+  hooks?: { beforeDispatch?: () => Promise<void>; onChecked?: (expected: string) => void },
 ) {
   const input = 'captureId' in action ? action : { ...action, captureId: '', nodeId: '' };
   const feedback = ('captureId' in action || observing) && await trackActionFeedback(target, 'ISOLATED', observing).catch(() => false);
@@ -1765,11 +1811,13 @@ export async function actOnSharedPage(
       throw new ExtensionError('action_unconfirmed', '页面操作结果未确认，请重新观察再决定是否继续');
     });
     let [injection] = await inject();
-    // Only poll the read-only phase. Never send another input event.
-    if (inputPhase === 'readback') {
-      for (const delay of [80, 160]) {
+    // An empty slot is reported before dispatch or during read-only checks.
+    // A dependent field must pass the batch guards again before its first edit.
+    if (inputPhase === 'readback' || (!inputPhase && action.operation === 'setValue' && hooks?.beforeDispatch)) {
+      for (const delay of remountDelays) {
         if (!injection?.result?.pendingRemount) break;
         await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        if (!inputPhase) await hooks?.beforeDispatch?.();
         [injection] = await inject();
       }
     }
@@ -1782,7 +1830,7 @@ export async function actOnSharedPage(
   let delay = 40;
   while (true) {
     try {
-      await hooks?.beforeClick?.();
+      await hooks?.beforeDispatch?.();
       result = await operate();
       break;
     } catch (error) {

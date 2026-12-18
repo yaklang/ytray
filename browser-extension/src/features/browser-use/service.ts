@@ -714,27 +714,33 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       evidenceId = actionId;
       await startActionEvidence(page, document, target, actionId, true);
       const checked: Array<{ nodeId: string; expected: string }> = [];
+      const captureId = params.capture_id;
+      const checkNextField = async () => {
+        const { handoff } = await getState();
+        if (handoff?.state === 'waiting_for_user' && handoff.target.tabId === page.tabId) {
+          throw new ExtensionError('agent_paused', '已暂停填写');
+        }
+        if (await hasSliderVerification(document)) {
+          throw new ExtensionError('verification_required', '请先完成验证');
+        }
+        await capturedDocument(page, document, captureId);
+      };
       for (const field of fields) {
         try {
-          if (checked.length) {
-            const { handoff } = await getState();
-            if (handoff?.state === 'waiting_for_user' && handoff.target.tabId === page.tabId) {
-              throw new ExtensionError('agent_paused', '已暂停填写');
-            }
-            if (await hasSliderVerification(document)) {
-              result = { status: 'partial', verification_required: 'slider' };
-              break;
-            }
-          }
-          await capturedDocument(page, document, params.capture_id);
+          if (!checked.length) await capturedDocument(page, document, captureId);
           const action = await actOnSharedPage(target.target, target, {
-            captureId: params.capture_id, nodeId: field.node_id, operation: 'setValue',
+            captureId, nodeId: field.node_id, operation: 'setValue',
             value: field.text, inputOptions: { mode: 'replace' },
-          }, observing, undefined, { onChecked: (expected) => checked.push({ nodeId: field.node_id, expected }) });
+          }, observing, undefined, {
+            beforeDispatch: checked.length ? checkNextField : undefined,
+            onChecked: (expected) => checked.push({ nodeId: field.node_id, expected }),
+          });
           if (!('value_checked' in action && action.value_checked)) throw new ExtensionError('action_unconfirmed', '字段未确认');
         } catch (error) {
           // A rejected readback may still have changed the DOM. Never restart the batch.
-          result = { status: 'partial', stopped_at: field.node_id, reason: errorCode(error) };
+          result = errorCode(error) === 'verification_required'
+            ? { status: 'partial', verification_required: 'slider' }
+            : { status: 'partial', stopped_at: field.node_id, reason: errorCode(error) };
           break;
         }
       }
@@ -768,7 +774,7 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
             mode: params.mode === 'append' ? 'append' as const : params.mode === 'insert' ? 'insert' as const : 'replace' as const,
           },
         } : {}),
-      }, observing, target.target.frameId === 0 ? actionId : undefined, { beforeClick });
+      }, observing, target.target.frameId === 0 ? actionId : undefined, { beforeDispatch: beforeClick });
       if (receiptId && dispatchedAt !== undefined) markActionDispatched(receiptId, dispatchedAt);
       result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl, actionId) } : action;
       if (guarded && method === 'click' && !backgroundUrl && !page.navigating && page.document === document) {

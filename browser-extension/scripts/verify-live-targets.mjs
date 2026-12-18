@@ -51,6 +51,16 @@ export async function verifyLiveTargets(page, id, call) {
   await action(list, 'Select row', 'stale_node');
 
   await region.evaluate((section) => {
+    section.innerHTML = '<ul><li>First record<button>Review record</button></li>' +
+      '<li>Second record<button>Review record</button></li></ul>';
+  });
+  const records = await observe({ query: 'Review record' });
+  assert.deepEqual(records.nodes.map(n => n.context), ['First record', 'Second record']);
+  await region.locator('li').first().evaluate(el => { el.firstChild.data = 'Third record'; });
+  await action(records, 'Review record', 'stale_node');
+  await action(await observe(), 'Review record');
+
+  await region.evaluate((section) => {
     section.innerHTML = '<input aria-label="First"><input aria-label="Second">';
     const [first, second] = section.querySelectorAll('input');
     first.oninput = () => { first.dataset.events = String(Number(first.dataset.events || 0) + 1); };
