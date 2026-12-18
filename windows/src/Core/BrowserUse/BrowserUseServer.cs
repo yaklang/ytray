@@ -335,7 +335,7 @@ namespace YTray.Core.BrowserUse
                     }
                     try { result = await CallToolAsync(parameters, client, AskFiles, cancellation, waitSignal?.Task).ConfigureAwait(false); }
                     finally { if (waitSignal != null) client.Waits.TryRemove(key, out _); }
-                    if (result["structuredContent"]?["observation"] is JObject inline)
+                    if (result["structuredContent"] is JObject content && content["observation"] is JObject inline)
                         client.Project(inline, "full", null);
                     if (streaming)
                     {
@@ -558,7 +558,8 @@ namespace YTray.Core.BrowserUse
                 using var availability = _workflow.Enter(session.WorkflowScope);
                 var detail = (string?)arguments["detail"] ?? "full";
                 var since = (string?)arguments["since_capture"];
-                arguments.Remove("detail");
+                // An older extension may ignore the hint. Project still enforces the requested detail.
+                if (detail != "summary") arguments.Remove("detail");
                 arguments.Remove("since_capture");
                 if (method == "observe") arguments["document_scope"] = true;
                 var result = method == "focus"
@@ -569,7 +570,9 @@ namespace YTray.Core.BrowserUse
                 {
                     var scope = arguments["query"] != null ? "query:" + arguments["query"]
                         : arguments["wait_for"] != null ? "wait:" + arguments["wait_for"] : "";
-                    client.Project(result, detail, since, scope);
+                    var standalone = result["verification_required"] == null && result["code"] == null && result["action_id"] == null;
+                    client.Project(result, detail, since, scope, takeOwnership: standalone);
+                    if (standalone) return BrowserUseTools.Result(result, serializeObservation: true);
                 }
                 return PageResult(session, result);
             }

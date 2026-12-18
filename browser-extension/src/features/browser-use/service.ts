@@ -515,12 +515,20 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
     }
     assertBrowserAccessPolicy(policy, { origin: new URL(document.url).origin });
     const mutation = method === 'fill' || method === 'set_files' || method === 'file_chunk' || method === 'click' || method === 'type' || method === 'scroll';
-    if (mutation) {
+    const checkHandoff = async () => {
       const { handoff } = await getState();
       if (handoff?.state === 'waiting_for_user' && handoff.target.tabId === page.tabId) {
         throw new ExtensionError('agent_paused', 'Agent 正在等待用户完成接管步骤');
       }
-    }
+    };
+    if (mutation) await checkHandoff();
+    const recheck = async () => {
+      await checkHandoff();
+      if ((method === 'fill' || page.verificationHandoff) && await hasSliderVerification(document)) {
+        throw new ExtensionError('verification_required', '请先完成验证');
+      }
+      await capturedDocument(page, document, params.capture_id as string);
+    };
     requireCurrentPage(page, document);
     const verify = method === 'check_verification';
     const guarded = page.verificationHandoff && (verify || mutation || method === 'observe' || method === 'observe_selection');
@@ -616,11 +624,17 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
           throw new ExtensionError('invalid_arguments', '请提供一个控件名称或可见文字，最多 160 个字符');
         }
         const text = typeof search === 'string' ? search.trim().toLowerCase() : undefined;
+        const summary = method === 'observe' && params.detail === 'summary';
         const read = () => observeSharedPage(target.target, target, capture.id, {
+          // Waiting still needs enabled/disabled matches until the final read.
+          summary: summary && params.wait_for === undefined,
           selectionId: method === 'observe_selection' ? params.selection_id as string : undefined,
           focus: text, filter: params.query !== undefined,
         });
-        let observation = await read();
+        // A wait may span navigations in child frames. List those only at
+        // completion. Immediate reads can collect both parts concurrently.
+        const listFrames = page.frameCapture && frameId === 0 ? () => listSharedFrames(document) : undefined;
+        let [observation, frameList] = await Promise.all([read(), params.wait_for === undefined ? listFrames?.() : undefined]);
         let waitStatus: 'ready' | 'timeout' | undefined;
         if (text && params.wait_for !== undefined) {
           const deadline = performance.now() + 3_000;
@@ -660,16 +674,17 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
             capture.fillable.add(node.node_id);
           }
         }
-        const frames = page.frameCapture && frameId === 0 ? (await listSharedFrames(document)).slice(0, 24).map((frame) => ({
+        if (waitStatus) frameList = await listFrames?.();
+        const frames = frameList?.slice(0, 24).map((frame) => ({
           frame_id: frame.frameId, parent_frame_id: frame.parentFrameId, url: frame.url.slice(0, 8_192),
-        })) : undefined;
+        }));
         requireCurrentPage(page, document);
         if (page.capture !== capture) throw new ExtensionError('stale_document', '嵌入页面已更新，请重新观察');
         result = {
           ...observation,
           ...(params.document_scope === true ? { document_scope: target.target.documentId } : {}),
           ...(page.frameCapture ? { frame_id: frameId } : {}),
-          ...(frames ? { frames } : {}),
+          ...(summary ? { nodes: [] } : frames ? { frames } : {}),
           ...(waitStatus ? { wait_status: waitStatus } : {}),
         };
       } catch (error) {
@@ -715,24 +730,15 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       await startActionEvidence(page, document, target, actionId, true);
       const checked: Array<{ nodeId: string; expected: string }> = [];
       const captureId = params.capture_id;
-      const checkNextField = async () => {
-        const { handoff } = await getState();
-        if (handoff?.state === 'waiting_for_user' && handoff.target.tabId === page.tabId) {
-          throw new ExtensionError('agent_paused', '已暂停填写');
-        }
-        if (await hasSliderVerification(document)) {
-          throw new ExtensionError('verification_required', '请先完成验证');
-        }
-        await capturedDocument(page, document, captureId);
-      };
       for (const field of fields) {
         try {
-          if (!checked.length) await capturedDocument(page, document, captureId);
+          if (checked.length) await recheck();
+          else await capturedDocument(page, document, captureId);
           const action = await actOnSharedPage(target.target, target, {
             captureId, nodeId: field.node_id, operation: 'setValue',
             value: field.text, inputOptions: { mode: 'replace' },
           }, observing, undefined, {
-            beforeDispatch: checked.length ? checkNextField : undefined,
+            recheck,
             onChecked: (expected) => checked.push({ nodeId: field.node_id, expected }),
           });
           if (!('value_checked' in action && action.value_checked)) throw new ExtensionError('action_unconfirmed', '字段未确认');
@@ -774,7 +780,7 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
             mode: params.mode === 'append' ? 'append' as const : params.mode === 'insert' ? 'insert' as const : 'replace' as const,
           },
         } : {}),
-      }, observing, target.target.frameId === 0 ? actionId : undefined, { beforeDispatch: beforeClick });
+      }, observing, target.target.frameId === 0 ? actionId : undefined, { beforeClick, recheck });
       if (receiptId && dispatchedAt !== undefined) markActionDispatched(receiptId, dispatchedAt);
       result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl, actionId) } : action;
       if (guarded && method === 'click' && !backgroundUrl && !page.navigating && page.document === document) {
@@ -792,7 +798,11 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
   } catch (error) {
     const code = errorCode(error);
     if (evidenceId && code !== 'action_unconfirmed') discardActionEvidence(evidenceId);
-    response = { type: 'response', id, error: { code, message: error instanceof Error ? error.message : String(error) } };
+    // A challenge may appear while a control is unavailable. Report the same
+    // handoff as the initial guard, before any click or text is dispatched.
+    response = code === 'verification_required'
+      ? { type: 'response', id, result: { verification_required: 'slider' } }
+      : { type: 'response', id, error: { code, message: error instanceof Error ? error.message : String(error) } };
   }
   if (page.port === port) {
     try { port.postMessage(response); }

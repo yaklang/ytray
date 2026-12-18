@@ -20,7 +20,7 @@ namespace YTray.Core.BrowserUse
         // A baseline is only a returned view, never a grant to use its old references.
         private readonly List<(JObject View, string Scope, string? Document)> _views = new();
 
-        internal void Project(JObject view, string detail, string? since, string scope = "")
+        internal void Project(JObject view, string detail, string? since, string scope = "", bool takeOwnership = false)
         {
             var document = view["document_scope"]?.Value<string>();
             view.Remove("document_scope");
@@ -43,8 +43,12 @@ namespace YTray.Core.BrowserUse
                     }
                 }
                 else if (detail == "interactive") view.Remove("text");
-                if (detail == "interactive" || detail == "summary") scope = detail;
-                _views.Insert(0, (new JObject(view), scope, document));
+                // Partial projections cannot serve as a full baseline. A standalone
+                // full observation is detached and serialized once by the caller.
+                // Patches mutate the reply below, so preserve their unmodified view.
+                if (detail == "interactive" || detail == "summary") return;
+                var snapshot = takeOwnership && detail == "full" ? view : new JObject(view);
+                _views.Insert(0, (snapshot, scope, document));
                 if (_views.Count > 4) _views.RemoveAt(4);
                 if (detail != "changes" && detail != "delta") return;
                 var previous = baseline.View;

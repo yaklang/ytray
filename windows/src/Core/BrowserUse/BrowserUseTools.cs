@@ -103,7 +103,7 @@ namespace YTray.Core.BrowserUse
         internal static readonly JArray Definitions = new JArray(
             DefineOpen(),
             Define("observe", "Read the target document and list available same-origin frames. Use frame_id to observe a listed frame. Operations use the frame of the latest capture_id.", Observe, true, "page_id"),
-            Define("fill", "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and single select by unique label. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.", new JObject(Page)
+            Define("fill", "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and select by unique label. For multiple=true replace all choices with one label per line. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.", new JObject(Page)
             {
                 ["capture_id"] = Node["capture_id"]!.DeepClone(),
                 ["fields"] = new JObject
@@ -116,7 +116,7 @@ namespace YTray.Core.BrowserUse
                     },
                 },
             }, false, "page_id", "capture_id", "fields"),
-            Define("type", "Enter text in one field. Prefer browser_fill for multiple fields. For select use a unique enabled option label. For contenteditable use plain text with newlines. For a range slider, pass an exact numeric text within range.min/max and step. Check range_value after the change. Read back the input result before using it. Returns an action_id.", Type, false, "page_id", "capture_id", "node_id", "text"),
+            Define("type", "Enter text in one field. Prefer browser_fill for multiple fields. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For contenteditable use plain text with newlines. For a range slider, pass an exact numeric text within range.min/max and step. Check range_value after the change. Read back the input result before using it. Returns an action_id.", Type, false, "page_id", "capture_id", "node_id", "text"),
             Define("click", "Click once. Use wait_for to wait for a visible change. When a link opens a tab, observation.page_id and text describe that tab. Check the returned observation before any extra read. Never replay an uncertain write.", Click, false, "page_id", "capture_id", "node_id"),
             Define("list_runtimes", "List browsers installed or configured in YTray. Use a runtime ID to start a new browser instance.", new JObject(), true),
             Define("list_environments", "List saved browser environments for opening a new browser instance.", new JObject(), true),
@@ -416,7 +416,7 @@ namespace YTray.Core.BrowserUse
             return result;
         }
 
-        internal static JObject Result(JObject value, bool failed = false)
+        internal static JObject Result(JObject value, bool failed = false, bool serializeObservation = false)
         {
             if (value["action_id"] != null)
             {
@@ -431,7 +431,8 @@ namespace YTray.Core.BrowserUse
             return new JObject
             {
                 ["content"] = new JArray(new JObject { ["type"] = "text", ["text"] = text }),
-                ["structuredContent"] = value,
+                // Only reuse JSON generated here. Never insert page text or failure messages as raw JSON.
+                ["structuredContent"] = serializeObservation && !failed ? (JToken)new JRaw(text) : value,
                 ["isError"] = failed,
             };
         }

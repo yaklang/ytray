@@ -359,14 +359,14 @@ final class YTrayMCPRouter {
                                  "description": "Wait up to 3 seconds for visible text or an enabled control label. Returns wait_status ready or timeout and a fresh capture."]], required: ["page_id"])),
             tool(name: "browser_click", description: "Click once. Use wait_for to wait for a visible change. When a link opens a tab, observation.page_id and text describe that tab. Check the returned observation before any extra read. Never replay an uncertain write.",
                  schema: actionSchema(properties: node, required: nodeFields), readOnly: false),
-            tool(name: "browser_fill", description: "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and single select by unique label. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.",
+            tool(name: "browser_fill", description: "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and select by unique label. For multiple=true replace all choices with one label per line. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.",
                  schema: actionSchema(properties: [
                     "page_id": string, "capture_id": string,
                     "fields": ["type": "array", "minItems": 2, "maxItems": 4,
                                "items": objectSchema(properties: ["node_id": string, "text": ["type": "string", "maxLength": 8000]],
                                                      required: ["node_id", "text"])],
                  ], required: ["page_id", "capture_id", "fields"]), readOnly: false),
-            tool(name: "browser_type", description: "Prefer browser_fill for multiple fields. Replace or insert text. Append subsequent chunks at the end of long text. For select use a unique enabled option label. For contenteditable use plain text with newlines. For a range slider pass an exact numeric text and check range_value.",
+            tool(name: "browser_type", description: "Prefer browser_fill for multiple fields. Replace or insert text. Append subsequent chunks at the end of long text. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For contenteditable use plain text with newlines. For a range slider pass an exact numeric text and check range_value.",
                  schema: actionSchema(properties: [
                     "page_id": string, "capture_id": string, "node_id": string, "text": ["type": "string", "maxLength": 8000],
                     "mode": ["type": "string", "enum": ["replace", "insert", "append"]], "input_method": ["type": "string", "enum": ["native"]],

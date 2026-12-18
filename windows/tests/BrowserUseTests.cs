@@ -70,6 +70,41 @@ namespace YTray.Tests
         }
 
         [TestMethod]
+        public void SerializedObservationKeepsAnIndependentFullBaseline()
+        {
+            var client = new BrowserUseClient();
+            JObject View(string capture) => new JObject
+            {
+                ["page_id"] = "p1", ["capture_id"] = capture, ["document_scope"] = "doc",
+                ["text"] = "一行\n\"quote\" 📝", ["nodes"] = new JArray(new JObject { ["label"] = "\"},\"injected\":true" }),
+            };
+            var full = View("a");
+            client.Project(full, "full", null, takeOwnership: true);
+            var result = BrowserUseTools.Result(full, serializeObservation: true);
+            Assert.IsNull(full.Parent);
+            var wire = JObject.Parse(result.ToString(Formatting.None));
+            Assert.IsTrue(JToken.DeepEquals(full, wire["structuredContent"]));
+            Assert.IsTrue(JToken.DeepEquals(full, JObject.Parse((string)wire["content"]![0]!["text"]!)));
+            Assert.IsNull(full["document_scope"]);
+
+            foreach (var detail in new[] { "delta", "changes" })
+            {
+                var next = View("b");
+                client.Project(next, detail, detail == "delta" ? "a" : "b", takeOwnership: true);
+                Assert.IsNull(next["nodes"]);
+                Assert.AreEqual(2, next["unchanged"]!.Count());
+            }
+            foreach (var detail in new[] { "summary", "interactive" })
+            {
+                client.Project(View("c"), detail, null, takeOwnership: true);
+                var next = View("d");
+                client.Project(next, "delta", "c", takeOwnership: true);
+                Assert.IsTrue(next.Value<bool>("baseline_reset"));
+                Assert.IsNotNull(next["nodes"]);
+            }
+        }
+
+        [TestMethod]
         public void DeltaPreservesOrderAndRejectsIncompatibleBaselines()
         {
             var client = new BrowserUseClient();

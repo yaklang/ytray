@@ -361,6 +361,17 @@ try {
     globalThis.browserUseFixture.execute = execute;
     chrome.scripting.executeScript = async (injection, ...args) => {
       const results = await execute.call(chrome.scripting, injection, ...args);
+      if (results[0]?.result?.code === 'node_not_actionable') {
+        await execute.call(chrome.scripting, {
+          target: injection.target, world: 'ISOLATED',
+          func: () => {
+            const field = document.querySelector('#pending-retry');
+            if (!field) return;
+            field.disabled = false;
+            field.after(document.createTextNode('请拖动滑块完成拼图'));
+          },
+        });
+      }
       if (results[0]?.result?.pendingRemount) {
         await execute.call(chrome.scripting, {
           target: injection.target, world: 'ISOLATED',
@@ -418,6 +429,21 @@ try {
       assert.equal(await form.getAttribute('data-events'), ['same', 'cleared'].includes(variant) ? 'dep1dep2' : 'dep1');
       await form.evaluate((el) => el.remove());
     }
+
+    // A challenge arriving between attempts must hand off without writing.
+    await secondTab.evaluate(() => {
+      const slot = document.createElement('div');
+      slot.innerHTML = '<input disabled id="pending-retry" aria-label="Blocked edit">';
+      document.body.append(slot);
+    });
+    const blocked = await longRead({ query: 'Blocked edit' });
+    const paused = await call(second.page_id, 'type', {
+      capture_id: blocked.capture_id, node_id: blocked.nodes[0].node_id, text: 'never',
+    });
+    assert.equal(paused.verification_required, 'slider');
+    const field = secondTab.locator('#pending-retry');
+    assert.equal(await field.inputValue(), '');
+    await field.evaluate(el => el.parentElement.remove());
   } finally {
     await worker.evaluate(() => {
       chrome.scripting.executeScript = globalThis.browserUseFixture.execute;

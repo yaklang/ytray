@@ -264,6 +264,79 @@ export async function verifyLiveTargets(page, id, call) {
   assert.deepEqual(await declared(), [['available', 'Usable'], ['shadow', 'In shadow']]);
   assert(!(await observe({ query: 'Usable' })).nodes.some(n => n.webmcp));
 
+  // A hidden list can scroll before its scroll handler has repainted the row.
+  await region.evaluate((section) => {
+    section.innerHTML = '<div style="height:60px;overflow:auto"><div style="height:1000px">' +
+      '<div role="listitem" style="position:sticky;top:0">Old<button>Inspect row</button>' +
+      '<input aria-label="Edit row"></div></div></div>';
+    section.querySelector('button').onclick = () => { section.dataset.inspected = 'yes'; };
+  });
+  const rowView = await observe();
+  const summary = await observe({ detail: 'summary' });
+  assert.deepEqual(summary.nodes, []);
+  assert(!summary.frames);
+  assert.equal(summary.truncated, rowView.truncated);
+  assert.equal(summary.text, rowView.text);
+  const pendingRow = await observe();
+  await region.evaluate(section => { section.firstElementChild.scrollTop = 300; });
+  await action(pendingRow, 'Inspect row', 'stale_node');
+  await action(pendingRow, 'Edit row', 'stale_node', 'wrong');
+  assert.equal(await region.getAttribute('data-inspected'), null);
+  assert.equal(await region.locator('input').inputValue(), '');
+  await region.locator('[role=listitem]').evaluate(el => { el.firstChild.data = 'New record'; });
+  await action(await observe({ wait_for: 'New record' }), 'Inspect row');
+  assert.equal(await region.getAttribute('data-inspected'), 'yes');
+
+  await region.evaluate((section) => {
+    section.innerHTML = '<form><select id="tones" multiple aria-label="Tones">' +
+      '<option value="a">Red</option><option selected>Blue</option><option value="c">Cyan</option>' +
+      '<option disabled>Black</option><option hidden>White</option><option>Grey</option><option>Grey</option>' +
+      '<option value="x">Light</option><option value="x">Dark</option></select>' +
+      '<div contenteditable id="caption" aria-label="Caption">Draft</div><input aria-label="Reset"></form>';
+    const form = section.querySelector('form');
+    form.dataset.sequence = '';
+    form.oninput = ({ target }) => {
+      form.dataset.sequence += target.id + ',';
+      if (target.tagName === 'INPUT') {
+        // The first selected option and select.value survive this change.
+        form.querySelector('select').options[2].selected = false;
+        return;
+      }
+      const next = target.cloneNode(true);
+      if (target.options) Array.from(next.options).forEach((o, i) => { o.selected = target.options[i].selected; });
+      target.replaceWith(next);
+    };
+  });
+  const choicesView = await observe();
+  assert(node(choicesView, 'Tones').multiple);
+  for (const text of ['Red\nBlack', 'White', 'Red\n', 'Red\nMissing']) {
+    await action(choicesView, 'Tones', 'option_unavailable', text);
+  }
+  for (const text of ['Grey', 'Red\nRed', 'Light']) await action(choicesView, 'Tones', 'ambiguous_option', text);
+  const tones = region.locator('#tones');
+  const chosen = () => tones.evaluate(el => Array.from(el.selectedOptions, o => o.label));
+  await tones.evaluate(el => el.addEventListener('beforeinput', () => { el.options[2].disabled = true; }, { once: true }));
+  await action(choicesView, 'Tones', 'input_rejected', 'Red\nCyan');
+  assert.deepEqual(await chosen(), ['Blue']);
+  await tones.evaluate(el => { el.options[2].disabled = false; });
+  const appliedChoices = await action(choicesView, 'Tones', undefined, 'Cyan\r\nRed');
+  assert(appliedChoices.recovered && appliedChoices.value_checked);
+  assert.deepEqual(await chosen(), ['Red', 'Cyan']);
+  await action(choicesView, 'Tones', 'stale_node', 'Blue');
+  const caption = await action(choicesView, 'Caption', undefined, '重建后的正文');
+  assert(caption.recovered && caption.value_checked);
+  await action(choicesView, 'Caption', 'stale_node', 'never');
+  const again = await observe();
+  const partial = await call(id, 'fill', {
+    action_id: randomUUID().replaceAll('-', ''), capture_id: again.capture_id,
+    fields: [{ node_id: node(again, 'Tones').node_id, text: 'Red\nCyan' },
+      { node_id: node(again, 'Reset').node_id, text: 'reset' }],
+  });
+  assert.equal(partial.status, 'partial');
+  assert.deepEqual(partial.unconfirmed_nodes, [node(again, 'Tones').node_id]);
+  assert.equal(partial.automatic_replay_allowed, false);
+  assert.equal(await region.locator('form').getAttribute('data-sequence'), 'tones,caption,tones,,');
+
   // CSSOM changes emit no DOM mutations. A background tab must still make progress.
   await region.evaluate(section => {
     section.innerHTML = '<style>#live-targets button{display:none}</style><button>Style ready</button>';

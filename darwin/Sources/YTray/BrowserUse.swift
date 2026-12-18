@@ -454,6 +454,7 @@ final class BrowserUse {
                 throw MCPToolError.invalidArguments("请使用有效的 detail")
             }
             input["document_scope"] = true
+            if detail == "summary" { input["detail"] = detail }
             let scope = (input["query"] as? String).map { "query:" + $0 }
                 ?? (input["wait_for"] as? String).map { "wait:" + $0 } ?? ""
             do {

@@ -21,7 +21,7 @@ interface SharedDocument {
 
 async function collectDocumentContext(input: {
   options: PageContextOptions; captureId: string; shared?: SharedDocument;
-  selectionId?: string; focus?: string; filter?: boolean; watch?: boolean;
+  selectionId?: string; focus?: string; filter?: boolean; watch?: boolean; summary?: boolean;
 }) {
   if (input.shared && (location.href !== input.shared.url
     || (window !== window.top && globalThis.origin !== new URL(input.shared.url).origin)
@@ -144,9 +144,15 @@ async function collectDocumentContext(input: {
     }
     return editor.innerText;
   };
+  const selectionKey = (options: HTMLOptionElement[]) => JSON.stringify(
+    options.map((option) => [option.value, option.label]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+  );
   const matchesValue = (element: Element, expected: string) => {
     if (element.getAttribute('aria-invalid') === 'true') return false;
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) {
+    if (element instanceof HTMLSelectElement) {
+      return element.validity.valid && selectionKey(Array.from(element.selectedOptions)) === expected;
+    }
+    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
       return element.validity.valid && element.value === expected;
     }
     const normalize = (text: string) => text.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ');
@@ -199,7 +205,8 @@ async function collectDocumentContext(input: {
       && !el.hasAttribute('aria-label') && !el.hasAttribute('aria-labelledby');
     const link = el.closest('a[href]');
     const form = (el as HTMLInputElement).form;
-    return JSON.stringify([el.id, el.getAttribute('name'), el.getAttribute('role'), el.getAttribute('type'),
+    return JSON.stringify([el.tagName, el.getAttribute('contenteditable'), el.hasAttribute('multiple'),
+      el.id, el.getAttribute('name'), el.getAttribute('role'), el.getAttribute('type'),
       el.getAttribute('data-testid'), editableText ? '' : name,
       link instanceof HTMLAnchorElement ? [link.href, link.target] : null,
       form && Element.prototype.getAttribute.call(form, 'action'), el.getAttribute('formaction'), row?.id, row?.getAttribute('data-row-key'),
@@ -223,6 +230,21 @@ async function collectDocumentContext(input: {
       }
     }
     return `${tag}|${element.getAttribute('role') || ''}|${element.getAttribute('type') || ''}|${trim(href, 180)}|${name}`;
+  };
+  // A background tab may move the viewport long before its virtual rows render.
+  // Share sampled positions across sibling rows and check only before dispatch.
+  const origins = new WeakMap<Element, [number, number]>();
+  const scrollParent = (el: Element) => el.assignedSlot ?? el.parentElement
+    ?? (el.parentNode instanceof ShadowRoot ? el.parentNode.host : null);
+  const rowMoved = (el: Element) => {
+    const seen = new Set<Element>();
+    for (let parent = el.closest(rowSelector); parent; parent = scrollParent(parent)) {
+      const origin = origins.get(parent);
+      // Named form controls may shadow properties used for ancestry.
+      if (!origin || seen.has(parent) || parent.scrollLeft !== origin[0] || parent.scrollTop !== origin[1]) return true;
+      seen.add(parent);
+    }
+    return false;
   };
   let enabledMatches = 0;
   let disabledMatches = 0;
@@ -305,6 +327,7 @@ async function collectDocumentContext(input: {
       } : {}),
       ...(input.shared && element instanceof HTMLElement && element.isContentEditable ? { editable: true } : {}),
       ...(input.shared && element instanceof HTMLSelectElement && visible ? {
+        ...(element.multiple ? { multiple: true } : {}),
         options: Array.from(element.options).filter((option) => !option.closest('[hidden]')).slice(0, 16).map((option) => ({
           label: trim(option.label, 100),
           ...(option.matches(':disabled') ? { disabled: true } : {}),
@@ -321,23 +344,26 @@ async function collectDocumentContext(input: {
       ...(element.getAttribute('autocomplete') ? { autocomplete: trim(element.getAttribute('autocomplete')) } : {}),
       shadowDepth,
     };
-    // Keep identity inside the isolated world. Never rebind a click, a file
-    // input, a selected element, a shadow tree or a control in a different form.
+    // Only plain fields with an unchanged initial value can be rebound before
+    // writing. Named editors and selects can recover solely for readback.
+    const replaceable = element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement
+      && ['text', 'search', 'email', 'url', 'tel', 'number', 'range'].includes(element.type));
     if (input.shared && !input.selectionId && !shadowDepth && element.id && element.id.length <= 128
-      && (element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement
-        && ['text', 'search', 'email', 'url', 'tel', 'number', 'range'].includes(element.type)))) {
-      const { id, parentElement, form, type, name: fieldName, value } = element;
+      && (replaceable || element instanceof HTMLSelectElement
+        || (summary.editable && name && element.matches('[aria-label],[aria-labelledby]')))) {
+      const { id, parentElement } = element;
+      const initial = replaceable ? element.value : undefined;
       const selector = '#' + CSS.escape(id);
       if (document.querySelectorAll(selector).length === 1) {
-        fields.set(nodeId, (expected = value) => {
+        fields.set(nodeId, (expected) => {
+          if (!replaceable && expected === undefined) return;
           const candidates = document.querySelectorAll(selector);
-          // Only an empty slot may still be mounting. Ambiguous or changed
-          // candidates fail immediately, even if the value happens to match.
+          // Only an empty slot may still be mounting. The caller checks the
+          // original target identity (including form, row and accessible name).
           if (!candidates.length) return null;
           const next = candidates[0];
-          if (candidates.length !== 1 || !(next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement)
-            || next.tagName !== element.tagName || next.parentElement !== parentElement || next.form !== form
-            || next.type !== type || next.name !== fieldName || accessibleName(next) !== name || next.value !== expected) return;
+          if (candidates.length !== 1 || next.parentElement !== parentElement || next.tagName !== element.tagName) return;
+          if (expected === undefined ? (next as HTMLInputElement).value !== initial : !matchesValue(next, expected)) return;
           return next;
         });
       }
@@ -345,6 +371,9 @@ async function collectDocumentContext(input: {
     if (input.shared) {
       const form = control.form;
       const row = element.closest(rowSelector);
+      for (let parent = row; parent && !origins.has(parent); parent = scrollParent(parent)) {
+        origins.set(parent, [parent.scrollLeft, parent.scrollTop]);
+      }
       const context = targetContext(element, row);
       const original = identity(element, name, row, context);
       if (context) summary.context = trim(context, 100);
@@ -656,6 +685,7 @@ async function collectDocumentContext(input: {
       if (cryptoCandidates.length >= 100) break;
     }
   }
+  const watchTargets = new Set<Element>();
   const collectBodyText = () => {
     if (input.options.includeDom === false || !document.body) return { value: '', truncated: false };
     const parts: string[] = [];
@@ -672,6 +702,9 @@ async function collectDocumentContext(input: {
         // A hidden text node can contain a large markup payload ahead of the readable page content.
         if (input.shared && (parent.checkVisibility?.({ visibilityProperty: true }) === false
           || /^\s*<(?:style|script)\b/i.test(raw))) {
+          if (input.watch && input.focus && raw.slice(0, MAX_BODY_TEXT).toLowerCase().includes(input.focus)) {
+            watchTargets.add(parent);
+          }
           current = walker.nextNode();
           continue;
         }
@@ -718,7 +751,10 @@ async function collectDocumentContext(input: {
     for (const summary of interactive) {
       const name = summary.accessibleName || summary.text || summary.placeholder || summary.name || summary.selectorHint;
       if (!name.toLowerCase().includes(focus)) continue;
-      let node = nodes.get(summary.nodeId);
+      watchTargets.add(nodes.get(summary.nodeId)!);
+    }
+    for (const match of watchTargets) {
+      let node: Element | undefined = match;
       while (node && !related.has(node)) {
         related.add(node);
         const root = node.getRootNode();
@@ -754,7 +790,7 @@ async function collectDocumentContext(input: {
     for (const event of events) window.addEventListener(event, stop, true);
     return { changed, stop };
   };
-  const registry = { captureId: input.captureId, nodes, summaries, fields, targets, disabled, readOnly, editorText, matchesValue,
+  const registry = { captureId: input.captureId, nodes, summaries, fields, targets, rowMoved, disabled, readOnly, editorText, matchesValue, selectionKey,
     wake: input.watch ? watch() : undefined };
   Reflect.set(globalThis, registryKey, registry);
   const feedbackBox = input.shared
@@ -794,7 +830,8 @@ async function collectDocumentContext(input: {
       labels.add(name);
     }
     const hints = new Map(declarations.map(({ first, name }) => [first, { name, api, mode: 'dom_only' }]));
-    const nodes = ordered.slice(0, filter ? QUERY_LIMIT : 160).map((node) => ({
+    const nodeLimit = filter ? QUERY_LIMIT : 160;
+    const nodes = input.summary ? [] : ordered.slice(0, nodeLimit).map((node) => ({
       ...(hints.has(node.nodeId) ? { webmcp: hints.get(node.nodeId) } : {}),
       node_id: node.nodeId,
       tag: node.tag,
@@ -809,6 +846,7 @@ async function collectDocumentContext(input: {
       ...(node.range ? { range: node.range } : {}),
       ...(node.fileInput ? { file_input: node.fileInput } : {}),
       ...(node.editable ? { contenteditable: true } : {}),
+      ...(node.multiple ? { multiple: true } : {}),
       ...(node.options ? { options: node.options } : {}),
       ...(node.optionsTruncated ? { options_truncated: true } : {}),
       ...(node.checked !== undefined ? { checked: node.checked } : {}),
@@ -833,7 +871,7 @@ async function collectDocumentContext(input: {
       nodes,
       ...(selectedNode ? { selection_id: selectionId, selected_node: selectedNode } : {}),
       truncated: bodyText.truncated || start > 0 || end < body.length
-        || ordered.length > nodes.length || limitsReached.size > 0,
+        || ordered.length > nodeLimit || limitsReached.size > 0,
     };
   }
   return {
@@ -1252,6 +1290,8 @@ async function operateRegisteredNode(input: {
     summaries?: Map<string, PageNodeSummary>;
     fields?: Map<string, (expected?: string) => Element | null | undefined>;
     targets: Map<string, (candidate: Element) => boolean>;
+    rowMoved: (element: Element) => boolean;
+    selectionKey: (options: HTMLOptionElement[]) => string;
     disabled: (element: Element) => boolean;
     readOnly: (element: Element) => boolean;
     editorText: (element: HTMLElement) => string;
@@ -1290,7 +1330,16 @@ async function operateRegisteredNode(input: {
   const currentTarget = () => !shared || (isSharedDocument() && registry === Reflect.get(globalThis, registryKey)
     && registry.targets.get(input.nodeId)?.(element));
   if (!currentTarget()) return { ok: false as const, code: 'stale_node', message: '目标控件已变化，请重新观察' };
-  if (replacement) (registry.recovered ??= new Map()).set(input.nodeId, replacement);
+  // Inactive tabs may still report visible (e.g. headless Chromium).
+  // Feedback eligibility already checks the active tab and window.
+  if (shared && (document.hidden || !input.feedback) && !input.inputPhase
+    && (input.operation === 'click' || input.operation === 'setValue')
+    && registry.rowMoved(element)) {
+    return { ok: false as const, code: 'stale_node', message: '后台列表已滚动，请等待目标行出现并重新观察' };
+  }
+  if (replacement instanceof HTMLInputElement || replacement instanceof HTMLTextAreaElement) {
+    (registry.recovered ??= new Map()).set(input.nodeId, replacement);
+  }
   const safeAttributes = new Set(['id', 'name', 'type', 'role', 'href', 'action', 'method', 'placeholder', 'autocomplete', 'disabled', 'required', 'checked', 'aria-label', 'aria-labelledby', 'aria-disabled', 'aria-required']);
   const attributes: Record<string, string> = {};
   for (const attribute of Array.from(element.attributes).slice(0, 80)) {
@@ -1299,7 +1348,7 @@ async function operateRegisteredNode(input: {
   const rect = element.getBoundingClientRect();
   const node = {
     ...summary,
-    recovered: registry.recovered?.has(input.nodeId),
+    recovered: Boolean(replacement) || registry.recovered?.has(input.nodeId),
     connected: true,
     attributes,
     ...(rect.width || rect.height ? { bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } } : {}),
@@ -1442,17 +1491,51 @@ async function operateRegisteredNode(input: {
       return { ok: false as const, code: 'node_not_actionable', message: '不能通过 setValue 写入文件输入框' };
     }
     let value = element instanceof HTMLTextAreaElement ? input.value.replace(/\r\n?/g, '\n') : input.value;
+    let applySelection: (() => boolean) | undefined;
+    let expectedSelection: string | undefined;
     if (input.inputOptions && element instanceof HTMLSelectElement) {
-      const options = Array.from(element.options);
-      const matches = options.filter((option) => option.value === value || option.label.trim().replace(/\s+/g, ' ') === value);
-      if (matches.length > 1 || (matches.length && options.some((o) => o !== matches[0] && o.value === matches[0].value))) {
-        return { ok: false as const, code: 'ambiguous_option', message: '存在同名或同值的选项，未修改选择' };
-      }
-      const option = matches[0];
-      if (!option || element.multiple || option.matches(':disabled') || option.closest('[hidden]')) {
-        return { ok: false as const, code: 'option_unavailable', message: '请使用单选下拉框中可用的选项名称' };
-      }
-      value = option.value;
+      const labels = element.multiple ? value.split(/\r\n?|\n/).map((line) => line.trim()) : [value];
+      const wanted = new Set(labels);
+      const unavailable = { ok: false as const, code: 'option_unavailable', message: '请使用可用的选项名称，多选时每行一个' };
+      const ambiguous = { ok: false as const, code: 'ambiguous_option', message: '存在重复的选项、名称或值，未修改选择' };
+      if (element.multiple && wanted.has('')) return unavailable;
+      if (wanted.size !== labels.length) return ambiguous;
+      const resolve = () => {
+        const options = Array.from(element.options);
+        const selected = new Set<HTMLOptionElement>();
+        const found = new Set<string>();
+        const values = new Set<string>();
+        const duplicates = new Set<string>();
+        for (const option of options) {
+          const label = option.label.trim().replace(/\s+/g, ' ');
+          const match = wanted.has(label) || (!element.multiple && wanted.has(option.value));
+          if (match || (element.multiple && option.selected)) {
+            if (option.matches(':disabled') || option.closest('[hidden]')) return unavailable;
+          }
+          if (values.has(option.value)) duplicates.add(option.value);
+          values.add(option.value);
+          if (!match) continue;
+          if (found.has(label) || (!element.multiple && selected.size)) return ambiguous;
+          found.add(label);
+          selected.add(option);
+        }
+        if (selected.size !== wanted.size) return unavailable;
+        if ([...selected].some((option) => duplicates.has(option.value))) return ambiguous;
+        return { ok: true as const, options, selected };
+      };
+      const initial = resolve();
+      if (!initial.ok) return initial;
+      expectedSelection = registry.selectionKey([...initial.selected]);
+      if (!element.multiple) value = [...initial.selected][0].value;
+      // beforeinput can replace, duplicate, relabel or disable choices.
+      // Revalidate the complete request before changing any selection.
+      applySelection = () => {
+        const next = resolve();
+        if (!next.ok || [...next.selected].some((option) => !initial.selected.has(option))
+          || registry.selectionKey([...next.selected]) !== expectedSelection) return false;
+        for (const option of next.options) option.selected = next.selected.has(option);
+        return true;
+      };
     }
     if (shared && element instanceof HTMLInputElement && element.type === 'range') {
       // Let Chromium check the step base and rounding without touching the live control.
@@ -1533,6 +1616,8 @@ async function operateRegisteredNode(input: {
     } else if (element instanceof HTMLTextAreaElement) {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
       setter?.call(element, value);
+    } else if (applySelection) {
+      if (!applySelection()) return inputError();
     } else if (element instanceof HTMLSelectElement) {
       const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
       setter?.call(element, value);
@@ -1548,7 +1633,7 @@ async function operateRegisteredNode(input: {
       return { ok: false as const, code: 'action_unconfirmed', message: '输入后目标已变化，请核对结果，不要重复输入' };
     }
     element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-    if (input.inputOptions) return { ok: true as const, node, expectedValue: value, feedbackVisible };
+    if (input.inputOptions) return { ok: true as const, node, expectedValue: expectedSelection ?? value, feedbackVisible };
     showFeedback(element, '输入');
     rememberTarget(element);
   }
@@ -1748,12 +1833,12 @@ export async function waitForSharedChange(target: BrowserTarget, captureId: stri
 }
 
 export async function observeSharedPage(target: BrowserTarget, shared: SharedDocument, captureId: string,
-  { selectionId, focus, filter }: { selectionId?: string; focus?: string; filter?: boolean }) {
+  { selectionId, focus, filter, summary }: { selectionId?: string; focus?: string; filter?: boolean; summary?: boolean }) {
   const [injection] = await browser.scripting.executeScript({
     target: scriptingTarget(target),
     world: 'ISOLATED',
     func: collectDocumentContext,
-    args: [{ options: { includeDom: true }, captureId, shared, selectionId, focus, filter, watch: Boolean(focus && !filter) }],
+    args: [{ options: { includeDom: true }, captureId, shared, selectionId, focus, filter, summary, watch: Boolean(focus && !filter) }],
   });
   const view = injection?.result;
   if (!view || !('capture_id' in view) || view.capture_id !== captureId) throw new ExtensionError('stale_document', '页面已变化或停止共享，请重新授权当前页面');
@@ -1805,7 +1890,7 @@ export async function actOnSharedPage(
     | { operation: 'scrollPage'; deltaY: number },
   observing = false,
   actionId?: string,
-  hooks?: { beforeDispatch?: () => Promise<void>; onChecked?: (expected: string) => void },
+  hooks?: { beforeClick?: () => Promise<void>; recheck?: () => Promise<void>; onChecked?: (expected: string) => void },
 ) {
   const input = 'captureId' in action ? action : { ...action, captureId: '', nodeId: '' };
   const feedback = ('captureId' in action || observing) && await trackActionFeedback(target, 'ISOLATED', observing).catch(() => false);
@@ -1821,11 +1906,11 @@ export async function actOnSharedPage(
     let [injection] = await inject();
     // An empty slot is reported before dispatch or during read-only checks.
     // A dependent field must pass the batch guards again before its first edit.
-    if (inputPhase === 'readback' || (!inputPhase && action.operation === 'setValue' && hooks?.beforeDispatch)) {
+    if (inputPhase === 'readback' || (!inputPhase && action.operation === 'setValue' && hooks?.recheck)) {
       for (const delay of remountDelays) {
         if (!injection?.result?.pendingRemount) break;
         await new Promise<void>((resolve) => setTimeout(resolve, delay));
-        if (!inputPhase) await hooks?.beforeDispatch?.();
+        if (!inputPhase) await hooks?.recheck?.();
         [injection] = await inject();
       }
     }
@@ -1838,7 +1923,7 @@ export async function actOnSharedPage(
   let delay = 40;
   while (true) {
     try {
-      await hooks?.beforeDispatch?.();
+      await hooks?.beforeClick?.();
       result = await operate();
       break;
     } catch (error) {
@@ -1847,6 +1932,7 @@ export async function actOnSharedPage(
         || !['node_obscured', 'node_not_actionable'].includes(error.code) || performance.now() >= deadline) throw error;
       await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delay, deadline - performance.now())));
       delay = Math.min(delay * 2, 240);
+      await hooks?.recheck?.();
     }
   }
   let inputMethod: 'script' | 'native' | undefined;
@@ -1858,6 +1944,7 @@ export async function actOnSharedPage(
       throw new ExtensionError('native_input_unavailable', '当前标签页无法建立原生输入会话');
     }
     try {
+      await hooks?.recheck?.();
       const prepared = await operate('prepare');
       const frame = await browser.webNavigation.getFrame({ tabId: target.tabId, frameId: target.frameId });
       if (frame?.documentId !== target.documentId || frame?.url !== shared.url || prepared.expectedValue === undefined) {
@@ -1868,7 +1955,8 @@ export async function actOnSharedPage(
       } catch {
         throw new ExtensionError('action_unconfirmed', '原生输入结果未确认，请重新观察');
       }
-      await operate('commit');
+      // Commit blurs plain inputs. Editors may already have remounted on input.
+      if (!prepared.node?.editable) await operate('commit');
       await new Promise<void>((resolve) => setTimeout(resolve, 120));
       result = await operate('readback', prepared.expectedValue);
       hooks?.onChecked?.(prepared.expectedValue);
