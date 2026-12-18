@@ -38,10 +38,18 @@ async function collectDocumentContext(input: {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const trim = (value: string | null | undefined, max = 240) => (value || '').replace(/\s+/g, ' ').trim().slice(0, max);
+  // Reuse a small buffer for list labels. One UTF-16 code unit needs at
+  // most three UTF-8 bytes. Keep the original truncation path at the limit.
+  const shortTextLimit = 256;
+  let scratch: Uint8Array | undefined;
   const truncateUtf8 = (value: string, maxBytes: number) => {
-    // Avoid allocating a byte array per short ASCII fragment in long lists.
-    if (value.length <= maxBytes && !/[^\x00-\x7f]/.test(value)) {
-      return { value, byteLength: value.length, truncated: false };
+    if (value.length <= maxBytes) {
+      if (!/[^\x00-\x7f]/.test(value)) return { value, byteLength: value.length, truncated: false };
+      if (value.length <= shortTextLimit && value.length * 3 <= maxBytes) {
+        scratch ??= new Uint8Array(shortTextLimit * 3);
+        const { written } = encoder.encodeInto(value, scratch);
+        return { value, byteLength: written, truncated: false };
+      }
     }
     const bytes = encoder.encode(value);
     if (bytes.byteLength <= maxBytes) return { value, byteLength: bytes.byteLength, truncated: false };

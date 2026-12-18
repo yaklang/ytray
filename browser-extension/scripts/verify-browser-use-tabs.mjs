@@ -251,6 +251,28 @@ try {
     document.querySelector('#sparse').remove();
   });
   assert.equal((await longRead({ query: 'lookup' })).matched_controls, 0);
+  // Pack short multibyte labels up to the UTF-8 budget. Leave only three
+  // bytes for a four-byte emoji, then check that a full emoji fits too.
+  for (const room of [3, 4]) {
+    await secondTab.evaluate((room) => {
+      const content = document.createElement('div');
+      content.id = 'byte-boundary';
+      const label = '条目😀';
+      const lineBytes = new TextEncoder().encode(label).length + 1;
+      content.innerHTML = ('<p>' + label + '</p>').repeat(1000);
+      const pad = 20480 - lineBytes * 1000 - room - 1;
+      content.append('x'.repeat(pad - 8) + 'end-here');
+      const tail = document.createElement('p');
+      tail.textContent = '😀尾部';
+      content.append(tail);
+      document.body.prepend(content);
+    }, room);
+    const boundary = await longRead({ query: 'end-here' });
+    assert(boundary.truncated && boundary.text.includes('end-here'));
+    assert(!boundary.text.includes('\uFFFD') && !boundary.text.includes('尾部'));
+    assert.equal(boundary.text.includes('😀'), room === 4);
+    await secondTab.locator('#byte-boundary').evaluate(el => el.remove());
+  }
   // Simulate a lost isolated grant between two reads of the same document.
   const revoked = await worker.evaluate(async (tabId) => {
     const [injection] = await chrome.scripting.executeScript({
