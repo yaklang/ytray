@@ -19,6 +19,36 @@ namespace YTray.Tests
     [DoNotParallelize]
     public class BrowserUseTests
     {
+        private sealed class FrameStream : MemoryStream
+        {
+            internal int Writes;
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellation)
+            {
+                Writes++;
+                return base.WriteAsync(buffer, offset, count, cancellation);
+            }
+        }
+
+        [TestMethod]
+        public async Task NativeFramesWritePrefixAndUtf8BodyTogether()
+        {
+            using var stream = new FrameStream();
+            var first = new JObject { ["text"] = "一行📝" };
+            var second = new JObject { ["text"] = new string('x', 16384) };
+            await BrowserUseWire.WriteAsync(stream, first, CancellationToken.None);
+            Assert.AreEqual(1, stream.Writes);
+            Assert.AreEqual(Encoding.UTF8.GetByteCount(first.ToString(Formatting.None)), BitConverter.ToInt32(stream.ToArray(), 0));
+            await BrowserUseWire.WriteAsync(stream, second, CancellationToken.None);
+            var oversized = new JObject { ["text"] = new string('中', 100000) };
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                BrowserUseWire.WriteAsync(stream, oversized, CancellationToken.None));
+            Assert.AreEqual(2, stream.Writes);
+            stream.Position = 0;
+            Assert.IsTrue(JToken.DeepEquals(first, await BrowserUseWire.ReadAsync(stream, CancellationToken.None)));
+            Assert.IsTrue(JToken.DeepEquals(second, await BrowserUseWire.ReadAsync(stream, CancellationToken.None)));
+            Assert.AreEqual(stream.Length, stream.Position);
+        }
+
         [TestMethod]
         public async Task DefaultGroupsBelongToOneSessionAndTask()
         {

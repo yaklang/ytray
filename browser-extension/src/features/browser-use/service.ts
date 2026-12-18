@@ -615,6 +615,7 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       if (page.capture?.document !== target && !await setSharedPageGrant(target.target, target, true)) {
         throw new ExtensionError('stale_document', '网页已更新，请重新观察');
       }
+      let reuse = page.capture?.document === target;
       const capture = { id: params.capture_id, document: target, fillable: new Set<string>() };
       page.capture = capture;
       try {
@@ -627,7 +628,7 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
         const summary = method === 'observe' && params.detail === 'summary';
         const read = () => observeSharedPage(target.target, target, capture.id, {
           // Waiting still needs enabled/disabled matches until the final read.
-          summary: summary && params.wait_for === undefined,
+          summary: summary && params.wait_for === undefined, reuse,
           selectionId: method === 'observe_selection' ? params.selection_id as string : undefined,
           focus: text, filter: params.query !== undefined,
         });
@@ -635,6 +636,7 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
         // completion. Immediate reads can collect both parts concurrently.
         const listFrames = page.frameCapture && frameId === 0 ? () => listSharedFrames(document) : undefined;
         let [observation, frameList] = await Promise.all([read(), params.wait_for === undefined ? listFrames?.() : undefined]);
+        reuse = true;
         let waitStatus: 'ready' | 'timeout' | undefined;
         if (text && params.wait_for !== undefined) {
           const deadline = performance.now() + 3_000;

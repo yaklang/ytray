@@ -273,6 +273,21 @@ try {
     assert.equal(boundary.text.includes('😀'), room === 4);
     await secondTab.locator('#byte-boundary').evaluate(el => el.remove());
   }
+  // Drop the collector while the document grant is still live. The next
+  // observation must recover its code, see the new DOM and renew handles.
+  await worker.evaluate(async (tabId) => {
+    await chrome.scripting.executeScript({
+      target: { tabId }, world: 'ISOLATED',
+      func: () => Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.context.registry.v1')),
+    });
+  }, all.find((tab) => tab.url === origin + '/second').id);
+  await secondTab.locator('#long-form').evaluate(el => el.prepend('Current text'));
+  const summaryRead = await longRead({ detail: 'summary' });
+  assert(summaryRead.truncated && summaryRead.text.includes('Current text'));
+  assert.deepEqual(summaryRead.nodes, []);
+  const lookup = await longRead({ detail: 'summary', query: 'Target field' });
+  assert.equal(lookup.matched_controls, 31);
+  assert.deepEqual(lookup.nodes, []);
   // Simulate a lost isolated grant between two reads of the same document.
   const revoked = await worker.evaluate(async (tabId) => {
     const [injection] = await chrome.scripting.executeScript({

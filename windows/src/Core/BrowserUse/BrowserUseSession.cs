@@ -190,6 +190,7 @@ namespace YTray.Core.BrowserUse
             while (true)
             {
                 var response = await BrowserUseWire.ReadAsync(_pipe, cancellation).ConfigureAwait(false);
+                TaskCompletionSource<JObject> reply;
                 lock (_gate)
                 {
                     var type = (string?)response["type"];
@@ -227,7 +228,7 @@ namespace YTray.Core.BrowserUse
                     if ((string?)response["type"] != "response" || _pending == null || (string?)response["id"] != _pendingId
                         || (!(response["result"] is JObject) && !(response["error"] is JObject)))
                         throw new InvalidDataException("Unexpected Browser Use response");
-                    var reply = _pending;
+                    reply = _pending;
                     if (_pendingCaptureId != null && response["result"] is JObject result && response["error"] == null)
                     {
                         _captureId = _pendingCaptureId;
@@ -237,8 +238,10 @@ namespace YTray.Core.BrowserUse
                     _pending = null;
                     _pendingId = null;
                     _pendingCaptureId = null;
-                    reply.TrySetResult(response);
                 }
+                // An observation can resume synchronously. Release the session
+                // lock before invoking any continuation, including cancellation.
+                reply.TrySetResult(response);
             }
         }
 
@@ -256,7 +259,10 @@ namespace YTray.Core.BrowserUse
         {
             if (!await _ready.Task.ConfigureAwait(false))
                 throw new BrowserUseException("page_not_shared", "The page is no longer shared.");
-            var reply = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // A simple observation only projects its reply. Avoid queueing a
+            // second worker per read. Keep actions and cancellable waits isolated.
+            var reply = new TaskCompletionSource<JObject>(method == "observe" && stopWaiting == null && followCapture == null
+                ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously);
             var id = Guid.NewGuid().ToString("N");
             lock (_gate)
             {
@@ -312,14 +318,17 @@ namespace YTray.Core.BrowserUse
 
         public void Dispose()
         {
+            TaskCompletionSource<JObject>? pending;
             lock (_gate)
             {
                 if (_closed) return;
                 _closed = true;
                 _pipe.Dispose();
                 _ready.TrySetResult(false);
-                _pending?.TrySetCanceled();
+                pending = _pending;
+                _pending = null;
             }
+            pending?.TrySetCanceled();
         }
     }
 }

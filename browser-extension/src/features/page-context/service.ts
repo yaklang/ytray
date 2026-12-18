@@ -29,6 +29,8 @@ async function collectDocumentContext(input: {
   const MAX_SCANNED_ELEMENTS = 10_000;
   const MAX_NODES = 400;
   const QUERY_LIMIT = 24;
+  const VIEW_LIMIT = 160;
+  const countOnly = input.shared && input.summary && !input.focus && !input.selectionId;
   const MAX_FORMS = 50;
   const MAX_HEADINGS = 80;
   const MAX_BODY_TEXT = 20 * 1024;
@@ -236,9 +238,11 @@ async function collectDocumentContext(input: {
   const origins = new WeakMap<Element, [number, number]>();
   const scrollParent = (el: Element) => el.assignedSlot ?? el.parentElement
     ?? (el.parentNode instanceof ShadowRoot ? el.parentNode.host : null);
+  // A scroller can be inside the row, between the row and the control.
+  const rowStart = (el: Element, row: Element | null) => !row || el === row ? row : scrollParent(el);
   const rowMoved = (el: Element) => {
     const seen = new Set<Element>();
-    for (let parent = el.closest(rowSelector); parent; parent = scrollParent(parent)) {
+    for (let parent = rowStart(el, el.closest(rowSelector)); parent; parent = scrollParent(parent)) {
       const origin = origins.get(parent);
       // Named form controls may shadow properties used for ancestry.
       if (!origin || seen.has(parent) || parent.scrollLeft !== origin[0] || parent.scrollTop !== origin[1]) return true;
@@ -246,10 +250,40 @@ async function collectDocumentContext(input: {
     }
     return false;
   };
+  // For readback only, an editor may replace a short chain of named
+  // wrappers. Require the same unique path back to a surviving container.
+  const editorParent = (parent: Element | null) => {
+    const path: Array<{ original: Element; selector: string; key: string }> = [];
+    const key = (el: Element) => JSON.stringify([el.tagName, el.getAttribute('role'), el.getAttribute('aria-label'),
+      el.getAttribute('data-testid'), el.getAttribute('data-row-key'), el.getAttribute('data-row-id')]);
+    let anchor = parent;
+    while (anchor && path.length < 4 && anchor.id && anchor.id.length <= 128
+      && !anchor.matches('form,body,html,[contenteditable],' + rowSelector)) {
+      const selector = '#' + CSS.escape(anchor.id);
+      if (document.querySelectorAll(selector).length !== 1) break;
+      path.push({ original: anchor, selector, key: key(anchor) });
+      anchor = anchor.parentElement;
+    }
+    return (candidate: Element | null) => {
+      for (const { original, selector, key: expected } of path) {
+        if ((original.isConnected && candidate !== original) || !candidate || !candidate.matches(selector) || key(candidate) !== expected
+          || document.querySelectorAll(selector).length !== 1) return false;
+        candidate = candidate.parentElement;
+      }
+      return candidate === anchor && !!anchor?.isConnected;
+    };
+  };
   let enabledMatches = 0;
   let disabledMatches = 0;
   let omittedMatches = 0;
   const omittedLabels = new Set<string>();
+  const isVisible = (element: Element) => {
+    const style = getComputedStyle(element);
+    return element.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const viaVisibleLabel = (element: Element) => element instanceof HTMLInputElement && element.type === 'file'
+    && Array.from(element.labels || []).some((label) =>
+      label.getClientRects().length > 0 && getComputedStyle(label).visibility === 'visible');
   const register = (element: Element, shadowDepth: number) => {
     const existing = nodeIds.get(element);
     if (existing) return summaries.get(existing);
@@ -266,11 +300,8 @@ async function collectDocumentContext(input: {
         return undefined;
       }
     }
-    const style = getComputedStyle(element);
-    const visible = element.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-    const viaLabel = input.shared && !visible && element instanceof HTMLInputElement && element.type === 'file'
-      && Array.from(element.labels || []).some((label) =>
-        label.getClientRects().length > 0 && getComputedStyle(label).visibility === 'visible');
+    const visible = isVisible(element);
+    const viaLabel = input.shared && !visible && viaVisibleLabel(element);
     if (input.filter && !visible && !viaLabel) return undefined;
     // Query results put enabled matches first. Count the rest through the
     // scan limit, without building identities or recovery closures for them.
@@ -355,6 +386,7 @@ async function collectDocumentContext(input: {
       const initial = replaceable ? element.value : undefined;
       const selector = '#' + CSS.escape(id);
       if (document.querySelectorAll(selector).length === 1) {
+        const sameParent = summary.editable ? editorParent(parentElement) : (next: Element | null) => next === parentElement;
         fields.set(nodeId, (expected) => {
           if (!replaceable && expected === undefined) return;
           const candidates = document.querySelectorAll(selector);
@@ -362,16 +394,17 @@ async function collectDocumentContext(input: {
           // original target identity (including form, row and accessible name).
           if (!candidates.length) return null;
           const next = candidates[0];
-          if (candidates.length !== 1 || next.parentElement !== parentElement || next.tagName !== element.tagName) return;
+          if (candidates.length !== 1 || !sameParent(next.parentElement) || next.tagName !== element.tagName) return;
           if (expected === undefined ? (next as HTMLInputElement).value !== initial : !matchesValue(next, expected)) return;
           return next;
         });
       }
     }
     if (input.shared) {
-      const form = control.form;
+      const owner = (candidate: Element) => summary.editable ? candidate.closest('form') : (candidate as HTMLInputElement).form;
+      const form = owner(element);
       const row = element.closest(rowSelector);
-      for (let parent = row; parent && !origins.has(parent); parent = scrollParent(parent)) {
+      for (let parent = rowStart(element, row); parent && !origins.has(parent); parent = scrollParent(parent)) {
         origins.set(parent, [parent.scrollLeft, parent.scrollTop]);
       }
       const context = targetContext(element, row);
@@ -384,7 +417,7 @@ async function collectDocumentContext(input: {
       if (selected === 'true' || selected === 'false') summary.selected = selected === 'true';
       if (checked === 'true' || checked === 'false') summary.checked ??= checked === 'true';
       targets.set(nodeId, (candidate) => candidate.isConnected && candidate.ownerDocument === document
-        && (candidate as HTMLInputElement).form === form && candidate.closest(rowSelector) === row
+        && owner(candidate) === form && candidate.closest(rowSelector) === row
         && identity(candidate, accessibleName(candidate), row, targetContext(candidate, row)) === original);
     }
     nodes.set(nodeId, element);
@@ -446,6 +479,8 @@ async function collectDocumentContext(input: {
       if (first) declarations.push({ name, first });
     } catch { /* Unsupported declarations must not block ordinary DOM access. */ }
   };
+  let counted = 0;
+  let visibleCount = 0;
   const watchedRoots: Array<Document | ShadowRoot> = [];
   const visitRoot = (root: Document | ShadowRoot, shadowDepth: number) => {
     if (root instanceof ShadowRoot && root.host.tagName.toLowerCase() === 'yakit-browser-agent') return;
@@ -454,6 +489,7 @@ async function collectDocumentContext(input: {
     let current = walker.nextNode();
     while (current) {
       const element = current as Element;
+      if (countOnly && limitsReached.size) return;
       if (scannedElementCount >= MAX_SCANNED_ELEMENTS) {
         limitsReached.add('scanned_elements');
         return;
@@ -461,13 +497,20 @@ async function collectDocumentContext(input: {
       scannedElementCount += 1;
       // Shared captures only return interactive controls. Do not pre-register
       // each form and walk its subtree twice, or use up a control slot on it.
-      if (input.shared && element instanceof HTMLFormElement && !input.focus && !input.selectionId
+      if (!countOnly && input.shared && element instanceof HTMLFormElement && !input.focus && !input.selectionId
         && annotated.length < MAX_FORMS
         && Element.prototype.matches.call(element, 'form[toolname][tooldescription]:not([toolautosubmit])')) {
         annotated.push(element);
       }
       if (isControl(element)) {
-        const summary = register(element, shadowDepth);
+        // A plain summary returns no handles. Only the truncation bit
+        // depends on controls, so avoid labels, identities and field recovery.
+        if (countOnly) {
+          counted++;
+          if (isVisible(element) || viaVisibleLabel(element)) visibleCount++;
+          if (counted > MAX_NODES || visibleCount > VIEW_LIMIT) limitsReached.add('interactive_nodes');
+        }
+        const summary = countOnly ? undefined : register(element, shadowDepth);
         if (summary) {
           if (summary !== selected) interactive.push(summary);
         }
@@ -791,6 +834,7 @@ async function collectDocumentContext(input: {
     return { changed, stop };
   };
   const registry = { captureId: input.captureId, nodes, summaries, fields, targets, rowMoved, disabled, readOnly, editorText, matchesValue, selectionKey,
+    collect: input.shared ? collectDocumentContext : undefined,
     wake: input.watch ? watch() : undefined };
   Reflect.set(globalThis, registryKey, registry);
   const feedbackBox = input.shared
@@ -830,7 +874,7 @@ async function collectDocumentContext(input: {
       labels.add(name);
     }
     const hints = new Map(declarations.map(({ first, name }) => [first, { name, api, mode: 'dom_only' }]));
-    const nodeLimit = filter ? QUERY_LIMIT : 160;
+    const nodeLimit = filter ? QUERY_LIMIT : VIEW_LIMIT;
     const nodes = input.summary ? [] : ordered.slice(0, nodeLimit).map((node) => ({
       ...(hints.has(node.nodeId) ? { webmcp: hints.get(node.nodeId) } : {}),
       node_id: node.nodeId,
@@ -1832,15 +1876,30 @@ export async function waitForSharedChange(target: BrowserTarget, captureId: stri
   }
 }
 
+// Chromium serializes the entire function on each executeScript. Reuse only
+// its code in this document's isolated world. The collector validates the live
+// grant and rebuilds the snapshot and node registry on every call.
+async function collectAgain(input: Parameters<typeof collectDocumentContext>[0]) {
+  const registry = Reflect.get(globalThis, Symbol.for('com.yaklang.browser.context.registry.v1'));
+  const collect: typeof collectDocumentContext | undefined = registry?.collect;
+  return collect ? collect(input) : null;
+}
+
 export async function observeSharedPage(target: BrowserTarget, shared: SharedDocument, captureId: string,
-  { selectionId, focus, filter, summary }: { selectionId?: string; focus?: string; filter?: boolean; summary?: boolean }) {
-  const [injection] = await browser.scripting.executeScript({
-    target: scriptingTarget(target),
-    world: 'ISOLATED',
-    func: collectDocumentContext,
-    args: [{ options: { includeDom: true }, captureId, shared, selectionId, focus, filter, summary, watch: Boolean(focus && !filter) }],
-  });
-  const view = injection?.result;
+  { selectionId, focus, filter, summary, reuse }: {
+    selectionId?: string; focus?: string; filter?: boolean; summary?: boolean; reuse?: boolean;
+  }) {
+  const read = async (func: typeof collectAgain) => {
+    const [injection] = await browser.scripting.executeScript({
+      target: scriptingTarget(target),
+      world: 'ISOLATED',
+      func,
+      args: [{ options: { includeDom: true }, captureId, shared, selectionId, focus, filter, summary, watch: Boolean(focus && !filter) }],
+    });
+    return injection?.result;
+  };
+  let view = await read(reuse ? collectAgain : collectDocumentContext);
+  if (reuse && view === null) view = await read(collectDocumentContext);
   if (!view || !('capture_id' in view) || view.capture_id !== captureId) throw new ExtensionError('stale_document', '页面已变化或停止共享，请重新授权当前页面');
   if (selectionId && !view.selected_node) throw new ExtensionError('stale_selection', '所选元素已变化或不可见，请重新框选');
   return view;

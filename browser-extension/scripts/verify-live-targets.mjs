@@ -337,6 +337,73 @@ export async function verifyLiveTargets(page, id, call) {
   assert.equal(partial.automatic_replay_allowed, false);
   assert.equal(await region.locator('form').getAttribute('data-sequence'), 'tones,caption,tones,,');
 
+  // A summary must agree with the full collector at the control limit.
+  // Hidden file inputs reachable through a visible label count as controls.
+  await region.evaluate(section => section.replaceChildren());
+  const existing = (await observe()).nodes.length;
+  for (const total of [160, 161]) {
+    await region.evaluate((section, count) => {
+      section.innerHTML = '<input hidden><label for="labelled-file">Pick</label>' +
+        '<input type="file" hidden id="labelled-file">' + '<input>'.repeat(count);
+    }, total - existing - 1);
+    const full = await observe();
+    const brief = await observe({ detail: 'summary' });
+    assert.equal(full.truncated, total > 160);
+    assert.equal(brief.truncated, full.truncated);
+    assert.equal(brief.text, full.text);
+    await action({ ...full, capture_id: brief.capture_id }, 'Pick', 'stale_node');
+  }
+
+  // The scroller may sit below the semantic row. Its outer scroller stays still.
+  await region.evaluate(section => {
+    section.innerHTML = '<section role="listitem">Nested order<div style="height:80px;overflow:auto">' +
+      '<div style="height:900px"><div style="position:sticky;top:0">' +
+      '<button>Inside row</button><input aria-label="Inside cell"></div></div></div></section>';
+    section.querySelector('button').onclick = () => { section.dataset.inner = 'clicked'; };
+  });
+  const nested = await observe();
+  await region.evaluate(section => { section.querySelector('div').scrollTop = 300; });
+  await action(nested, 'Inside row', 'stale_node');
+  await action(nested, 'Inside cell', 'stale_node', 'never');
+  assert.equal(await region.getAttribute('data-inner'), null);
+  assert.equal(await region.locator('input').inputValue(), '');
+  await action(await observe(), 'Inside row');
+  assert.equal(await region.getAttribute('data-inner'), 'clicked');
+
+  // A new editor can prove that an input was retained. It cannot receive
+  // another edit from the old handle, even if all its ancestors match.
+  for (const variant of ['same', 'renamed', 'duplicate', 'changed', 'cleared']) {
+    await region.evaluate((section, variant) => {
+      section.innerHTML = '<form><div id="outer-wrap"><div id="inner-wrap" role="group">' +
+        '<div id="note-editor" contenteditable aria-label="Nested notes">draft</div></div></div>' +
+        '<input id="dependent-note" aria-label="Follow up"></form>';
+      const form = section.querySelector('form');
+      form.dataset.edits = '';
+      form.oninput = ({ target }) => {
+        form.dataset.edits += target.id + ',';
+        const outer = form.querySelector('#outer-wrap');
+        const next = outer.cloneNode(true);
+        if (variant === 'renamed') next.id = 'other-wrap';
+        if (variant === 'changed') next.firstElementChild.setAttribute('role', 'region');
+        if (variant === 'cleared') next.querySelector('[contenteditable]').textContent = '';
+        if (variant === 'duplicate') form.insertAdjacentHTML('beforeend', '<div id="inner-wrap"></div>');
+        outer.replaceWith(next);
+      };
+    }, variant);
+    const editor = await observe();
+    const result = await call(id, 'fill', {
+      action_id: randomUUID().replaceAll('-', ''), capture_id: editor.capture_id,
+      fields: [{ node_id: node(editor, 'Nested notes').node_id, text: 'one edit' },
+        { node_id: node(editor, 'Follow up').node_id, text: 'done' }],
+    });
+    assert.equal(result.status, variant === 'same' ? 'applied' : 'partial', variant);
+    if (variant === 'same') assert.equal(result.checked_nodes.length, 2);
+    else assert.equal(result.automatic_replay_allowed, false);
+    await action(editor, 'Nested notes', 'stale_node', 'never');
+    assert.equal(await region.locator('form').getAttribute('data-edits'),
+      variant === 'same' ? 'note-editor,dependent-note,' : 'note-editor,');
+  }
+
   // CSSOM changes emit no DOM mutations. A background tab must still make progress.
   await region.evaluate(section => {
     section.innerHTML = '<style>#live-targets button{display:none}</style><button>Style ready</button>';
