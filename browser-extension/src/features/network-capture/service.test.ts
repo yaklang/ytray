@@ -9,13 +9,15 @@ const fixture = vi.hoisted(() => ({
   frames: new Map<string, { url: string; documentId?: string }>(),
   tabs: new Map<number, { id: number; incognito: boolean; cookieStoreId?: string }>(),
   listeners: {} as Record<string, Listener>,
+  specs: {} as Record<string, string[]>,
   storageSet: vi.fn(),
   sendMessage: vi.fn(async () => undefined),
 }));
 
 vi.mock('wxt/browser', () => {
   const event = (name: string) => ({
-    addListener: vi.fn((listener: Listener) => {
+    addListener: vi.fn((listener: Listener, _filter: unknown, specs: string[] = []) => {
+      fixture.specs[name] = specs;
       fixture.listeners[name] = listener;
     }),
   });
@@ -365,4 +367,18 @@ describe('network capture lifecycle, budget and persistence', () => {
     await fresh.clearNetworkRequests(restored.target);
     await fresh.stopNetworkCapture(restored.target);
   });
+});
+
+it('omits the Chromium-only extraHeaders option when starting on Firefox', async () => {
+  expect(fixture.specs.beforeSendHeaders).toEqual(['requestHeaders', 'extraHeaders']);
+  vi.stubEnv('FIREFOX', 'true');
+  try {
+    vi.resetModules();
+    await import('./service');
+    expect(fixture.specs.beforeSendHeaders).toEqual(['requestHeaders']);
+    expect(fixture.specs.beforeRedirect).toEqual(['responseHeaders']);
+    expect(fixture.specs.completed).toEqual(['responseHeaders']);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
