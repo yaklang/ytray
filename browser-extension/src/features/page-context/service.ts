@@ -24,6 +24,7 @@ async function collectDocumentContext(input: {
   selectionId?: string; focus?: string; filter?: boolean; watch?: boolean;
 }) {
   if (input.shared && (location.href !== input.shared.url
+    || (window !== window.top && globalThis.origin !== new URL(input.shared.url).origin)
     || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== input.shared.id)) return;
   const MAX_SCANNED_ELEMENTS = 10_000;
   const MAX_NODES = 400;
@@ -701,15 +702,71 @@ async function collectDocumentContext(input: {
       } catch { /* The browser can deny access to the API. */ }
     }
   }
-  return {
-    declarations, api,
-    omittedMatches,
-    selectedNodeId: selected?.visible ? selected.nodeId : undefined,
-    feedback: bounds && bounds.width > 0 && bounds.height > 0 ? {
+  // Project inside the isolated world. Only the bounded observation crosses
+  // the extension bridge. Keep full summaries and live references in the registry.
+  if (input.shared) {
+    const { captureId, selectionId, focus, filter } = input;
+    const feedback = bounds && bounds.width > 0 && bounds.height > 0 ? {
       label: feedbackBox!.textContent || '',
       border_color: getComputedStyle(feedbackBox!).borderTopColor,
       bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
-    } : null,
+    } : null;
+    const controls = interactive.filter((node) => node.visible || node.fileInput?.via_label);
+    const label = (node: PageNodeSummary) => node.accessibleName || node.text || node.placeholder || node.name || node.selectorHint;
+    const matches = focus ? controls.filter((node) => label(node).toLowerCase().includes(focus)) : [];
+    matches.sort((a, b) => Number(a.disabled) - Number(b.disabled));
+    const ordered = filter ? matches : matches.length ? [...new Set([...matches, ...controls])] : controls;
+    const labels = new Set<string>();
+    const repeated = new Set<string>();
+    for (const node of ordered) {
+      const name = label(node);
+      if (labels.has(name)) repeated.add(name);
+      labels.add(name);
+    }
+    const hints = new Map(declarations.map(({ first, name }) => [first, { name, api, mode: 'dom_only' }]));
+    const nodes = ordered.slice(0, filter ? 24 : 160).map((node) => ({
+      ...(hints.has(node.nodeId) ? { webmcp: hints.get(node.nodeId) } : {}),
+      node_id: node.nodeId,
+      tag: node.tag,
+      label: label(node),
+      ...(node.role ? { role: node.role } : {}),
+      ...(node.context && repeated.has(label(node)) ? { context: node.context } : {}),
+      ...(node.expanded !== undefined ? { expanded: node.expanded } : {}),
+      ...(node.selected !== undefined ? { selected: node.selected } : {}),
+      ...(node.type ? { type: node.type } : {}),
+      ...(node.disabled ? { disabled: true } : {}),
+      ...(node.readOnly ? { readonly: true } : {}),
+      ...(node.range ? { range: node.range } : {}),
+      ...(node.fileInput ? { file_input: node.fileInput } : {}),
+      ...(node.editable ? { contenteditable: true } : {}),
+      ...(node.options ? { options: node.options } : {}),
+      ...(node.optionsTruncated ? { options_truncated: true } : {}),
+      ...(node.checked !== undefined ? { checked: node.checked } : {}),
+    }));
+    const selectedNode = selectionId && nodes.find((node) => node.node_id === selected?.nodeId);
+    const body = bodyText.value;
+    const hit = focus ? body.toLowerCase().indexOf(focus) : -1;
+    // Keep the evidence inside the small preview returned with an action.
+    let start = filter || hit > 1000 ? Math.max(0, hit - 200) : 0;
+    if (start && /[\uDC00-\uDFFF]/.test(body[start])) start--;
+    let end = Math.min(body.length, start + (filter ? 600 : 5000));
+    if (end < body.length && /[\uDC00-\uDFFF]/.test(body[end])) end--;
+    const text = filter && hit < 0 ? '' : body.slice(start, end);
+    return {
+      capture_id: captureId,
+      title: document.title.slice(0, 1_000),
+      url: location.href.slice(0, 8_192),
+      text,
+      ...(filter ? { matched_controls: matches.length + omittedMatches } : {}),
+      feedback,
+      visibility: document.visibilityState,
+      nodes,
+      ...(selectedNode ? { selection_id: selectionId, selected_node: selectedNode } : {}),
+      truncated: bodyText.truncated || start > 0 || end < body.length
+        || ordered.length > nodes.length || limitsReached.size > 0,
+    };
+  }
+  return {
     document: {
       title: document.title.slice(0, 1_000),
       url: location.href.slice(0, 8_192),
@@ -730,7 +787,6 @@ async function collectDocumentContext(input: {
       scannedElementCount,
       limitsReached: [...limitsReached],
     },
-    visibility: document.visibilityState,
     authenticationSeed: { passwordFieldCount, hasLoginControl, hasLogoutControl, hasAccountControl },
   };
 }
@@ -944,7 +1000,7 @@ function authenticationSignals(
 
 function isCollectedDocumentContext(
   input: unknown,
-): input is NonNullable<Awaited<ReturnType<typeof collectDocumentContext>>> {
+): input is Extract<Awaited<ReturnType<typeof collectDocumentContext>>, { document: object }> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
   const value = input as {
     document?: Record<string, unknown>;
@@ -1621,64 +1677,10 @@ export async function observeSharedPage(target: BrowserTarget, shared: SharedDoc
     func: collectDocumentContext,
     args: [{ options: { includeDom: true }, captureId, shared, selectionId, focus, filter, watch: Boolean(focus && !filter) }],
   });
-  if (!injection?.result) throw new ExtensionError('stale_document', '页面已变化或停止共享，请重新授权当前页面');
-  const { document, feedback, visibility, selectedNodeId, omittedMatches } = injection.result;
-  const controls = document.interactive.filter((node) => node.visible || node.fileInput?.via_label);
-  const label = (node: PageNodeSummary) => node.accessibleName || node.text || node.placeholder || node.name || node.selectorHint;
-  const matches = focus ? controls.filter((node) => label(node).toLowerCase().includes(focus)) : [];
-  matches.sort((a, b) => Number(a.disabled) - Number(b.disabled));
-  const ordered = filter ? matches : matches.length ? [...new Set([...matches, ...controls])] : controls;
-  const labels = new Set<string>();
-  const repeated = new Set<string>();
-  for (const node of ordered) {
-    const name = label(node);
-    if (labels.has(name)) repeated.add(name);
-    labels.add(name);
-  }
-  const { api, declarations } = injection.result;
-  const hints = new Map(declarations.map(({ first, name }) => [first, { name, api, mode: 'dom_only' }]));
-  const nodes = ordered.slice(0, filter ? 24 : 160).map((node) => ({
-    ...(hints.has(node.nodeId) ? { webmcp: hints.get(node.nodeId) } : {}),
-    node_id: node.nodeId,
-    tag: node.tag,
-    label: label(node),
-    ...(node.role ? { role: node.role } : {}),
-    ...(node.context && repeated.has(label(node)) ? { context: node.context } : {}),
-    ...(node.expanded !== undefined ? { expanded: node.expanded } : {}),
-    ...(node.selected !== undefined ? { selected: node.selected } : {}),
-    ...(node.type ? { type: node.type } : {}),
-    ...(node.disabled ? { disabled: true } : {}),
-    ...(node.readOnly ? { readonly: true } : {}),
-    ...(node.range ? { range: node.range } : {}),
-    ...(node.fileInput ? { file_input: node.fileInput } : {}),
-    ...(node.editable ? { contenteditable: true } : {}),
-    ...(node.options ? { options: node.options } : {}),
-    ...(node.optionsTruncated ? { options_truncated: true } : {}),
-    ...(node.checked !== undefined ? { checked: node.checked } : {}),
-  }));
-  const selectedNode = selectionId && nodes.find((node) => node.node_id === selectedNodeId);
-  if (selectionId && !selectedNode) throw new ExtensionError('stale_selection', '所选元素已变化或不可见，请重新框选');
-  const body = document.bodyText;
-  const hit = focus ? body.toLowerCase().indexOf(focus) : -1;
-  // Keep the evidence inside the small preview returned with an action.
-  let start = filter || hit > 1000 ? Math.max(0, hit - 200) : 0;
-  if (start && /[\uDC00-\uDFFF]/.test(body[start])) start--;
-  let end = Math.min(body.length, start + (filter ? 600 : 5000));
-  if (end < body.length && /[\uDC00-\uDFFF]/.test(body[end])) end--;
-  const text = filter && hit < 0 ? '' : body.slice(start, end);
-  return {
-    capture_id: captureId,
-    title: document.title,
-    url: document.url,
-    text,
-    ...(filter ? { matched_controls: matches.length + omittedMatches } : {}),
-    feedback,
-    visibility,
-    nodes,
-    ...(selectedNode ? { selection_id: selectionId, selected_node: selectedNode } : {}),
-    truncated: document.bodyTextTruncated || start > 0 || end < body.length
-      || ordered.length > nodes.length || document.limitsReached.length > 0,
-  };
+  const view = injection?.result;
+  if (!view || !('capture_id' in view) || view.capture_id !== captureId) throw new ExtensionError('stale_document', '页面已变化或停止共享，请重新授权当前页面');
+  if (selectionId && !view.selected_node) throw new ExtensionError('stale_selection', '所选元素已变化或不可见，请重新框选');
+  return view;
 }
 
 // Check the whole batch in one read-only pass over the same isolated registry.

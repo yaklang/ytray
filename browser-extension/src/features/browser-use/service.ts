@@ -599,7 +599,9 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       const target = await resolveSharedFrame(document, frameId, page.capture?.document);
       if (page.capture?.document !== target) await clearFrameCapture(page);
       requireCurrentPage(page, document);
-      if (!await setSharedPageGrant(target.target, target, true)) {
+      // A repeat read validates the live grant inside the collector. Never
+      // replace a revoked grant just because the previous capture still exists.
+      if (page.capture?.document !== target && !await setSharedPageGrant(target.target, target, true)) {
         throw new ExtensionError('stale_document', '网页已更新，请重新观察');
       }
       const capture = { id: params.capture_id, document: target, fillable: new Set<string>() };

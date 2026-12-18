@@ -303,7 +303,11 @@ namespace YTray.Core.BrowserUse
             }
             if (response["error"] is JObject failure)
                 throw new BrowserUseException((string?)failure["code"] ?? "page_operation_failed", (string?)failure["message"] ?? "Browser operation failed.");
-            return (JObject)response["result"]!;
+            // Transfer ownership out of the envelope. JSON.NET deep-clones
+            // tokens that still have a parent when attached to the MCP result.
+            var result = (JObject)response["result"]!;
+            response["result"] = null;
+            return result;
         }
 
         public void Dispose()

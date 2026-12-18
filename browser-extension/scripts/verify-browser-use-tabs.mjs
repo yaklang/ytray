@@ -184,6 +184,21 @@ try {
     document.body.append(section);
   });
   const longRead = (args) => call(second.page_id, 'observe', { capture_id: randomUUID(), ...args });
+  // Count only the isolated collector result, before the service worker
+  // adds frame metadata. A small MCP reply must not hide a full DOM transfer.
+  await worker.evaluate(() => {
+    const execute = chrome.scripting.executeScript;
+    const sizes = new Map();
+    globalThis.browserUseFixture.collector = { execute, sizes };
+    chrome.scripting.executeScript = async (injection, ...args) => {
+      const results = await execute.call(chrome.scripting, injection, ...args);
+      const input = injection.args?.[0];
+      if (input?.shared && input.captureId && input.options?.includeDom) {
+        sizes.set(input.captureId, new TextEncoder().encode(JSON.stringify(results[0].result)).length);
+      }
+      return results;
+    };
+  });
   const full = await longRead({});
   assert(full.truncated && !full.nodes.some((node) => node.label === 'Target field' && !node.disabled));
   const late = await longRead({ wait_for: 'target FIELD' });
@@ -195,6 +210,14 @@ try {
   const focused = await longRead({ query: 'Target field' });
   const bytes = (result) => Buffer.byteLength(JSON.stringify(result));
   const observationBytes = { full: bytes(full), query: bytes(focused) };
+  const collectorBytes = await worker.evaluate(([fullId, queryId]) => {
+    const { execute, sizes } = globalThis.browserUseFixture.collector;
+    chrome.scripting.executeScript = execute;
+    delete globalThis.browserUseFixture.collector;
+    return { full: sizes.get(fullId), query: sizes.get(queryId) };
+  }, [full.capture_id, focused.capture_id]);
+  assert(collectorBytes.full > 0 && collectorBytes.full <= observationBytes.full);
+  assert(collectorBytes.query > 0 && collectorBytes.query <= observationBytes.query);
   assert(observationBytes.query < observationBytes.full);
   assert.equal(focused.matched_controls, 31);
   assert.equal(focused.nodes.length, 24);
@@ -208,6 +231,19 @@ try {
   const missing = await longRead({ query: 'not on this page' });
   assert.equal(missing.text, '');
   assert.deepEqual(missing.nodes, []);
+  // Simulate a lost isolated grant between two reads of the same document.
+  const revoked = await worker.evaluate(async (tabId) => {
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId }, world: 'ISOLATED',
+      func: () => {
+        const key = Symbol.for('com.yaklang.browser.use.grant.v1');
+        return Reflect.has(globalThis, key) && Reflect.deleteProperty(globalThis, key);
+      },
+    });
+    return injection.result;
+  }, all.find((tab) => tab.url === origin + '/second').id);
+  assert.equal(revoked, true);
+  await call(second.page_id, 'observe', { capture_id: randomUUID() }, 'stale_document');
   await secondTab.locator('#long-form').evaluate((el) => el.remove());
   await secondTab.evaluate(() => {
     const form = document.createElement('form');
@@ -638,7 +674,7 @@ try {
   assert.equal(picked.nodes[0].node_id, picked.selected_node.node_id);
   await target.locator('#apply').evaluate((button) => button.replaceWith(button.cloneNode(true)));
   await call(first.page_id, 'observe_selection', { selection_id: selection.id, capture_id: randomUUID() }, 'stale_selection');
-  console.log(JSON.stringify({ frameworks: frameworks.map(({ framework }) => framework), rounds, requests: calls, observationBytes, unexpectedFocusEvents: 0 }));
+  console.log(JSON.stringify({ frameworks: frameworks.map(({ framework }) => framework), rounds, requests: calls, observationBytes, collectorBytes, unexpectedFocusEvents: 0 }));
 } finally {
   await context?.close();
   await close();
