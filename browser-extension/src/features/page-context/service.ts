@@ -1807,9 +1807,15 @@ async function operateRegisteredNode(input: {
       && element.matches('[contenteditable]:is(div,p,body):is(:not([role]),[role="textbox"])')
       && !element.closest('button,a,[role="button"],[role="link"]')
     if (shared && input.draftOnly) {
-      const candidate = element.closest('button,a,[role="button"],input[type="submit"]') ?? element;
+      const candidate = element.closest('button,a,[role="button"],[role="link"],input[type="submit"]') ?? element;
       const labels = [focusEditor ? '' : node.accessibleName, focusEditor ? '' : candidate.textContent, candidate.getAttribute('title'),
         candidate.getAttribute('aria-label'), candidate instanceof HTMLInputElement ? candidate.value : ''];
+      if (candidate.matches('a,[role="link"]') && !labels.some(label => {
+        const name = label?.trim().toLowerCase()
+        return name && name !== 'a' && name !== 'link'
+      })) {
+        return { ok: false as const, code: 'draft_only', message: '链接没有明确名称，未点击。请观察并选择有名称的入口。' }
+      }
       if (labels.some((label) => /发布|发表|提交审核|删除|清空|丢弃|覆盖草稿|publish|submitforreview|discard|delete/i.test((label || '').replace(/\s/g, '')))) {
         return { ok: false as const, code: 'draft_only', message: '仅保存草稿，已阻止发布或破坏性操作' };
       }

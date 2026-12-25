@@ -787,6 +787,24 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
     action_id: randomUUID().replaceAll('-', ''), text: '改写', empty_only: true,
   }, 'editor_not_empty');
   assert.equal(await region.locator('input').inputValue(), '保留旧标题');
+  await region.evaluate(section => {
+    section.innerHTML = '<a href="#unknown" style="display:block;width:90px;height:28px"></a>'
+    section.firstChild.onclick = e => { e.preventDefault(); section.dataset.followed = 'yes' }
+  })
+  const unknownLink = await observe()
+  await call(id, 'click', {
+    capture_id: unknownLink.capture_id, node_id: unknownLink.nodes.find(n => n.tag === 'a' && n.label === 'a').node_id,
+    action_id: randomUUID().replaceAll('-', ''), draft_only: true
+  }, 'draft_only')
+  assert.equal(await region.getAttribute('data-followed'), null)
+  await region.locator('a').evaluate(a => a.setAttribute('aria-label', '草稿管理'))
+  const namedLink = await observe()
+  await call(id, 'click', {
+    capture_id: namedLink.capture_id, node_id: node(namedLink, '草稿管理').node_id,
+    action_id: randomUUID().replaceAll('-', ''), draft_only: true
+  })
+  assert.equal(await region.getAttribute('data-followed'), 'yes')
+
 
   await region.evaluate(section => {
     section.innerHTML = '<div aria-label="图文正文" contenteditable><p><span class="ProseMirror-widget" contenteditable="false">请输入正文</span><br></p></div>';
