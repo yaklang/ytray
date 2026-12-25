@@ -13,18 +13,17 @@ import { ExtensionError } from '@/shared/errors';
 import { getTab, resolveDocumentTarget, scriptingTarget } from '@/platform/browser/targets';
 import { resolveTabCookieStoreId } from '@/platform/browser/isolation';
 import { beginPageDialogCapture, endPageDialogCapture } from './dialogs';
+import { draftEditorLink } from '../browser-use/draft-link'
 
-interface SharedDocument {
-  id: string;
-  url: string;
-}
+type SharedDocument = Pick<import('../browser-use/frame-capture').SharedDocument, 'id' | 'url' | 'editorOrigin'>;
 
 async function collectDocumentContext(input: {
   options: PageContextOptions; captureId: string; shared?: SharedDocument;
   selectionId?: string; focus?: string; filter?: boolean; watch?: boolean; summary?: boolean;
+  probeToolbar?: boolean; editor?: boolean;
 }) {
   if (input.shared && (location.href !== input.shared.url
-    || (window !== window.top && globalThis.origin !== new URL(input.shared.url).origin)
+    || (window !== window.top && globalThis.origin !== (input.shared.editorOrigin ?? new URL(input.shared.url).origin))
     || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== input.shared.id)) return;
   const MAX_SCANNED_ELEMENTS = 10_000;
   const MAX_NODES = 400;
@@ -63,6 +62,11 @@ async function collectDocumentContext(input: {
     return { value: '', byteLength: bytes.byteLength, truncated: true };
   };
   const registryKey = Symbol.for('com.yaklang.browser.context.registry.v1');
+  const pickerKey = Symbol.for('com.yaklang.browser.use.file-trigger')
+  const trigger = input.shared && Reflect.get(globalThis, pickerKey)
+  const fileForButton = (element: Element): HTMLInputElement | undefined =>
+    trigger && trigger === Reflect.get(globalThis, pickerKey) && trigger.button === element && trigger.valid()
+      ? trigger.field : undefined
   const nodes = new Map<string, Element>();
   const summaries = new Map<string, PageNodeSummary>();
   const fields = new Map<string, (expected?: string) => Element | null | undefined>();
@@ -97,7 +101,35 @@ async function collectDocumentContext(input: {
     const root = element.getRootNode() as Document | ShadowRoot;
     return trim(labelledBy.split(/\s+/).map((id) => root.getElementById(id)?.textContent || '').join(' '));
   };
+  const toolbarHints = new WeakMap<Element, { markup: string; name: string }>();
+  const uploadClose = (element: Element) => {
+    if (!input.shared || !(element instanceof HTMLElement)
+      || !/^(?:i|span|div|button)$/.test(element.localName)
+      || !/(^|[-_\s])close($|[-_\s])/i.test(element.className)
+      || !/^[×✕✖]?$/.test(element.textContent?.trim() || '')
+      || element.matches('[title],[aria-label],[aria-labelledby],[data-tooltip],[data-tip]')
+      || (element instanceof HTMLButtonElement && element.type !== 'button'
+        && (element.form !== null || element.hasAttribute('type') || element.hasAttribute('form')))
+      || element.closest('[inert],[aria-hidden="true"],[contenteditable],a,form [type="submit"]')
+      || element.parentElement?.closest('button,[role="button"]')) return false
+    // An untyped button submits only when associated with a form. Require
+    // a named close control inside the upload dialog, never a bare ×.
+    let inHeader = false
+    for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+      const classes = Array.from(parent.classList)
+      if (parent.matches('header') || classes.some(token => /(?:^|[-_])header$/i.test(token))) inHeader = true
+      const drawer = classes.some(token => /(?:^|[-_])drawer$/i.test(token))
+      if (parent.matches('dialog,[role="dialog"],[aria-modal="true"]')
+        || classes.some(token => /(?:^|[-_])(?:modal|dialog)$/i.test(token))
+        || (drawer && inHeader && element instanceof HTMLButtonElement)) {
+        return Boolean(parent.querySelector('input[type="file"]') && getComputedStyle(element).cursor === 'pointer')
+      }
+      if (drawer) return false
+    }
+    return false
+  }
   const accessibleName = (element: Element) => {
+    if (uploadClose(element)) return '关闭上传窗口'
     const labelledText = labelledByText(element);
     if (input.shared && labelledText) return labelledText;
     // Resolving the live labels collection can walk the document. Only
@@ -119,8 +151,24 @@ async function collectDocumentContext(input: {
         return before + ' ' + range.toString();
       }).join(' ')
       : '';
-    return trim(labels || element.getAttribute('alt')
+    const name = trim(labels || element.getAttribute('alt')
       || element.getAttribute('title') || element.getAttribute('placeholder') || (input.shared && element instanceof HTMLSelectElement ? element.name || element.id : element.textContent));
+    if (name || !input.shared || !element.matches('button,[role="button"]')) return name;
+    // Prefer an explicitly named icon. A description only names an otherwise
+    // anonymous button if it references a single tooltip, not form help text.
+    const icon = element.querySelector(':scope > :is(img,svg,[role="img"]):only-child:not([aria-hidden="true"])');
+    const iconName = icon && trim(icon.getAttribute('aria-label') || icon.getAttribute('alt') || icon.getAttribute('title'));
+    if (iconName) return iconName;
+    const hint = trim(element.getAttribute('data-tooltip') || element.getAttribute('data-tip')
+      || element.querySelector(':scope > svg:only-child > title')?.textContent);
+    if (hint && hint.length <= 80) return hint;
+    const id = element.getAttribute('aria-describedby')?.trim();
+    if (id && !/\s/.test(id)) {
+      const tooltip = (element.getRootNode() as Document | ShadowRoot).getElementById(id);
+      if (tooltip?.getAttribute('role') === 'tooltip') return trim(tooltip.textContent);
+    }
+    const known = toolbarHints.get(element);
+    return known && element.innerHTML === known.markup ? known.name : '';
   };
   // executeScript calls run separately. Keep these predicates and their DOM references
   // in the capture's isolated world, never in the observation sent to a client.
@@ -136,15 +184,87 @@ async function collectDocumentContext(input: {
   };
   const readOnly = (element: Element) => Boolean((element as HTMLInputElement).readOnly)
     || element.matches('[aria-readonly="true" i]');
+  const hasEditorMedia = (editor: HTMLElement) => Boolean(editor.querySelector(editor.matches('.ProseMirror')
+    ? 'video,figure,iframe,img:not(.ProseMirror-separator[alt=""]:not([src]):not([srcset]))'
+    : 'img,video,figure,iframe'))
+  // Non-editable placeholder widgets contribute textContent even when the
+  // editor contains zero characters. Never infer this from wording alone.
+  const placeholderOnly = (editor: HTMLElement) => {
+    const text = editor.textContent?.trim();
+    if (!text || text.length > 80 || hasEditorMedia(editor)) return false
+    const hints = editor.querySelectorAll<HTMLElement>('[data-placeholder],[class*="placeholder" i],.ProseMirror-widget,[contenteditable="false"]')
+    return Array.from(hints).some((hint) => {
+      if (hint.textContent?.trim() !== text) return false
+      if (!hint.isContentEditable && hint.matches('[data-placeholder],[class*="placeholder" i]')) return true
+      if (!/^请输入(?:文章)?正文[.。…]*$/.test(text)) return false
+      if (hint.matches('.ProseMirror-widget')) return true
+      return editor.matches('.ProseMirror') && !hint.isContentEditable
+        && !!editor.querySelector('br.ProseMirror-trailingBreak')
+    })
+  };
+  // A widget may remain mounted after Chromium inserts the first paragraph.
+  const isBodyHint = (node: Node) => node instanceof HTMLElement
+    && node.matches('[contenteditable="false"][class*="placeholder" i], [contenteditable="false"][data-placeholder]')
+    && !hasEditorMedia(node) && !node.querySelector('a,button,input,textarea')
+    && (node.matches('.ProseMirror-widget') || node.hasAttribute('data-placeholder'))
+  // Native multiline input in a plain PRE produces one DIV per line.
+  // A lone BR holds the caret, not another newline. Keep complex markup
+  // (media, hidden or unrecognized nested nodes) on the regular path.
+  const sourceLines = (editor: HTMLElement) => {
+    if (editor.localName !== 'pre') return
+    // A highlighted source may encode line endings in text nodes and end
+    // with a separate caret BR. Only trust explicit, visible line endings.
+    if (editor.lastChild instanceof HTMLBRElement && editor.firstChild instanceof HTMLDivElement) {
+      let source = ''
+      for (const line of editor.childNodes) {
+        if (line === editor.lastChild) break
+        if (!(line instanceof HTMLDivElement) || !line.textContent?.endsWith('\n')
+          || !isVisible(line) || !line.isContentEditable || getComputedStyle(line).opacity === '0'
+          || line.matches('[hidden],[aria-hidden="true"]')
+          || Array.from(line.querySelectorAll('*')).some(el => !(el instanceof HTMLSpanElement)
+            || !el.isContentEditable || !isVisible(el) || getComputedStyle(el).opacity === '0'
+            || el.matches('[hidden],[aria-hidden="true"]'))) return
+        source += line.textContent
+      }
+      return source
+    }
+    const lines: string[] = []
+    for (const line of editor.childNodes) {
+      if (line instanceof Text && lines.length === 0) {
+        lines.push(line.data)
+        continue
+      }
+      if (!(line instanceof HTMLDivElement) || line.hasAttributes() || !line.isContentEditable
+        || !isVisible(line) || getComputedStyle(line).display !== 'block') return
+      if (line.childElementCount && !(line.childNodes.length === 1 && line.firstChild instanceof HTMLBRElement)) return
+      lines.push(line.textContent ?? '')
+    }
+    return lines.join('\n')
+  }
   // Chromium renders adjacent paragraphs with two newlines for one Enter.
   // Compare logical paragraph boundaries while retaining actual blank paragraphs.
   const editorText = (editor: HTMLElement) => {
+    if (placeholderOnly(editor)) return '';
+    const source = sourceLines(editor)
+    if (source !== undefined) return source
     const blocks = Array.from(editor.childNodes);
-    if (blocks.length && blocks.every((block) => block instanceof HTMLParagraphElement)) {
-      return blocks.map((block) => block.childNodes.length === 1 && block.firstChild instanceof HTMLBRElement
-        ? '' : (block as HTMLParagraphElement).innerText).join('\n');
+    if (!blocks.length) return '';
+    const lines: string[] = [];
+    for (const block of blocks) {
+      if (isBodyHint(block)) continue
+      if (block instanceof HTMLParagraphElement || (editor.matches('.ProseMirror')
+        && block instanceof HTMLDivElement && block.isContentEditable
+        && !block.querySelector('p,div,ul,ol,table,img,video,figure,iframe'))) {
+        lines.push(block.childNodes.length === 1 && block.firstChild instanceof HTMLBRElement ? '' : block.innerText);
+      } else if (block instanceof HTMLElement && !block.isContentEditable && block.querySelector('img')) {
+        // A media card's controls change during upload. Preserve its place in
+        // the document without comparing toolbar labels as user-entered text.
+        lines.push('\uFFFC');
+      } else {
+        return editor.innerText;
+      }
     }
-    return editor.innerText;
+    return lines.join('\n');
   };
   const selectionKey = (options: HTMLOptionElement[]) => JSON.stringify(
     options.map((option) => [option.value, option.label]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
@@ -158,9 +278,27 @@ async function collectDocumentContext(input: {
       return element.validity.valid && element.value === expected;
     }
     const normalize = (text: string) => text.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ');
-    return element instanceof HTMLElement && element.isContentEditable && normalize(editorText(element)) === normalize(expected);
+    if (!(element instanceof HTMLElement) || !element.isContentEditable) return false
+    const actual = normalize(editorText(element))
+    const wanted = normalize(expected)
+    if (actual === wanted) return true
+    // Some ProseMirror editors retain an empty caret paragraph after a write.
+    // Keep every user-entered newline and compare the complete preceding text.
+    const last = element.lastElementChild
+    // This editor serializes its final caret as a bare <p><br></p>.
+    // Ignore exactly that one generated line, never trim the article.
+    if (element.matches('.ProseMirror') && last instanceof HTMLParagraphElement
+      && last === element.lastChild && last.childNodes.length === 1 && !last.hasAttributes()
+      && last.firstChild instanceof HTMLBRElement && !last.firstChild.hasAttributes()
+      && actual === wanted + '\n') return true
+    return element.matches('.ProseMirror') && last instanceof HTMLElement && last === element.lastChild
+      && last.matches('p,div') && !last.textContent && !hasEditorMedia(last)
+      && !!last.lastElementChild?.matches('br.ProseMirror-trailingBreak')
+      && Array.from(last.childNodes).every(child => child === last.lastElementChild
+        || (child instanceof HTMLElement && child.matches('span.ProseMirror-widget[contenteditable="false"]:empty')))
+      && (actual === wanted + '\n' || actual === wanted + '\n\n')
   };
-  const rowSelector = 'tr,li,[role="row"],[role="listitem"],[data-row-key],[data-row-id]';
+  const rowSelector = 'tr,li,[role="row"],[role="listitem"],[data-row-key],[data-row-id],article,[class$="-item"],[class*="-item "]'
   const rowHeading = (el: Element, row: Element | null) => {
     // A recycled row can keep both the button object and its generic label.
     // Compare a nearby heading, not the entire page or the field's own editable contents.
@@ -168,6 +306,8 @@ async function collectDocumentContext(input: {
     const headingText = (cell: Element | null) => cell && !cell.contains(el) && !cell.closest('[contenteditable]')
       && cell.closest(rowSelector) === row ? trim(cell.textContent) : '';
     if (row) {
+      const title = headingText(row.querySelector('h1,h2,h3,h4,h5,h6,[role="heading"],.title,[class$="-title"]'))
+      if (title) return title
       const header = headingText(row.querySelector('[role="rowheader"],th[scope="row"]'));
       if (header) return header;
       // Skip selection columns and the target's own cell in recycled grids.
@@ -291,6 +431,20 @@ async function collectDocumentContext(input: {
     const style = getComputedStyle(element);
     return element.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden';
   };
+  // Only accept a generated title when the editor itself still requires
+  // a title before saving. Re-evaluate the body and status at dispatch.
+  const defaultTitle = (field: Element) => {
+    if (!(field instanceof HTMLInputElement) || field.type !== 'text' || !isVisible(field)
+      || !/标题|title/i.test(field.placeholder)
+      || !/^(?:【无标题】|\[Untitled\])$/i.test(field.value)
+      || location.search || location.hash || field.closest('[contenteditable]')) return false
+    const bodies = Array.from(document.querySelectorAll<HTMLElement>('[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]'))
+      .filter(el => isVisible(el) && !el.parentElement?.isContentEditable)
+    if (bodies.length !== 1 || bodies[0].textContent?.trim() || hasEditorMedia(bodies[0])) return false
+    return Array.from(document.querySelectorAll('button,[role="status"],[role="button"]')).some(el =>
+      !el.closest('[contenteditable]') && isVisible(el)
+      && /^(?:(?:请先)?(?:填写|输入)(?:文章)?标题才(?:可|能)(?:自动)?保存|enter (?:a )?title to (?:auto)?save)$/i.test(el.textContent?.trim() || ''))
+  }
   const viaVisibleLabel = (element: Element) => element instanceof HTMLInputElement && element.type === 'file'
     && Array.from(element.labels || []).some((label) =>
       label.getClientRects().length > 0 && getComputedStyle(label).visibility === 'visible');
@@ -348,6 +502,7 @@ async function collectDocumentContext(input: {
       try { href = new URL(rawHref, location.href).href.slice(0, 2_048); } catch { href = rawHref.slice(0, 2_048); }
     }
     const control = element as HTMLInputElement;
+    const file = element instanceof HTMLInputElement && element.type === 'file' ? element : fileForButton(element)
     const summary: PageNodeSummary = {
       nodeId,
       semanticKey,
@@ -362,11 +517,14 @@ async function collectDocumentContext(input: {
       disabled: unavailable,
       ...(input.shared && readOnly(element) ? { readOnly: true } : {}),
       required: Boolean(control.required || element.getAttribute('aria-required') === 'true'),
-      ...(input.shared && element instanceof HTMLInputElement && element.type === 'file' ? {
-        fileInput: { accept: element.accept.slice(0, 240), multiple: element.multiple, directory: element.webkitdirectory,
-          selected_count: element.files?.length ?? 0, via_label: Boolean(viaLabel) },
+      ...(input.shared && file ? {
+        fileInput: { accept: file.accept.slice(0, 240), multiple: file.multiple, directory: file.webkitdirectory,
+          selected_count: file.files?.length ?? 0, via_label: Boolean(viaLabel), ...(file !== element ? { via_button: true } : {}) },
       } : {}),
-      ...(input.shared && element instanceof HTMLElement && element.isContentEditable ? { editable: true } : {}),
+      // Inline links and other controls inherit editability, but only the
+      // editing host owns the document and can receive a whole-body write.
+      ...(input.shared && element instanceof HTMLElement && element.isContentEditable
+        && (!element.parentElement?.isContentEditable || element === document.body) ? { editable: true } : {}),
       ...(input.shared && element instanceof HTMLSelectElement && visible ? {
         ...(element.multiple ? { multiple: true } : {}),
         options: Array.from(element.options).filter((option) => !option.closest('[hidden]')).slice(0, 16).map((option) => ({
@@ -450,11 +608,30 @@ async function collectDocumentContext(input: {
       'slider', 'spinbutton', 'searchbox']) roles.add(role);
   }
   const isControl = (element: Element) => {
+    if (input.shared?.editorOrigin && element === document.body && document.body.isContentEditable) return true;
     if (nativeControls.has(element.localName)) return true;
     const { getAttribute, hasAttribute } = Element.prototype;
     if (element.localName === 'a' && hasAttribute.call(element, 'href')) return true;
     const role = getAttribute.call(element, 'role');
     if (role && roles.has(role)) return true;
+    if (uploadClose(element)) return true
+    // The draft list exposes its actions as plain links inside a layout
+    // landmark. The cursor depends on the host stylesheet and is not a role.
+    if (input.shared && element.localName === 'a' && element.closest(rowSelector)
+      && /^(编辑(草稿|文章)?|edit( draft)?)$/i.test(element.textContent?.trim() || '')
+      && !element.closest('[inert],[aria-hidden="true"],[contenteditable]')) return true
+    // Some editors use a link without href or display the title as text until
+    // clicked. Only surface matching labels on an explicit query.
+    if (input.shared && input.filter && input.focus && element instanceof HTMLElement
+      && (element.localName === 'a' || (!element.childElementCount
+        && (element.localName === 'span' || element.localName === 'div')))
+      && !element.isContentEditable
+      && trim(element.textContent).toLowerCase().includes(input.focus)
+      && !element.closest('button,label,[role="button"],[role="link"],[contenteditable],[inert],[aria-hidden="true"]')
+      && !element.parentElement?.closest('a')) {
+      const cursor = getComputedStyle(element).cursor;
+      if (cursor === 'pointer' || (element.localName !== 'a' && cursor === 'text')) return true;
+    }
     return hasAttribute.call(element, 'contenteditable')
       && Element.prototype.matches.call(element, '[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]');
   };
@@ -577,6 +754,93 @@ async function collectDocumentContext(input: {
       current = walker.nextNode();
     }
   };
+  let hovered = 0
+  let identified = 0
+  let incomplete = false
+  if (input.shared && input.probeToolbar && input.focus && input.filter) {
+    // Only an explicit toolbar probe may fire hover events. Require a new
+    // visible tooltip adjacent to this button and retain the icon identity.
+    const grant = input.shared;
+    const valid = () => location.href === grant.url
+      && Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) === grant.id;
+    // Some toolbars park the same tooltip offscreen between hovers.
+    // Its wrapper may span the viewport even while the text is hidden.
+    const tips = () => Array.from(document.querySelectorAll('[role="tooltip"],[class$="-tooltip"],[class*="-tooltip "],.tippy-box'))
+      .flatMap((tip) => {
+        if (!isVisible(tip) || getComputedStyle(tip).opacity === '0') return [];
+        const text = trim(tip.textContent);
+        if (!text || text.length > 80) return [];
+        const walker = document.createTreeWalker(tip, NodeFilter.SHOW_TEXT);
+        const range = document.createRange();
+        const boxes: DOMRect[] = [];
+        for (let part = walker.nextNode(); part; part = walker.nextNode()) {
+          if (!part.nodeValue?.trim()) continue;
+          range.selectNodeContents(part);
+          boxes.push(...Array.from(range.getClientRects()).filter((box) =>
+            box.width > 0 && box.height > 0 && box.left < innerWidth && box.right > 0 && box.top < innerHeight && box.bottom > 0));
+        }
+        return boxes.length ? [{ tip, text, boxes }] : [];
+      });
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[role="toolbar"] button,[class*="toolbar" i] button,button[class*="toolbar" i]');
+    const deadline = performance.now() + 4_500;
+    for (const button of Array.from(buttons).slice(0, 24)) {
+      if (!valid()) return;
+      if (performance.now() >= deadline) {
+        incomplete = true
+        break
+      }
+      if (!isVisible(button) || disabled(button) || accessibleName(button)
+        || !button.querySelector('svg,img,i,[role="img"],[class*="icon" i]')) continue;
+      const rect = button.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      if (!button.contains(document.elementFromPoint(x, y))) continue;
+      const before = new Map(tips().map(({ tip, text }) => [tip, text]));
+      const fire = (type: string) => button.dispatchEvent(new MouseEvent(type, {
+        bubbles: type === 'mouseover' || type === 'mouseout', clientX: x, clientY: y, view: window,
+      }));
+      hovered++
+      fire('mouseover');
+      fire('mouseenter');
+      try {
+        const readHint = () => {
+          const names = new Set(tips().flatMap(({ tip, text, boxes }) =>
+            before.get(tip) !== text && boxes.some((box) => x >= box.left - 6 && x <= box.right + 6
+              && Math.min(Math.abs(box.top - rect.bottom), Math.abs(box.bottom - rect.top)) < 40) ? [text] : []));
+          return names.size === 1 ? [...names][0] : undefined
+        }
+        // Hidden tabs may throttle a 50 ms timer to a full second. React to
+        // the tooltip itself, including synchronous and CSS-transition cases.
+        const name = readHint() ?? await new Promise<string | undefined>(resolve => {
+          const check = () => {
+            if (!button.isConnected || !valid()) return finish()
+            const hint = readHint()
+            if (hint) finish(hint)
+          }
+          const observer = new MutationObserver(check)
+          const timeout = setTimeout(() => finish(valid() && button.isConnected ? readHint() : undefined), 250)
+          function finish(hint?: string) {
+            observer.disconnect()
+            clearTimeout(timeout)
+            document.removeEventListener('transitionend', check, true)
+            resolve(hint)
+          }
+          observer.observe(document, { childList: true, subtree: true, characterData: true,
+            attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'] })
+          document.addEventListener('transitionend', check, true)
+        })
+        if (!button.isConnected || !valid()) return
+        if (!name) continue
+        identified++
+        if (name.toLowerCase().includes(input.focus)) toolbarHints.set(button, { markup: button.innerHTML, name })
+      } finally {
+        if (button.isConnected && valid()) {
+          fire('mouseout');
+          fire('mouseleave');
+        }
+      }
+    }
+  }
   if (input.options.includeDom !== false) visitRoot(document, 0);
   // Controls associated by form=id may appear after the closing form tag.
   for (const form of annotated) {
@@ -848,7 +1112,18 @@ async function collectDocumentContext(input: {
     for (const event of events) window.addEventListener(event, stop, true);
     return { changed, stop };
   };
-  const registry = { captureId: input.captureId, nodes, summaries, fields, targets, rowMoved, disabled, readOnly, editorText, matchesValue, selectionKey,
+  const hasEditorSelection = (editor?: HTMLElement) => {
+    const selection = window.getSelection()
+    return !!editor && !!selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(editor)
+  }
+  const editorUnchanged = (pending: { ref: WeakRef<HTMLElement>; expected?: string }) => {
+    const editor = pending.ref.deref()
+    return !!editor?.isConnected && editor.isContentEditable && editor.ownerDocument === document
+      && pending.expected !== undefined && matchesValue(editor, pending.expected)
+  }
+  const pendingEditor = input.shared && Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.pending-editor'))
+  const registry = { captureId: input.captureId, nodes, summaries, fields, targets, rowMoved, disabled, readOnly, editorText, placeholderOnly, defaultTitle, hasEditorMedia, matchesValue, selectionKey,
+    fileForButton, editorUnchanged, hasEditorSelection, sourceLines,
     collect: input.shared ? collectDocumentContext : undefined,
     wake: input.watch ? watch() : undefined };
   Reflect.set(globalThis, registryKey, registry);
@@ -890,13 +1165,106 @@ async function collectDocumentContext(input: {
     }
     const hints = new Map(declarations.map(({ first, name }) => [first, { name, api, mode: 'dom_only' }]));
     const nodeLimit = filter ? QUERY_LIMIT : VIEW_LIMIT;
+    // Keep editor readback separate from truncated page text. Only return
+    // visible text and media positions, never HTML, image URLs or DOM IDs.
+    let remaining = 16_000;
+    const editors: { node_id: string; kind: string; text: string; empty: boolean; default_title?: boolean; changed_since_input?: boolean; selection_active?: boolean; value_matches_view?: boolean; formatting?: Record<string, number>; images: number; truncated: boolean }[] = [];
+    const editorFrames: string[] = []
+    if (input.editor) {
+      // Report eligibility separately from frame grants. Never read the
+      // content of an unshared frame or send its document URL or identifiers.
+      if (window === window.top) {
+        for (const frame of Array.from(document.querySelectorAll('iframe')).slice(0, 12)) {
+          if (!isVisible(frame)) editorFrames.push('hidden')
+          else if (frame.hasAttribute('sandbox')) editorFrames.push('sandboxed')
+          else {
+            const child = frame.contentDocument
+            if (!child || child.defaultView?.origin !== location.origin) editorFrames.push('unavailable')
+            else if (!child.body || child.readyState === 'loading') editorFrames.push('loading')
+            else if (child.body.isContentEditable) {
+              const source = child.location.href
+              editorFrames.push(source === location.href ? 'inherited_editor'
+                : source === 'about:blank' ? 'blank_editor' : source === 'about:srcdoc' ? 'srcdoc_editor' : 'same_origin_editor')
+            } else editorFrames.push('no_editable_body')
+          }
+        }
+      }
+      for (const node of ordered.slice(0, nodeLimit)) {
+        const el = registry.nodes.get(node.nodeId);
+        if (!(el instanceof HTMLElement) || !node.visible || el.closest('[inert],[aria-hidden="true"]')) continue;
+        const title = (el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && el.type === 'text'))
+          && /标题|\btitle\b/i.test(el.placeholder || node.accessibleName || '');
+        if (!title && !node.editable) continue;
+        let text = '';
+        let images = 0;
+        const formatting: Record<string, number> = {}
+        let truncated = false;
+        const add = (value: string) => {
+          if (value.length > remaining) truncated = true;
+          const part = value.slice(0, remaining);
+          text += part;
+          remaining -= part.length;
+        };
+        const visit = (item: Node, depth: number, mediaOnly = false) => {
+          if (truncated || depth > 64) { truncated = true; return; }
+          if (item.nodeType === Node.TEXT_NODE) {
+            if (!mediaOnly) add(item.nodeValue || '')
+            return
+          }
+          if (isBodyHint(item)) return
+          if (!(item instanceof HTMLElement) || item.matches('script,style,noscript,button,input,textarea,[hidden],[aria-hidden="true"]')) return;
+          const style = getComputedStyle(item);
+          if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0') return;
+          if (item.localName === 'br') {
+            if (!mediaOnly) add('\n')
+            return
+          }
+          if (item instanceof HTMLImageElement) {
+            if (item.matches('.cke_widget_drag_handler,.ProseMirror-separator[alt=""]:not([src]):not([srcset])')) return
+            add('[图片' + (++images) + ']')
+            return
+          }
+          // A non-editable widget can contain multiple photos alongside
+          // hidden previews, drag handles and buttons. Visit visible media only.
+          if (mediaOnly || (item.contentEditable === 'false' && item.querySelector('img'))) {
+            for (let child = item.firstChild; child && !truncated; child = child.nextSibling) visit(child, depth + 1, true)
+            return
+          }
+          if (item !== el && item.matches('h1,h2,h3,h4,h5,h6,strong,b,blockquote,ul,ol,li,code,pre,a[href],i,em')) {
+            const tag = item.localName === 'b' ? 'strong' : item.localName === 'i' ? 'em' : item.localName
+            formatting[tag] = (formatting[tag] || 0) + 1
+          }
+          const block = /^(block|list-item|table-row|flex|grid)$/.test(style.display);
+          if (block && text && !text.endsWith('\n')) add('\n');
+          const before = text.length;
+          for (let child = item.firstChild; child && !truncated; child = child.nextSibling) visit(child, depth + 1);
+          if (block && (text.length === before || !text.endsWith('\n'))) add('\n');
+        };
+        const generatedTitle = title && defaultTitle(el)
+        const source = sourceLines(el)
+        if (title) add(el.value);
+        else if (source !== undefined) add(source)
+        else if (!placeholderOnly(el)) visit(el, 0);
+        editors.push({
+          node_id: node.nodeId, kind: title ? 'title' : el.localName === 'pre' ? 'source' : 'body',
+          text, images, truncated, empty: !truncated && (!text.trim() || generatedTitle) && !hasEditorMedia(el),
+          ...(generatedTitle ? { default_title: true } : {}),
+          ...(!title && hasEditorSelection(el) ? { selection_active: true } : {}),
+          ...(pendingEditor?.grant === input.shared?.id && pendingEditor?.ref.deref() === el && !editorUnchanged(pendingEditor)
+            ? { changed_since_input: true } : {}),
+          ...(el.localName === 'pre' && !truncated ? { value_matches_view: matchesValue(el, text) } : {}),
+          ...(!title && el.localName !== 'pre' ? { formatting } : {}),
+        });
+        if (editors.length >= 8) break;
+      }
+    }
     const nodes = input.summary ? [] : ordered.slice(0, nodeLimit).map((node) => ({
       ...(hints.has(node.nodeId) ? { webmcp: hints.get(node.nodeId) } : {}),
       node_id: node.nodeId,
       tag: node.tag,
       label: label(node),
       ...(node.role ? { role: node.role } : {}),
-      ...(node.context && repeated.has(label(node)) ? { context: node.context } : {}),
+      ...(node.context && (repeated.has(label(node)) || (node.tag === 'a' && /^(编辑|edit)/i.test(label(node)))) ? { context: node.context } : {}),
       ...(node.expanded !== undefined ? { expanded: node.expanded } : {}),
       ...(node.selected !== undefined ? { selected: node.selected } : {}),
       ...(node.type ? { type: node.type } : {}),
@@ -905,6 +1273,7 @@ async function collectDocumentContext(input: {
       ...(node.range ? { range: node.range } : {}),
       ...(node.fileInput ? { file_input: node.fileInput } : {}),
       ...(node.editable ? { contenteditable: true } : {}),
+      ...(filter && !node.editable && (node.tag === 'div' || node.tag === 'span') ? { click_only: true } : {}),
       ...(node.multiple ? { multiple: true } : {}),
       ...(node.options ? { options: node.options } : {}),
       ...(node.optionsTruncated ? { options_truncated: true } : {}),
@@ -928,6 +1297,11 @@ async function collectDocumentContext(input: {
       feedback,
       visibility: document.visibilityState,
       nodes,
+      ...(input.editor ? { editors } : {}),
+      ...(editorFrames.length ? { editor_frames: editorFrames } : {}),
+      ...(input.probeToolbar ? { toolbar_probe: { hovered, identified, incomplete } } : {}),
+      ...(input.probeToolbar && document.hidden && matches.length === 0
+        ? { probe_status: 'page_hidden', hint: '页面在后台，无法确认悬停提示。恢复前台后再观察，不能按图标顺序猜测。' } : {}),
       ...(selectedNode ? { selection_id: selectionId, selected_node: selectedNode } : {}),
       truncated: bodyText.truncated || start > 0 || end < body.length
         || ordered.length > nodeLimit || limitsReached.size > 0,
@@ -1244,8 +1618,9 @@ export async function capturePageContext(options: PageContextOptions = {}, input
 
 async function operateRegisteredNode(input: {
   captureId: string; nodeId: string; operation: 'inspect' | PageNodeAction | 'scrollPage';
+  draftOnly?: boolean; emptyOnly?: boolean; editorSwitch?: boolean
   value?: string; deltaY?: number; feedback?: boolean; observing?: boolean; shared?: SharedDocument; actionId?: string;
-  inputOptions?: { native?: boolean; mode?: 'replace' | 'insert' | 'append' };
+  inputOptions?: { native?: boolean; fileBatch?: string; markdownHtml?: string; mode?: 'replace' | 'insert' | 'append' };
   inputPhase?: 'prepare' | 'commit' | 'readback';
   expectedValue?: string;
 }) {
@@ -1354,7 +1729,13 @@ async function operateRegisteredNode(input: {
     disabled: (element: Element) => boolean;
     readOnly: (element: Element) => boolean;
     editorText: (element: HTMLElement) => string;
+    hasEditorSelection: (editor?: HTMLElement) => boolean
+    editorUnchanged: (pending: { ref: WeakRef<HTMLElement>; expected?: string }) => boolean
+    sourceLines: (element: HTMLElement) => string | undefined
     matchesValue: (element: Element, expected: string) => boolean;
+    placeholderOnly: (element: HTMLElement) => boolean;
+    defaultTitle: (field: Element) => boolean
+    hasEditorMedia: (element: HTMLElement) => boolean
     recovered?: Map<string, Element>;
   } | undefined;
   if (input.operation === 'scrollPage') {
@@ -1414,7 +1795,25 @@ async function operateRegisteredNode(input: {
   };
   if (input.operation === 'inspect') return { ok: true as const, node };
   const control = element as HTMLInputElement;
+  // CSS :focus also depends on the foreground OS window. Check which
+  // editor actually owns the document focus, including open shadow roots.
+  const ownsFocus = () => {
+    let active = document.activeElement
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
+    return active === element
+  }
   if (input.operation === 'click') {
+    const focusEditor = shared && input.draftOnly && element instanceof HTMLElement && element.isContentEditable
+      && element.matches('[contenteditable]:is(div,p,body):is(:not([role]),[role="textbox"])')
+      && !element.closest('button,a,[role="button"],[role="link"]')
+    if (shared && input.draftOnly) {
+      const candidate = element.closest('button,a,[role="button"],input[type="submit"]') ?? element;
+      const labels = [focusEditor ? '' : node.accessibleName, focusEditor ? '' : candidate.textContent, candidate.getAttribute('title'),
+        candidate.getAttribute('aria-label'), candidate instanceof HTMLInputElement ? candidate.value : ''];
+      if (labels.some((label) => /发布|发表|提交审核|删除|清空|丢弃|覆盖草稿|publish|submitforreview|discard|delete/i.test((label || '').replace(/\s/g, '')))) {
+        return { ok: false as const, code: 'draft_only', message: '仅保存草稿，已阻止发布或破坏性操作' };
+      }
+    }
     const isClickable = () => {
       const style = getComputedStyle(element);
       return element.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden'
@@ -1471,9 +1870,31 @@ async function operateRegisteredNode(input: {
         return true;
       };
       if (!targetReceivesClick()) {
-        return { ok: false as const, code: 'node_obscured', message: '目标被弹窗遮挡或超出可点击区域' };
+        const outside = right <= left || bottom <= top
+        const hit = outside ? null : document.elementFromPoint(x, y)
+        const reason = outside ? '目标超出可见区域' : '命中 ' + (hit?.localName || '未知元素') + '，目标可能被遮挡'
+        const rect = [bounds.left, bounds.top, bounds.width, bounds.height].map(Math.round).join(',')
+        return { ok: false as const, code: 'node_obscured', message: reason + '。目标位置和尺寸（像素）' + rect + '。请重新观察，勿穿透点击' }
       }
       rememberTarget(element);
+      // Draft prose can mention publishing. Focusing the editor must not
+      // dispatch a click to an embedded link, button or upload widget.
+      if (focusEditor && element instanceof HTMLElement) {
+        element.focus({ preventScroll: true })
+        if (!ownsFocus()) return { ok: false as const, code: 'node_not_actionable', message: '正文未获得焦点' }
+        return { ok: true as const, node, feedbackVisible, dispatchedAt: Date.now() }
+      }
+      // Editor switches and JS-only edit links may open a new window. A synthetic click does
+      // not carry user activation. Return the hit-tested point before dispatch.
+      const editLink = element.matches('a:not([href])')
+        && /^(编辑(草稿|文章)?|edit( draft)?)$/i.test(element.textContent?.trim() || '')
+      if (window === window.top && input.actionId && (editLink || input.editorSwitch)) {
+        if (input.draftOnly && document.hidden) {
+          return { ok: false as const, code: 'page_hidden', message: '目标标签在后台，未点击。先选中此页并重新观察目标控件' }
+        }
+        return { ok: true as const, node, feedbackVisible, nativePoint: { x, y } };
+      }
+      if (input.inputPhase === 'prepare') return { ok: false as const, code: 'stale_node', message: '编辑链接已变化' };
       const pointer = {
         bubbles: true, cancelable: true, composed: true, button: 0,
         clientX: x, clientY: y,
@@ -1505,6 +1926,41 @@ async function operateRegisteredNode(input: {
           if (!currentTarget() || !isClickable() || element.closest('a[href]') !== anchor) return interrupted;
           backgroundUrl = anchor.href;
         }
+      } else if (input.draftOnly && element.matches('button,[role="button"]')
+        && /^(?:(?:选择|上传)(?:图片|文件)|(?:从)?本地上传|(?:choose|select|upload) (?:files?|images?)|local upload)$/i.test(summary.accessibleName?.trim() || '')) {
+        // Only associate the input synchronously activated by this exact button.
+        // A nearby hidden field, a detached chooser or multiple targets do not qualify.
+        const key = Symbol.for('com.yaklang.browser.use.file-trigger')
+        Reflect.deleteProperty(globalThis, key)
+        const inputs = new Set<HTMLInputElement>()
+        const record = (event: Event) => {
+          const field = event.composedPath()[0]
+          if (field instanceof HTMLInputElement && field.type === 'file' && field.isConnected) {
+            inputs.add(field)
+            event.preventDefault()
+          }
+        }
+        // Some upload buttons place a transparent file input over the label.
+        // Use the same hit-tested point as a pointer click, never a nearby input.
+        const fileAtPoint = () => {
+          const fields = element.querySelectorAll('input[type="file"]')
+          const field = fields[0]
+          return fields.length === 1 && field instanceof HTMLInputElement && receivesPoint(field, x, y) ? field : undefined
+        }
+        const overlay = fileAtPoint()
+        window.addEventListener('click', record, true)
+        try { click.call(overlay ?? element) } finally { window.removeEventListener('click', record, true) }
+        if (inputs.size === 1 && currentTarget() && isClickable()) {
+          const [field] = inputs
+          const { parentElement, form, accept, multiple } = field
+          const matchesTrigger = registry.targets.get(input.nodeId)
+          const valid = () => isSharedDocument() && matchesTrigger?.(element) && field.isConnected
+            && (!overlay || (field === overlay && targetReceivesClick() && fileAtPoint() === field))
+            && field.ownerDocument === document && field.parentElement === parentElement && field.form === form
+            && field.type === 'file' && field.accept === accept && field.multiple === multiple && !field.webkitdirectory
+            && !field.matches(':disabled') && !field.closest('[inert]')
+          if (valid()) Reflect.set(globalThis, key, { button: element, field, valid })
+        }
       } else {
         click.call(element);
       }
@@ -1530,13 +1986,191 @@ async function operateRegisteredNode(input: {
     }
     const textControl = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement;
     const richText = element instanceof HTMLElement && element.isContentEditable;
+    if (shared && richText && !summary.editable) {
+      return { ok: false as const, code: 'node_not_actionable', message: '目标不是独立编辑区，请选择正文输入框' }
+    }
+    if (shared && input.emptyOnly && (!input.inputPhase || input.inputPhase === 'prepare')
+      && ((textControl && element.value.trim() && !registry.defaultTitle(element)) || (richText && ((element.textContent?.trim() && !registry.placeholderOnly(element))
+        || registry.hasEditorMedia(element))))) {
+      return { ok: false as const, code: 'editor_not_empty', message: '新建稿件的字段已有内容，未覆盖。请确认独立空白页或继续其他平台。' };
+    }
+    if (shared && input.inputOptions?.mode === 'append' && (!input.inputPhase || input.inputPhase === 'prepare')) {
+      const selected = richText ? registry.hasEditorSelection(element)
+        : textControl && element.selectionStart !== element.selectionEnd
+      if (selected) {
+        return { ok: false as const, code: 'editor_selection', message: '正文仍有选区，未追加。请只读核对原文，不要输入字符来移动光标。' }
+      }
+      const pending = Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.pending-editor'))
+      if (pending?.grant === shared.id && pending.ref.deref() === element && !registry.editorUnchanged(pending)) {
+        return { ok: false as const, code: 'editor_changed', message: '正文与上次输入结果不一致，未追加。请只读核对原文。' }
+      }
+    }
+    // Text comparisons belong to one approved batch. Keep the editor reference
+    // for the live selection check even when file access is renewed.
+    const trackInput = (expected?: string) => {
+      const batch = input.inputOptions?.fileBatch
+      if (!batch || !shared || !richText) return
+      const key = Symbol.for('com.yaklang.browser.use.pending-editor')
+      clearTimeout(Reflect.get(globalThis, key)?.timer)
+      const timer = setTimeout(() => Reflect.deleteProperty(globalThis, key), 600_000)
+      Reflect.set(globalThis, key, { batch, grant: shared.id, ref: new WeakRef(element), expected, timer })
+    }
+    // Let the editor parse a formatted paste. Never assign its innerHTML,
+    // edit a nonempty selection, or retry as plain text after dispatch.
+    if (input.inputOptions?.markdownHtml) {
+      if (!shared || !richText || element.localName === 'pre' || element.contentEditable === 'plaintext-only') {
+        return { ok: false as const, code: 'node_not_actionable', message: '仅限支持格式粘贴的富文本正文，源码编辑器请直接输入原文' }
+      }
+      element.focus({ preventScroll: true })
+      const selection = window.getSelection()
+      if (!selection || !ownsFocus() || !currentTarget() || !writable() || !isSharedDocument()) {
+        return { ok: false as const, code: 'stale_node', message: '正文已变化，未粘贴' }
+      }
+      const append = input.inputOptions.mode === 'append'
+      if (!append && ((element.textContent?.trim() && !registry.placeholderOnly(element)) || registry.hasEditorMedia(element))) {
+        return { ok: false as const, code: 'editor_not_empty', message: '整段粘贴需要空白正文，已保留原内容' }
+      }
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      // An empty paragraph (even <p><br></p>) is a non-collapsed range.
+      // Editors may mirror that selection into the newly pasted content.
+      const block = append ? element.lastElementChild : element.firstElementChild
+      const emptyBlock = block instanceof HTMLElement && block.isContentEditable && block.matches('p,div')
+        && (!append || (!block.textContent && !registry.hasEditorMedia(block)))
+      if (emptyBlock) range.selectNodeContents(block)
+      range.collapse(!append || emptyBlock)
+      const before = element.textContent
+      selection.removeAllRanges()
+      selection.addRange(range)
+      // Some rich editors mirror the native selection asynchronously.
+      await new Promise<void>(resolve => setTimeout(resolve, 45))
+      if (!currentTarget() || !writable() || !isSharedDocument() || !ownsFocus() || before !== element.textContent
+        || !selection.rangeCount || !element.contains(selection.getRangeAt(0).commonAncestorContainer)
+        || !selection.isCollapsed || (!append && registry.hasEditorMedia(element))) {
+        return { ok: false as const, code: 'stale_node', message: '选区或正文已变化，未粘贴' }
+      }
+      const insertAfter = append ? (emptyBlock ? block.previousSibling : element.lastChild) : null
+      const html = input.inputOptions.markdownHtml
+      const data = new DataTransfer()
+      data.setData('text/html', html)
+      trackInput()
+      // Wait for the first content update, even when the paste handler
+      // schedules more than one microtask. A later selection alone is not
+      // evidence of a paste. Never touch it or a user's intervening input.
+      const stop = new AbortController()
+      const interrupt = () => stop.abort()
+      for (const action of ['keydown', 'pointerdown', 'beforeinput', 'focusout']) {
+        element.ownerDocument.addEventListener(action, interrupt, { capture: true, signal: stop.signal })
+      }
+      let updated = false
+      try {
+        const consumed = !element.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }))
+        if (!consumed) return { ok: false as const, code: 'action_unconfirmed', message: '编辑器未确认格式粘贴，请回读现状，不要重发或降为纯文字' }
+        if (element.textContent === before && !stop.signal.aborted) {
+          await new Promise<void>(resolve => {
+            const changes = new MutationObserver(() => {
+              if (element.textContent !== before) finish()
+            })
+            const finish = () => {
+              clearTimeout(timer)
+              changes.disconnect()
+              resolve()
+            }
+            const timer = setTimeout(finish, 100)
+            stop.signal.addEventListener('abort', finish, { once: true })
+            changes.observe(element, { childList: true, characterData: true, subtree: true })
+          })
+        } else {
+          await Promise.resolve()
+        }
+        updated = !stop.signal.aborted
+      } finally {
+        stop.abort()
+      }
+      if (updated && currentTarget() && isSharedDocument() && element.textContent !== before && element.textContent?.trim()) {
+        if (ownsFocus() && selection.rangeCount === 1 && !selection.isCollapsed) {
+          const ownRange = selection.getRangeAt(0) === range && element.contains(range.commonAncestorContainer)
+          // An editor can represent the final line breaks as empty paragraphs
+          // with no text nodes. Never trim spaces, inner breaks or the selection.
+          const end = selection.focusNode
+          const text = element.textContent
+          const pastedText = !append && selection.anchorNode === element && selection.anchorOffset === 0
+            && end instanceof Text && element.contains(end) && selection.focusOffset === end.length
+            && input.value.startsWith(text) && /^[\r\n]*$/.test(input.value.slice(text.length))
+            && selection.toString() === text && !registry.hasEditorMedia(element)
+          // Some editors select the newly pasted blocks after an image. Require
+          // the same boundary, the full original prefix and the exact rendered
+          // suffix. Range.toString() excludes visual line breaks between blocks.
+          const appendedBlocks = () => {
+            if (!insertAfter || selection.anchorNode !== element || !selection.anchorOffset
+              || element.childNodes[selection.anchorOffset - 1] !== insertAfter
+              || !(end instanceof Text) || !element.contains(end) || selection.focusOffset !== end.length) return false
+            const selected = selection.getRangeAt(0)
+            const suffix = selected.toString()
+            if (!suffix.trim() || text !== before + suffix
+              || selected.cloneContents().querySelector('img,video,figure,iframe,[contenteditable="false"]')) return false
+            const rendered = new DOMParser().parseFromString(html, 'text/html')
+            // Block editors may preserve the renderer's newlines inside lists
+            // and quotes or discard them. Never trim text inside a paragraph.
+            if (Array.from(rendered.body.children, child => child.textContent).join('') === suffix) return true
+            for (const container of rendered.querySelectorAll('body,ol,ul,blockquote')) {
+              for (const child of Array.from(container.childNodes)) {
+                if (child.nodeType === Node.TEXT_NODE && child.nodeValue === '\n') child.remove()
+              }
+            }
+            return rendered.body.textContent === suffix
+          }
+          if (ownRange || pastedText || appendedBlocks()) selection.collapseToEnd()
+        }
+        trackInput(registry.editorText(element))
+      }
+      showFeedback(element, '粘贴')
+      return { ok: true as const, node, feedbackVisible, formattedPaste: true as const, dispatchedAt: Date.now() }
+    }
     const inputError = () => ({ ok: false as const, code: 'input_rejected', message: '网页未保留所填内容，或字段校验未通过' });
     if (input.inputPhase === 'commit') {
       if (textControl) element.blur();
       return { ok: true as const, node, feedbackVisible };
     }
     if (input.inputPhase === 'readback') {
-      if (input.expectedValue === undefined || !registry.matchesValue(element, input.expectedValue)) return inputError();
+      if (input.expectedValue === undefined) return inputError()
+      if (!registry.matchesValue(element, input.expectedValue)) {
+        if (richText && element.localName === 'pre' && element.getAttribute('aria-invalid') !== 'true') {
+          const expected = input.expectedValue.replace(/\r\n?/g, '\n')
+          const actual = registry.editorText(element).replace(/\r\n?/g, '\n')
+          if (actual && actual !== expected && actual.replace(/\n+$/, '') === expected.replace(/\n+$/, '')) {
+            return { ok: false as const, code: 'action_unconfirmed', message: '源码已出现，但末尾换行与输入不符。请核对空行和光标位置，不要重发或接着传图' }
+          }
+        }
+        return inputError()
+      }
+      if (richText && element.localName === 'pre') trackInput(input.expectedValue)
+      // A rich editor can restore a stale caret after processing multiline
+      // input. Keep the next insertion after the appended paragraph. Never
+      // steal focus, override a selection, or move a caret in another editor.
+      const blankSourceLine = richText && element.localName === 'pre' && input.inputOptions?.mode !== 'insert'
+        && element.lastChild instanceof HTMLDivElement && !element.lastChild.hasAttributes()
+        && element.lastChild.childNodes.length === 1 && element.lastChild.firstChild instanceof HTMLBRElement
+        && input.expectedValue.endsWith('\n')
+      const highlightedEnd = richText && element.localName === 'pre' && input.inputOptions?.mode !== 'insert'
+        && element.lastChild instanceof HTMLBRElement && input.expectedValue.endsWith('\n')
+        && registry.sourceLines(element) !== undefined
+      if (richText && (input.inputOptions?.mode === 'append' || blankSourceLine || highlightedEnd)
+        && (element.getRootNode() as Document | ShadowRoot).activeElement === element) {
+        const selection = window.getSelection();
+        const last = element.lastChild;
+        if (highlightedEnd && selection?.isCollapsed && selection.anchorNode && element.contains(selection.anchorNode)) {
+          let end = last?.previousSibling
+          while (end?.lastChild) end = end.lastChild
+          if (end instanceof Text && end.data.endsWith('\n')) selection.collapse(end, end.length)
+        } else if (last instanceof HTMLElement && (blankSourceLine || last.localName === 'p' || (element.matches('.ProseMirror')
+          && last.localName === 'div' && !last.querySelector('p,div,ul,ol,table,img,video,figure,iframe')))
+          && last.isContentEditable && selection?.isCollapsed
+          && selection.anchorNode && element.contains(selection.anchorNode)) {
+          const offset = last.lastChild instanceof HTMLBRElement ? last.childNodes.length - 1 : last.childNodes.length;
+          selection.collapse(last, offset);
+        }
+      }
       showFeedback(element, '输入');
       rememberTarget(element);
       const rangeValue = element instanceof HTMLInputElement && element.type === 'range' ? element.value : undefined;
@@ -1633,6 +2267,18 @@ async function operateRegisteredNode(input: {
         const selection = window.getSelection();
         if (!selection) return inputError();
         const caret = selection.rangeCount ? selection.getRangeAt(0) : undefined;
+        // A range selected for a local correction must not cause a subsequent
+        // whole-editor write to discard the rest of a mixed-media document.
+        if (input.inputOptions.mode === 'replace' && caret && !caret.collapsed
+          && element.contains(caret.commonAncestorContainer) && element.querySelector('img,video,figure')) {
+          const all = document.createRange();
+          all.selectNodeContents(element);
+          if (caret.compareBoundaryPoints(Range.START_TO_START, all) !== 0
+            || caret.compareBoundaryPoints(Range.END_TO_END, all) !== 0) {
+            return { ok: false as const, code: 'partial_selection',
+              message: '图文编辑器只选中了部分内容。replace 会覆盖整篇文章，已停止。局部替换请确认选区后使用 insert。' };
+          }
+        }
         if (input.inputOptions.mode === 'insert' && caret && element.contains(caret.commonAncestorContainer)) {
           const prefix = document.createRange();
           prefix.selectNodeContents(element);
@@ -1657,6 +2303,7 @@ async function operateRegisteredNode(input: {
           }
         }
       }
+      if (richText && element.localName === 'pre') trackInput()
       return { ok: true as const, node, expectedValue: expected, feedbackVisible };
     }
     if (input.inputOptions) {
@@ -1808,7 +2455,9 @@ export async function setSharedPageGrant(target: BrowserTarget, shared: SharedDo
       const key = Symbol.for('com.yaklang.browser.use.grant.v1');
       if (enabled) {
         if (location.href !== shared.url) return false;
-        if (window !== window.top && globalThis.origin !== new URL(shared.url).origin) return false;
+        if (window !== window.top && globalThis.origin !== (shared.editorOrigin ?? new URL(shared.url).origin)) return false;
+        if (shared.editorOrigin && (!document.body?.isContentEditable || !window.frameElement
+          || window.frameElement.hasAttribute('sandbox') || window.parent !== window.top)) return false;
         if (Reflect.get(globalThis, key) === shared.id) return true;
         Reflect.set(globalThis, key, shared.id);
       } else if (Reflect.get(globalThis, key) === shared.id) {
@@ -1821,6 +2470,10 @@ export async function setSharedPageGrant(target: BrowserTarget, shared: SharedDo
       Reflect.get(globalThis, Symbol.for('com.yaklang.browser.context.registry.v1'))?.wake?.stop();
       Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.context.registry.v1'));
       Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.use.markers'));
+      Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.use.file-trigger'))
+      const checkpoint = Symbol.for('com.yaklang.browser.use.pending-editor')
+      clearTimeout(Reflect.get(globalThis, checkpoint)?.timer)
+      Reflect.deleteProperty(globalThis, checkpoint)
       Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.use.selections'));
       const compositionKey = Symbol.for('com.yaklang.browser.use.composing');
       const cleanupKey = Symbol.for('com.yaklang.browser.use.composing.cleanup');
@@ -1901,15 +2554,15 @@ async function collectAgain(input: Parameters<typeof collectDocumentContext>[0])
 }
 
 export async function observeSharedPage(target: BrowserTarget, shared: SharedDocument, captureId: string,
-  { selectionId, focus, filter, summary, reuse }: {
-    selectionId?: string; focus?: string; filter?: boolean; summary?: boolean; reuse?: boolean;
+  { selectionId, focus, filter, summary, reuse, probeToolbar, editor }: {
+    selectionId?: string; focus?: string; filter?: boolean; summary?: boolean; reuse?: boolean; probeToolbar?: boolean; editor?: boolean;
   }) {
   const read = async (func: typeof collectAgain) => {
     const [injection] = await browser.scripting.executeScript({
       target: scriptingTarget(target),
       world: 'ISOLATED',
       func,
-      args: [{ options: { includeDom: true }, captureId, shared, selectionId, focus, filter, summary, watch: Boolean(focus && !filter) }],
+      args: [{ options: { includeDom: true }, captureId, shared, selectionId, focus, filter, summary, probeToolbar, editor, watch: Boolean(focus && !filter) }],
     });
     return injection?.result;
   };
@@ -1959,12 +2612,12 @@ export async function checkSharedFields(target: BrowserTarget, shared: SharedDoc
 export async function actOnSharedPage(
   target: BrowserTarget,
   shared: SharedDocument,
-  action: { captureId: string; nodeId: string; operation: PageNodeAction; value?: string;
-    inputOptions?: { native?: boolean; mode?: 'replace' | 'insert' | 'append' } }
+  action: { captureId: string; nodeId: string; operation: PageNodeAction; value?: string; draftOnly?: boolean; emptyOnly?: boolean; editorSwitch?: boolean
+    inputOptions?: { native?: boolean; fileBatch?: string; markdownHtml?: string; mode?: 'replace' | 'insert' | 'append' } }
     | { operation: 'scrollPage'; deltaY: number },
   observing = false,
   actionId?: string,
-  hooks?: { beforeClick?: () => Promise<void>; recheck?: () => Promise<void>; onChecked?: (expected: string) => void },
+  hooks?: { switchTarget?: (tabId: number, url: string) => Promise<unknown>; draftEditors?: string[]; beforeClick?: () => Promise<void>; recheck?: () => Promise<void>; onChecked?: (expected: string) => void },
 ) {
   const input = 'captureId' in action ? action : { ...action, captureId: '', nodeId: '' };
   const feedback = ('captureId' in action || observing) && await trackActionFeedback(target, 'ISOLATED', observing).catch(() => false);
@@ -2013,6 +2666,66 @@ export async function actOnSharedPage(
     }
   }
   let inputMethod: 'script' | 'native' | undefined;
+  if (result.nativePoint) {
+    const debuggee = { tabId: target.tabId };
+    try {
+      await browser.debugger.attach(debuggee, '1.3');
+    } catch {
+      throw new ExtensionError('native_input_unavailable', '无法确认编辑链接可用，未点击。请检查当前标签页。');
+    }
+    let opened = false;
+    let switched: { tabId: number; url: string } | undefined
+    let awaitingTab: number | undefined
+    const onCreated = (event: { sourceTabId: number; sourceFrameId: number; tabId: number; url: string }) => {
+      if (event.sourceTabId !== target.tabId || event.sourceFrameId !== target.frameId) return
+      switched = !opened && action.operation === 'click' && action.draftOnly
+        ? { tabId: event.tabId, url: event.url } : undefined
+      awaitingTab = switched && (!event.url || event.url === 'about:blank') ? event.tabId : undefined
+      opened = true
+    }
+    const onCommitted = (event: { tabId: number; frameId: number; url: string }) => {
+      if (event.tabId !== awaitingTab || event.frameId !== 0 || event.url === 'about:blank') return
+      if (switched) switched.url = event.url
+      awaitingTab = undefined
+    }
+    try {
+      await hooks?.recheck?.();
+      const prepared = await operate('prepare');
+      const frame = await browser.webNavigation.getFrame({ tabId: target.tabId, frameId: target.frameId });
+      if (!frame || frame.documentId !== target.documentId || frame.url !== shared.url || !prepared.nativePoint) {
+        throw new ExtensionError('stale_document', '原编辑控件已变化，请重新观察');
+      }
+      browser.webNavigation.onCreatedNavigationTarget.addListener(onCreated);
+      browser.webNavigation.onCommitted.addListener(onCommitted)
+      const params = { ...prepared.nativePoint, button: 'left', clickCount: 1 };
+      const dispatchedAt = Date.now();
+      try {
+        await browser.debugger.sendCommand(debuggee, 'Input.dispatchMouseEvent', { ...params, type: 'mousePressed' });
+        await browser.debugger.sendCommand(debuggee, 'Input.dispatchMouseEvent', { ...params, type: 'mouseReleased' });
+      } catch {
+        throw new ExtensionError('action_unconfirmed', '编辑链接点击结果未确认，请检查页面，不能重复点击');
+      }
+      for (let i = 0; i < 25 && !opened; i++) await new Promise<void>((resolve) => setTimeout(resolve, 60));
+      for (let i = 0; i < 20 && awaitingTab !== undefined; i++) await new Promise<void>((resolve) => setTimeout(resolve, 60))
+      const destination = switched
+      const switching = action.operation === 'click' && action.editorSwitch
+      const draftLink = destination && !switching
+        ? draftEditorLink(shared.url, destination.url, hooks?.draftEditors ?? []) : undefined
+      const next = destination && (switching || draftLink)
+        ? await hooks?.switchTarget?.(destination.tabId, destination.url) : undefined
+      return {
+        status: 'dispatched', node_id: input.nodeId, label: prepared.node.accessibleName || prepared.node.text, dispatchedAt, backgroundUrl: undefined,
+        feedback_visible: prepared.feedbackVisible, preview_ready: Boolean(actionId),
+        new_tab: opened ? 'observed' : 'unconfirmed', automatic_replay_allowed: false, requires_observation: true,
+        ...(draftLink && destination === switched ? { draft_editor_url: draftLink } : {}),
+        ...(next && destination === switched ? { switch_target: next, next_tool: 'browser_open' } : {}),
+      };
+    } finally {
+      browser.webNavigation.onCreatedNavigationTarget.removeListener(onCreated);
+      browser.webNavigation.onCommitted.removeListener(onCommitted)
+      await browser.debugger.detach(debuggee).catch(() => undefined);
+    }
+  }
   if ('nativeInput' in result && result.nativeInput) {
     const debuggee = { tabId: target.tabId };
     try {
@@ -2024,7 +2737,10 @@ export async function actOnSharedPage(
       await hooks?.recheck?.();
       const prepared = await operate('prepare');
       const frame = await browser.webNavigation.getFrame({ tabId: target.tabId, frameId: target.frameId });
-      if (frame?.documentId !== target.documentId || frame?.url !== shared.url || prepared.expectedValue === undefined) {
+      // An editor populated with document.open() has its parent's live
+      // location, but the original blank navigation and document ID.
+      const navigationUrl = shared.editorOrigin ? 'about:blank' : shared.url;
+      if (frame?.documentId !== target.documentId || frame?.url !== navigationUrl || prepared.expectedValue === undefined) {
         throw new ExtensionError('stale_document', '目标输入框已变化，请重新观察');
       }
       try {
@@ -2055,7 +2771,8 @@ export async function actOnSharedPage(
     };
   }
   return {
-    status: action.operation === 'click' || action.operation === 'scroll' ? 'dispatched' : 'applied',
+    status: action.operation === 'click' || action.operation === 'scroll' || result.formattedPaste ? 'dispatched' : 'applied',
+    ...(result.formattedPaste ? { requires_observation: true, value_checked: false, automatic_replay_allowed: false } : {}),
     node_id: action.nodeId,
     ...(result.node?.recovered ? { recovered: true } : {}),
     label: result.node?.accessibleName || result.node?.text || result.node?.selectorHint || '',

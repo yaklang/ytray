@@ -33,6 +33,7 @@ namespace YTray.Core.BrowserUse
         internal bool IsConnected => _ready && !_closed;
         internal bool SupportsChannels { get; }
         internal bool SupportsOpenOptions { get; }
+        private bool SupportsEditorSwitch { get; }
 
         internal BrowserUseInstanceConnection(NamedPipeServerStream pipe, JObject hello, BrowserUseEnrollment? enrollment)
         {
@@ -43,6 +44,7 @@ namespace YTray.Core.BrowserUse
                 throw new InvalidDataException("This browser instance was not enrolled by YTray.");
             Id = id;
             SupportsChannels = hello["page_channels"]?.Type == JTokenType.Boolean && hello.Value<bool>("page_channels");
+            SupportsEditorSwitch = hello["editor_switch"]?.Type == JTokenType.Boolean && hello.Value<bool>("editor_switch");
             SupportsOpenOptions = hello["open_options"]?.Type == JTokenType.Boolean && hello.Value<bool>("open_options");
         }
 
@@ -104,7 +106,7 @@ namespace YTray.Core.BrowserUse
         }
 
         internal async Task<(string RequestId, string PageId)> OpenAsync(Uri url, CancellationToken cancellation,
-            bool background = true, string? groupName = null, string? groupId = null)
+            bool background = true, string? groupName = null, string? groupId = null, JArray? automaticGroups = null, string? switchAction = null)
         {
             if ((background || groupName != null || groupId != null) && !SupportsOpenOptions)
                 throw new BrowserUseException("extension_update_required", "Update the browser extension to open background tabs or use tab groups.", Id);
@@ -112,6 +114,13 @@ namespace YTray.Core.BrowserUse
             if (SupportsOpenOptions) options["background"] = background;
             if (groupName != null) options["group_name"] = groupName;
             if (groupId != null) options["group_id"] = groupId;
+            if (automaticGroups != null) options["automatic_groups"] = automaticGroups;
+            if (switchAction != null)
+            {
+                if (!SupportsEditorSwitch)
+                    throw new BrowserUseException("extension_update_required", "Update the extension to follow an editor switch.", Id);
+                options["switch_action_id"] = switchAction;
+            }
             var pending = new PendingOpen(url);
             lock (_gate)
             {

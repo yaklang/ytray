@@ -2,7 +2,7 @@
   "name": "yakit-chrome-client",
   "description": "Yakit Browser Extension",
   "private": true,
-  "version": "0.2.27",
+  "version": "0.2.54",
   "type": "module",
   "packageManager": "pnpm@10.28.2",
   "scripts": {
@@ -33,7 +33,7 @@
     "verify:agent-contract:aesrsa": "node scripts/verify-aesrsa-transaction.mjs",
     "verify:agent-contract:holdout": "AGENT_CONTRACT_HOLDOUT_ONLY=1 EXTENSION_PATH=.output/chrome-mv3-enterprise node scripts/verify-ui.mjs",
     "verify:g4": "node scripts/verify-g4-protocols.mjs",
-    "verify:browser-use": "pnpm build:enterprise && node scripts/verify-browser-use-tabs.mjs",
+    "verify:browser-use": "pnpm build:enterprise && node scripts/verify-browser-use-upgrade.mjs && node scripts/verify-browser-use-tabs.mjs",
     "verify:native": "node scripts/verify-native-host.mjs",
     "postinstall": "wxt prepare"
   },
@@ -46,13 +46,16 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.24.0",
+    "markdown-it": "^14.3.4",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
+    "tldts": "^7.6.10",
     "uuid": "^14.0.1",
     "valibot": "^1.4.2"
   },
   "devDependencies": {
     "@types/jsrsasign": "10.5.15",
+    "@types/markdown-it": "^14.2.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",

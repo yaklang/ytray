@@ -61,6 +61,7 @@ namespace YTray.Core.BrowserUse
         private int _captureFrame;
         private TaskCompletionSource<JObject>? _pending;
         private string? _pendingId;
+        private readonly HashSet<string> _expiredReads = new HashSet<string>();
         private string? _pendingCaptureId;
         private readonly bool _managed;
         private volatile bool _closed;
@@ -77,6 +78,7 @@ namespace YTray.Core.BrowserUse
         internal bool SupportsVerificationHandoff { get; }
         internal bool SupportsFiles { get; }
         internal bool SupportsAppend { get; }
+        internal bool SupportsMarkdownPaste { get; }
         internal bool SupportsFill { get; }
         internal bool SupportsTargetedObservation { get; }
         internal string WorkflowScope { get; }
@@ -116,6 +118,7 @@ namespace YTray.Core.BrowserUse
             SupportsTargetedObservation = share["targeted_observation"]?.Type == JTokenType.Boolean && share.Value<bool>("targeted_observation");
             SupportsFill = _managed && SupportsActionEvidence && SupportsVerificationHandoff
                 && share["form_fill"]?.Type == JTokenType.Boolean && share.Value<bool>("form_fill");
+            SupportsMarkdownPaste = SupportsActionEvidence && share["markdown_paste"]?.Type == JTokenType.Boolean && share.Value<bool>("markdown_paste");
             SupportsAppend = SupportsActionEvidence && share["append_input"]?.Type == JTokenType.Boolean && share.Value<bool>("append_input");
             var url = ReadString(share, "url", 8_192);
             Origin = ReadOrigin(url);
@@ -133,6 +136,8 @@ namespace YTray.Core.BrowserUse
                 ["managed"] = _managed,
                 ["query_supported"] = SupportsTargetedObservation,
             };
+            if (share["extension_version"]?.Type == JTokenType.String && Version.TryParse((string?)share["extension_version"], out var version))
+                _info["extension_version"] = version.ToString();
             WorkflowScope = Id;
             if (_managed && share["group_id"] != null)
             {
@@ -253,7 +258,9 @@ namespace YTray.Core.BrowserUse
                     if (_selections.Count > 12) _selections.RemoveLast();
                     return;
                 }
-                if ((string?)response["type"] != "response" || _pending == null || (string?)response["id"] != _pendingId
+                if (type == "response" && response["id"]?.Type == JTokenType.String && _expiredReads.Remove((string)response["id"]!))
+                    return;
+                if (type != "response" || _pending == null || (string?)response["id"] != _pendingId
                     || (!(response["result"] is JObject) && !(response["error"] is JObject)))
                     throw new InvalidDataException("Unexpected Browser Use response");
                 reply = _pending;
@@ -323,7 +330,31 @@ namespace YTray.Core.BrowserUse
             }
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
-            using var abort = deadline.Token.Register(Dispose);
+            // A slow snapshot must not revoke the tab grant. Only a completed
+            // read request can be abandoned. Failed writes and actions whose
+            // effects are uncertain still close the channel.
+            var sent = false;
+            using var abort = deadline.Token.Register(() =>
+            {
+                var readOnly = Volatile.Read(ref sent) && method == "observe" && arguments.Value<bool?>("probe_toolbar") != true;
+                lock (_gate)
+                {
+                    if (_pending != reply) return;
+                    // Bound the outstanding IDs if the worker stops responding.
+                    if (readOnly && _expiredReads.Count < 4)
+                    {
+                        _expiredReads.Add(id);
+                        _pending = null;
+                        _pendingId = null;
+                        InvalidateCapture();
+                    }
+                    else readOnly = false;
+                }
+                if (readOnly)
+                    reply.TrySetException(new BrowserUseException("page_timeout",
+                        "The observation timed out. Observe this same page again before acting."));
+                else Dispose();
+            });
             JObject response;
             try
             {
@@ -333,6 +364,7 @@ namespace YTray.Core.BrowserUse
                 }).ConfigureAwait(false);
                 if (stopWaiting != null && await Task.WhenAny(reply.Task, stopWaiting).ConfigureAwait(false) == stopWaiting)
                     await WriteRequestAsync(new JObject { ["type"] = "cancel_observation", ["id"] = id }).ConfigureAwait(false);
+                Volatile.Write(ref sent, true);
                 response = await reply.Task.ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException || error is ObjectDisposedException || error is OperationCanceledException)

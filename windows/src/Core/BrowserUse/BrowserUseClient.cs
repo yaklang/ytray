@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -13,9 +14,11 @@ namespace YTray.Core.BrowserUse
     {
         internal DateTimeOffset Expires;
         internal bool CanAsk;
+        // Opaque correlation only. Never forward an MCP session ID to the extension.
+        internal readonly string EditorScope = Guid.NewGuid().ToString("N");
         internal readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<bool>> Waits = new();
         private readonly SemaphoreSlim _opens = new SemaphoreSlim(1, 1);
-        private readonly List<(string Task, string Instance, string Id)> _groups = new();
+        private readonly List<(string Task, string Site, string Instance, string Id)> _groups = new();
         private readonly object _viewLock = new();
         // A baseline is only a returned view, never a grant to use its old references.
         private readonly List<(JObject View, string Scope, string? Document)> _views = new();
@@ -46,7 +49,7 @@ namespace YTray.Core.BrowserUse
                 // Partial projections cannot serve as a full baseline. A standalone
                 // full observation is detached and serialized once by the caller.
                 // Patches mutate the reply below, so preserve their unmodified view.
-                if (detail == "interactive" || detail == "summary") return;
+                if (detail == "interactive" || detail == "summary" || detail == "editor") return;
                 var snapshot = takeOwnership && detail == "full" ? view : new JObject(view);
                 _views.Insert(0, (snapshot, scope, document));
                 if (_views.Count > 4) _views.RemoveAt(4);
@@ -86,38 +89,61 @@ namespace YTray.Core.BrowserUse
             }
         }
 
+        // Use the host only. A draft title, path, query or task ID must not enter the tab strip.
+        private static (string Site, string Title) AutomaticGroup(string? url)
+        {
+            var host = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host.ToLowerInvariant().TrimEnd('.') : "";
+            var title = host.Length == 0 ? "YTray" : "YTray · " + host;
+            return (host, title.Length > 80 ? title.Substring(0, 79) + "…" : title);
+        }
+
         internal async Task<JObject> OpenAsync(JObject args, Func<JObject, Task<JObject>> open, CancellationToken token)
         {
             var input = new JObject(args);
             var task = (string?)input["task_id"] ?? "";
             input.Remove("task_id");
-            if (input["group_name"] != null || input["group_id"] != null)
+            input.Remove("automatic_groups");
+            if (input["switch_action_id"] != null || input["group_name"] != null || input["group_id"] != null)
                 return await open(input).ConfigureAwait(false);
 
             await _opens.WaitAsync(token).ConfigureAwait(false);
             try
             {
                 var instance = (string?)input["instance_id"];
-                var existing = _groups.FindIndex(g => g.Task == task && (instance == null ||
-                    string.Equals(g.Instance, instance, StringComparison.OrdinalIgnoreCase)));
-                if (existing >= 0 && input["runtime_id"] == null && input["environment_id"] == null)
+                var (site, title) = AutomaticGroup((string?)input["url"]);
+                var existing = -1;
+                if (input["runtime_id"] == null && input["environment_id"] == null)
                 {
-                    input["instance_id"] = _groups[existing].Instance;
-                    input["group_id"] = _groups[existing].Id;
+                    instance ??= _groups.Find(g => g.Task == task).Instance;
+                    if (instance != null)
+                    {
+                        input["instance_id"] = instance;
+                        existing = _groups.FindIndex(g => g.Task == task && g.Site == site &&
+                            string.Equals(g.Instance, instance, StringComparison.OrdinalIgnoreCase));
+                    }
                 }
-                else input["group_name"] = "YTray · " + Guid.NewGuid().ToString("N").Substring(0, 6);
+                if (existing >= 0) input["group_id"] = _groups[existing].Id;
+                else
+                {
+                    // Older extensions use the host label. Only the extension has the
+                    // public suffix list to match sibling hosts in this task.
+                    input["group_name"] = title;
+                    input["automatic_groups"] = new JArray(_groups
+                        .Where(g => g.Task == task && string.Equals(g.Instance, instance, StringComparison.OrdinalIgnoreCase))
+                        .Select(g => g.Id).Distinct());
+                }
 
                 JObject opened;
                 try { opened = await open(input).ConfigureAwait(false); }
                 catch (BrowserUseException e) when (e.Code == "group_unavailable" && input["group_id"] != null)
                 {
-                    _groups.RemoveAt(existing);
+                    _groups.RemoveAll(g => g.Id == (string?)input["group_id"]);
                     throw; // Opening a tab may already have succeeded. Never replay it.
                 }
                 if (opened["instance_id"]?.Value<string>() is string id && opened["group_id"]?.Value<string>() is string group)
                 {
-                    _groups.RemoveAll(g => g.Task == task && g.Instance == id);
-                    _groups.Insert(0, (task, id, group));
+                    _groups.RemoveAll(g => g.Task == task && g.Site == site && g.Instance == id);
+                    _groups.Insert(0, (task, site, id, group));
                     if (_groups.Count > 64) _groups.RemoveAt(64);
                 }
                 return opened;

@@ -562,7 +562,7 @@ namespace YTray.Core.BrowserUse
                         ["pages"] = pages,
                         ["hint"] = pages.Count == 0
                             ? group != null ? "Group unavailable. List shared pages before continuing. Do not replay writes."
-                            : "Open an HTTP(S) tab in a browser launched by YTray. For an existing unmanaged browser, use the extension's Share this page button."
+                            : "Check browser_list_instances once. If extension_ready=false, stop and restore the original session in YTray. Do not switch profiles. If connected, open an HTTP(S) tab. For an unmanaged browser, use Share this page."
                             : null,
                     });
                 }
@@ -574,6 +574,18 @@ namespace YTray.Core.BrowserUse
                         var startedAt = Stopwatch.GetTimestamp();
                         var opened = await client.OpenAsync(arguments, async input =>
                         {
+                            // A client can leave grouping to the host. A popup still
+                            // belongs to the click's scope, never a new site group.
+                            if (input["switch_action_id"] is JValue follow && input["group_id"] == null)
+                            {
+                                var click = _workflow.FindAction((string)follow!);
+                                if (click.Method != "click" || click.InstanceId != Guid.Parse((string)input["instance_id"]!)
+                                    || !_sessions.TryGetValue(click.PageId, out var source) || !source.IsConnected
+                                    || source.WorkflowScope != click.Scope || source.DocumentVersion != click.DocumentVersion)
+                                    throw new BrowserUseException("target_unavailable", "The editor switch source is no longer available.");
+                                if (source.Info["group_id"] is JValue sourceGroup)
+                                    input["group_id"] = sourceGroup.DeepClone();
+                            }
                             var group = (string?)input["group_id"];
                             using var operation = group == null ? null : _workflow.Enter(BrowserUseWorkflow.GroupScope(
                                 Guid.Parse((string)input["instance_id"]!), Guid.Parse(group)));
@@ -632,10 +644,15 @@ namespace YTray.Core.BrowserUse
                     return await RequestFilesAsync(session, client, arguments, askFiles, cancellation).ConfigureAwait(false);
                 if (method == "set_files" && !session.OwnsFiles(client, arguments["file_ids"]!))
                     throw new BrowserUseException("files_expired", "Use files approved for this page in the same MCP session.");
+                if (method == "type" && arguments["format"] != null && !session.SupportsMarkdownPaste)
+                    throw new BrowserUseException("extension_update_required", "Update the extension before pasting formatted Markdown.");
                 if (method == "type" && (string?)arguments["mode"] == "append" && !session.SupportsAppend)
                     throw new BrowserUseException("extension_update_required", "Update the extension before appending text.");
                 if (method == "fill" && !session.SupportsFill)
                     throw new BrowserUseException("extension_update_required", "Use browser_type individually or update the managed extension.");
+                if ((method == "observe" && (string?)arguments["detail"] == "editor")
+                    || (method == "click" && (bool?)arguments["draft_only"] == true))
+                    arguments["editor_scope"] = client.EditorScope;
                 if (method is "click" or "type" or "fill" or "scroll" or "set_files")
                 {
                     return await RunPageActionAsync(session, method, arguments, cancellation).ConfigureAwait(false);
@@ -644,7 +661,7 @@ namespace YTray.Core.BrowserUse
                 var detail = (string?)arguments["detail"] ?? "full";
                 var since = (string?)arguments["since_capture"];
                 // An older extension may ignore the hint. Project still enforces the requested detail.
-                if (detail != "summary") arguments.Remove("detail");
+                if (detail != "summary" && detail != "editor") arguments.Remove("detail");
                 arguments.Remove("since_capture");
                 if (method == "observe") arguments["document_scope"] = true;
                 var result = method == "focus"
@@ -764,6 +781,7 @@ namespace YTray.Core.BrowserUse
             args.Remove("observe_after");
             if (!observe) return null;
             var request = new JObject();
+            if (args["switch_action_id"] != null) request["detail"] = "editor";
             if (args["wait_for"] != null) request["wait_for"] = args["wait_for"]!.DeepClone();
             args.Remove("wait_for");
             return request;
@@ -774,9 +792,10 @@ namespace YTray.Core.BrowserUse
         {
             // A receipt survives a failed read. A fresh DOM snapshot cannot promote
             // a dispatch to a verified save, and never authorizes a replay.
-            if (request == null || result["code"] != null
+            if (request == null || result["code"] != null || (result["switch_to"] != null && (string?)result["new_tab"] == "observed")
                 || result["verification_required"] != null || result["handoff_id"] != null)
                 return PageResult(page, result);
+            if (result["switch_to"] != null) request["detail"] = "editor";
             var source = page;
             try
             {
@@ -961,6 +980,8 @@ namespace YTray.Core.BrowserUse
                 ["action_id"] = action.Id, ["page_id"] = action.PageId, ["status"] = "unverified",
                 ["reason"] = error.Code == "handoff_required" ? "verification_paused" : "verification_interrupted",
             };
+            if (error.Code is "action_unconfirmed" or "page_timeout" or "page_disconnected")
+                result["verification_error"] = error.Code;
             if (error.HandoffId != null) result["handoff_id"] = error.HandoffId;
             return CompleteVerification(action, result);
         }
@@ -1172,7 +1193,8 @@ namespace YTray.Core.BrowserUse
 
                 // A new browser may need to load the extension before the native profile connection appears.
                 var connection = await WaitForInstanceAsync(store, id, selected.Starting, deadline.Token).ConfigureAwait(false);
-                var (requestId, pageId) = await connection.OpenAsync(url, deadline.Token, background, groupName, groupId)
+                var (requestId, pageId) = await connection.OpenAsync(url, deadline.Token, background, groupName, groupId,
+                    arguments["automatic_groups"] as JArray, (string?)arguments["switch_action_id"])
                     .ConfigureAwait(false);
                 if (!_sessions.TryGetValue(pageId, out var page) || page.InstanceId != id || page.OpenRequestId != requestId || !page.IsConnected)
                     throw new BrowserUseException("target_unavailable", "The opened tab is no longer connected. List the instance's pages before retrying.", id);
@@ -1207,7 +1229,7 @@ namespace YTray.Core.BrowserUse
                 await Task.Delay(150, cancellation).ConfigureAwait(false);
             }
             while (wait.Elapsed < timeout);
-            throw new BrowserUseException("extension_not_ready", "The selected instance has no Browser Use connection. Check the bundled extension and restart that instance from YTray if it is using an older version.", id);
+            throw new BrowserUseException("extension_not_ready", "浏览器插件未接入。停止本次操作，请在 YTray 关闭并恢复原会话。恢复时已加载插件，此后在 Chrome 手动重新加载会断开连接。不要更换实例或改用电脑控制。", id);
         }
 
         private static HttpResponse Error(JToken? id, int code, string message, int status = 200) =>

@@ -512,6 +512,7 @@ const payloadSchemas = {
   'audit.list': v.strictObject({ limit: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(1), v.maxValue(500))) }),
   'audit.clear': noPayload,
   'agent.runtime.get': noPayload,
+  'bridge.worker.version': noPayload,
   'agent.pause': noPayload,
   'agent.resume': noPayload,
   'agent.actions.clear': noPayload,

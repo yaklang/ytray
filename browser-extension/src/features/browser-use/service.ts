@@ -3,15 +3,18 @@ import { actOnSharedPage, checkSharedFields, clearActionFeedback, observeSharedP
 import { getState } from '@/platform/storage/state';
 import { ExtensionError, errorCode } from '@/shared/errors';
 import { assertBrowserAccessPolicy, getEnterprisePolicy } from '@/platform/policy/managed';
-import { groupBrowserUseTab, resolveBrowserUseGroup, type BrowserUseGroup } from './tab-groups';
+import { editorMode, switchDestination, switchOrigin, type EditorMode } from './editor-mode'
+import { richTextFromMarkdown } from './rich-text'
+import { findSiteGroup, siteKey, groupBrowserUseTab, includeSiteHome, matchesSiteGroup, resolveBrowserUseGroup, type BrowserUseGroup } from './tab-groups';
 import { isWorkflowReference, pickWorkflowElement, readWorkflowPage } from './workflow';
 import { actionFrameId, beginActionEvidence, clearActionEvidence, discardActionEvidence, markActionDispatched, requestExpectation, verifyActionEvidence } from './action-evidence';
 import { listSharedFrames, resolveSharedFrame, type SharedDocument } from './frame-capture';
-import { clearFiles, receiveFileChunk, setSharedFiles } from './files';
+import { clearFiles, currentFileBatch, receiveFileChunk, setSharedFiles } from './files';
 import { PageChannels, type PagePort } from './page-channels';
 import { hasSliderVerification } from './verification';
 
 declare const __YTRAY_BROWSER_PORT__: number;
+declare const __YTRAY_EXTENSION_VERSION__: string
 const NATIVE_HOST = 'com.yaklang.ytray_browser_use' + (__YTRAY_BROWSER_PORT__ === 51374 ? '' : `.test_${__YTRAY_BROWSER_PORT__}`);
 const ENROLLMENT_KEY = 'session.ytray-browser-use.v1';
 const MANUAL_TABS_KEY = 'session.ytray-browser-use-manual-tabs.v1';
@@ -33,11 +36,13 @@ interface SharedPage {
   document: PageDocument;
   managed?: ManagedBrowser;
   group?: BrowserUseGroup;
+  editorRoute?: { path: string; scope?: string }
   workflow?: boolean;
   actionEvidence?: boolean;
   frameCapture?: boolean;
   verificationHandoff?: boolean;
-  capture?: { id: string; document: PageDocument; fillable: Set<string> };
+  capture?: { id: string; document: PageDocument; fillable: Set<string>; switches: Map<string, EditorMode> }
+  switchTarget?: { action: string; source: PageDocument; tabId: number; documentId: string; requested: string; url: string; expires: number }
   pageId?: string;
   port?: PagePort;
   connected: boolean;
@@ -142,6 +147,9 @@ export async function setBrowserUseObserver(tabId: number, enabled: boolean) {
 }
 
 export async function revokeBrowserUseShare(tabId: number) {
+  for (const source of sharedPages.values()) {
+    if (source.switchTarget?.tabId === tabId) source.switchTarget = undefined
+  }
   interrupted.delete(tabId);
   manualOnlyTabs.add(tabId);
   const page = sharedPages.get(tabId);
@@ -178,13 +186,13 @@ async function tabVisibility(document: PageDocument): Promise<string> {
   return result?.result ?? 'unknown';
 }
 
-async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?: { id?: string; group?: BrowserUseGroup; openerAction?: string; resume?: InterruptedPage }): Promise<SharedPage> {
+async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?: { id?: string; group?: BrowserUseGroup; openerAction?: string; resume?: InterruptedPage; documentId?: string }): Promise<SharedPage> {
   const { id: tabId, url } = tab;
   if (!tabId || tab.pendingUrl || !canShare(url)) {
     throw new ExtensionError('stale_document', '请等目标网页加载后再试');
   }
   const frame = await browser.webNavigation.getFrame({ tabId, frameId: 0 });
-  if (frame?.url !== url || !frame.documentId || frame.documentLifecycle && frame.documentLifecycle !== 'active') {
+  if (frame?.url !== url || !frame.documentId || (opened?.documentId && frame.documentId !== opened.documentId) || frame.documentLifecycle && frame.documentLifecycle !== 'active') {
     throw new ExtensionError('stale_document', '请等目标网页加载后再试');
   }
   assertBrowserAccessPolicy((await getEnterprisePolicy()).policy, { origin: new URL(url).origin });
@@ -280,11 +288,13 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
           verification_handoff: true,
           file_transfer: Boolean(managed),
           append_input: true,
+          markdown_paste: true,
           form_fill: Boolean(managed),
           host_port: __YTRAY_BROWSER_PORT__,
           instance_id: identity && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identity.instanceId)
             ? identity.instanceId.toLowerCase() : instanceId,
           instance_label: identity?.badge || '',
+          extension_version: __YTRAY_EXTENSION_VERSION__,
           ...(managed ? { managed_ticket: managed.ticket } : {}),
           ...(opened?.id ? { open_id: opened.id } : {}),
           ...(opened?.openerAction ? { opener_action_id: opened.openerAction } : {}),
@@ -337,8 +347,70 @@ async function navigateOpenedTab(tabId: number, url: string, checkConnection: ()
   }
 }
 
+// A popup is quarantined until a separate browser_open explicitly requests
+// the exact document created by this action. Never navigate a substitute tab.
+async function rememberSwitch(page: SharedPage, source: PageDocument, action: string, tabId: number, initial: string, draft: boolean) {
+  const origin = switchOrigin(source.url, initial)
+  if (!page.managed || !origin || !manualOnlyTabs.has(tabId)) return
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const current = await browser.tabs.get(tabId).catch(() => undefined)
+    if (!current || current.incognito || current.pinned) return
+    if (current.url && current.url !== 'about:blank' && !current.pendingUrl) {
+      if (switchOrigin(source.url, current.url) !== origin || (draft && current.url !== initial)) return
+      const frame = await browser.webNavigation.getFrame({ tabId, frameId: 0 })
+      if (frame?.documentId && frame.url === current.url) {
+        requireCurrentPage(page, source)
+        // A known draft route has already passed the same-origin single-ID
+        // filter. Bind the full address so no other draft can be substituted.
+        const requested = draft ? initial : origin
+        page.switchTarget = { action, source, tabId, documentId: frame.documentId, requested, url: frame.url, expires: Date.now() + 120_000 }
+        return { url: requested, instance_id: page.managed.instanceId, switch_action_id: action,
+          ...(page.group ? { group_id: page.group.id } : {}) }
+      }
+    }
+    await new Promise<void>(resolve => setTimeout(resolve, 60))
+  }
+}
+
+async function openSwitch(managed: ManagedBrowser, id: string, action: unknown, url: string, groupId: unknown) {
+  const missing = () => new ExtensionError('target_unavailable', '编辑器新页已变化或未授权，请核对标签页，不要重放切换动作')
+  if (!isWorkflowReference(action)) throw missing()
+  const page = [...sharedPages.values()].find(p => p.managed === managed && p.switchTarget?.action === action)
+  const pending = page?.switchTarget
+  if (!page || !pending || pending.expires <= Date.now() || pending.requested !== url || page.group?.id !== groupId) throw missing()
+  const { tabId, source, documentId } = pending
+  if (!manualOnlyTabs.has(tabId) || openingTabs.has(tabId) || sharedPages.has(tabId)) throw missing()
+  openingTabs.add(tabId)
+  try {
+    const parent = await browser.tabs.get(page.tabId)
+    const tab = await browser.tabs.get(tabId)
+    const group = page.group
+    const frame = await browser.webNavigation.getFrame({ tabId, frameId: 0 })
+    if (!tab.url || tab.url !== pending.url || frame?.documentId !== documentId || tab.pendingUrl
+      || tab.incognito || tab.pinned || tab.windowId !== parent.windowId
+      || switchOrigin(source.url, tab.url) !== new URL(url).origin + '/' || (tab.groupId !== -1 && tab.groupId !== group?.chromeId)
+      || (group && parent.groupId !== group.chromeId)) throw missing()
+    requireCurrentPage(page, source)
+    if (group && tab.groupId === -1) {
+      await browser.tabs.group({ tabIds: [tabId], groupId: group.chromeId })
+      requireCurrentPage(page, source)
+    }
+    if (page.switchTarget !== pending || !manualOnlyTabs.has(tabId)) throw missing()
+    page.switchTarget = undefined
+    manualOnlyTabs.delete(tabId)
+    const linked = await shareTab(tab, managed, { id, group, documentId })
+    await rememberManualTabs()
+    return { page_id: linked.pageId }
+  } catch (error) {
+    if (!manualOnlyTabs.has(tabId) && !sharedPages.has(tabId)) pauseAutomaticAccess(tabId)
+    throw error instanceof ExtensionError ? error : missing()
+  } finally {
+    openingTabs.delete(tabId)
+  }
+}
+
 async function openManagedTab(managed: ManagedBrowser, port: NativePort, id: string, input: unknown) {
-  const { url, background, group_id: groupId, group_name: groupName } = (input ?? {}) as Record<string, unknown>;
+  const { url, background, group_id: groupId, group_name: groupName, automatic_groups: candidates } = (input ?? {}) as Record<string, unknown>;
   if (typeof url !== 'string' || !canShare(url)) throw new ExtensionError('invalid_arguments', '请使用无凭据的 HTTP(S) 地址');
   if ((background !== undefined && typeof background !== 'boolean')
     || (groupId !== undefined && typeof groupId !== 'string')
@@ -346,7 +418,8 @@ async function openManagedTab(managed: ManagedBrowser, port: NativePort, id: str
     || (groupId !== undefined && groupName !== undefined)) {
     throw new ExtensionError('invalid_arguments', '请指定后台打开方式、标签组名称或已有标签组 ID');
   }
-  const groupTitle = typeof groupName === 'string' ? groupName.trim() : '';
+  const site = Array.isArray(candidates) && !groupId ? siteKey(url) : undefined
+  const groupTitle = site ? site.slice(0, 80) : typeof groupName === 'string' ? groupName.trim() : ''
   const origin = new URL(url).origin;
   const policy = (await getEnterprisePolicy()).policy;
   assertBrowserAccessPolicy(policy, { origin });
@@ -354,8 +427,11 @@ async function openManagedTab(managed: ManagedBrowser, port: NativePort, id: str
     if (instancePort !== port || managedBrowser !== managed) throw new ExtensionError('instance_disconnected', '浏览器实例已断开');
   };
   requireConnection();
+  const switchAction = (input as Record<string, unknown>).switch_action_id
+  if (switchAction !== undefined) return openSwitch(managed, id, switchAction, url, groupId)
   // Reserve the exact tab before navigation so automatic enrollment cannot claim it first.
-  const existingGroup = typeof groupId === 'string' ? await resolveBrowserUseGroup(groupId, managed.instanceId) : undefined;
+  const existingGroup = typeof groupId === 'string' ? await resolveBrowserUseGroup(groupId, managed.instanceId)
+    : site && Array.isArray(candidates) ? await findSiteGroup(candidates, managed.instanceId, site) : undefined
   const windows = (await browser.windows.getAll({ windowTypes: ['normal'] })).filter((window) => !window.incognito);
   const targetWindow = existingGroup
     ? windows.find((window) => window.id === existingGroup.windowId)
@@ -372,7 +448,7 @@ async function openManagedTab(managed: ManagedBrowser, port: NativePort, id: str
   try {
     requireConnection();
     const group = existingGroup || groupTitle
-      ? await groupBrowserUseTab(tabId, tab.windowId, managed.instanceId, groupTitle, existingGroup)
+      ? await groupBrowserUseTab(tabId, tab.windowId, managed.instanceId, groupTitle, existingGroup, site)
       : undefined;
     requireConnection();
     navigating = true;
@@ -381,6 +457,11 @@ async function openManagedTab(managed: ManagedBrowser, port: NativePort, id: str
     const page = await shareTab(current, managed, { id, group });
     requireConnection();
     if (!page.connected || !page.pageId) throw new ExtensionError('target_unavailable', '目标标签页已关闭或停止共享');
+    if (group && matchesSiteGroup(group, url) && matchesSiteGroup(group, current.url)) {
+      await includeSiteHome(group, (id) => managedBrowser !== managed || openingTabs.has(id)
+        || manualOnlyTabs.has(id) || interrupted.has(id) || Boolean(sharedPages.get(id)?.group)).catch(() => undefined);
+      requireConnection();
+    }
     return { page_id: page.pageId };
   } catch (error) {
     // A failed explicit open must not accidentally enroll a redirected or unverified document.
@@ -443,7 +524,7 @@ function connectManagedInstance(managed: ManagedBrowser): void {
     }
   });
   try {
-    port.postMessage({ type: 'instance', version: 1, open_options: true, page_channels: true, host_port: __YTRAY_BROWSER_PORT__, instance_id: managed.instanceId, managed_ticket: managed.ticket });
+    port.postMessage({ type: 'instance', version: 1, open_options: true, editor_switch: true, page_channels: true, host_port: __YTRAY_BROWSER_PORT__, instance_id: managed.instanceId, managed_ticket: managed.ticket });
   } catch (error) {
     disconnect();
     port.disconnect();
@@ -551,7 +632,8 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
       throw new ExtensionError('stale_document', '网页已更新，请重新观察');
     }
     assertBrowserAccessPolicy(policy, { origin: new URL(document.url).origin });
-    const mutation = method === 'fill' || method === 'set_files' || method === 'file_chunk' || method === 'click' || method === 'type' || method === 'scroll';
+    const mutation = method === 'fill' || method === 'set_files' || method === 'file_chunk' || method === 'click' || method === 'type' || method === 'scroll'
+      || (method === 'observe' && params.probe_toolbar === true);
     const checkHandoff = async () => {
       const { handoff } = await getState();
       if (handoff?.state === 'waiting_for_user' && handoff.target.tabId === page.tabId) {
@@ -653,7 +735,7 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
         throw new ExtensionError('stale_document', '网页已更新，请重新观察');
       }
       let reuse = page.capture?.document === target;
-      const capture = { id: params.capture_id, document: target, fillable: new Set<string>() };
+      const capture = { id: params.capture_id, document: target, fillable: new Set<string>(), switches: new Map<string, EditorMode>() }
       page.capture = capture;
       try {
         const search = params.query ?? params.wait_for;
@@ -667,7 +749,8 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
           // Waiting still needs enabled/disabled matches until the final read.
           summary: summary && params.wait_for === undefined, reuse,
           selectionId: method === 'observe_selection' ? params.selection_id as string : undefined,
-          focus: text, filter: params.query !== undefined,
+          focus: text, filter: params.query !== undefined, probeToolbar: params.probe_toolbar === true,
+          editor: params.detail === 'editor',
         });
         // A wait may span navigations in child frames. List those only at
         // completion. Immediate reads can collect both parts concurrently.
@@ -716,11 +799,27 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
         if (waitStatus) frameList = await listFrames?.();
         const frames = frameList?.slice(0, 24).map((frame) => ({
           frame_id: frame.frameId, parent_frame_id: frame.parentFrameId, url: frame.url.slice(0, 8_192),
+          ...(frame.url === 'about:blank' ? { editable_body: true } : {}),
         }));
         requireCurrentPage(page, document);
         if (page.capture !== capture) throw new ExtensionError('stale_document', '嵌入页面已更新，请重新观察');
+        if (page.managed && observation.editors?.some((editor) => editor.kind === 'body' || editor.kind === 'source')) {
+          const url = new URL(document.url)
+          const scope = isWorkflowReference(params.editor_scope) ? params.editor_scope : undefined
+          page.editorRoute = { path: url.origin + url.pathname, scope }
+        }
+        if (!summary && frameId === 0) {
+          for (const node of observation.nodes) {
+            if (node.disabled || !(node.tag === 'button' || node.tag === 'a' || node.role === 'button')) continue
+            const destination = switchDestination(node.label)
+            if (destination) capture.switches.set(node.node_id, destination)
+          }
+        }
+        const mode = editorMode([...capture.switches.values()], observation.editors ?? [],
+          !!frames?.some(frame => 'editable_body' in frame && frame.editable_body))
         result = {
           ...observation,
+          ...(mode ? { editor_mode: mode } : {}),
           ...(params.document_scope === true ? { document_scope: target.target.documentId } : {}),
           ...(page.frameCapture ? { frame_id: frameId } : {}),
           ...(summary ? { nodes: [] } : frames ? { frames } : {}),
@@ -799,6 +898,10 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
     } else if ((method === 'click' || method === 'type' || method === 'scroll')
       && typeof params.capture_id === 'string' && typeof params.node_id === 'string'
       && (method !== 'type' || (typeof params.text === 'string' && params.text.length <= 8_000))) {
+      if (method === 'type' && params.format !== undefined && (params.format !== 'markdown' || !page.actionEvidence
+        || params.input_method !== undefined || ![undefined, 'replace', 'append'].includes(params.mode as string))) {
+        throw new ExtensionError('invalid_arguments', '富文本粘贴只支持空白正文或追加，不能混用其他输入方式')
+      }
       const observing = await observerEnabled();
       const target = await capturedDocument(page, document, params.capture_id);
       if (page.actionEvidence && isWorkflowReference(params.action_id)) {
@@ -808,20 +911,43 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
       const receiptId = evidenceId;
       const beforeClick = receiptId && method === 'click'
         ? () => startActionEvidence(page, document, target, receiptId, true) : undefined;
+      const switchTo = method === 'click' && receiptId && params.draft_only === true
+        ? page.capture?.switches.get(params.node_id) : undefined
+      if (switchTo) page.switchTarget = undefined
       const { backgroundUrl, dispatchedAt, ...action } = await actOnSharedPage(target.target, target, {
         captureId: params.capture_id,
         nodeId: params.node_id,
         operation: method === 'type' ? 'setValue' : method,
+        draftOnly: method === 'click' && params.draft_only === true,
+        editorSwitch: !!switchTo,
+        emptyOnly: method === 'type' && params.empty_only === true,
         value: method === 'type' ? params.text as string : undefined,
         ...(page.actionEvidence && method === 'type' ? {
           inputOptions: {
             native: params.input_method === 'native',
+            fileBatch: currentFileBatch(document),
+            ...(params.format === 'markdown' ? { markdownHtml: richTextFromMarkdown(params.text as string) } : {}),
             mode: params.mode === 'append' ? 'append' as const : params.mode === 'insert' ? 'insert' as const : 'replace' as const,
           },
         } : {}),
-      }, observing, target.target.frameId === 0 ? actionId : undefined, { beforeClick, recheck });
+      }, observing, target.target.frameId === 0 ? actionId : undefined, {
+        beforeClick, recheck,
+        switchTarget: method === 'click' && params.draft_only && receiptId ? (tabId, initial) =>
+          rememberSwitch(page, document, receiptId, tabId, initial, !switchTo).catch(() => undefined) : undefined,
+        draftEditors: method === 'click' && params.draft_only && page.managed && page.group
+          ? [...sharedPages.values()].flatMap(other => {
+            if (!other.connected || other.navigating || other.managed !== page.managed || !other.editorRoute) return []
+            // Restored tabs have no group. Only accept a route actually seen by
+            // this client. An existing different group must never be borrowed.
+            const sameScope = other.group ? other.group.id === page.group?.id
+              : !!other.editorRoute.scope && other.editorRoute.scope === params.editor_scope
+            return sameScope ? [other.editorRoute.path] : []
+          })
+          : []
+      })
       if (receiptId && dispatchedAt !== undefined) markActionDispatched(receiptId, dispatchedAt);
-      result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl, actionId) } : action;
+      result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl, actionId) }
+        : switchTo ? { ...action, switch_to: switchTo } : action
       if (guarded && method === 'click' && !backgroundUrl && !page.navigating && page.document === document) {
         const signIn = 'label' in action && /登\s*[录錄入]|\bsign\s*in\b|\blog\s*in\b/i.test(action.label || '');
         // Some login dialogs render after the submit callback has returned.
@@ -1007,7 +1133,16 @@ export function initializeBrowserUse(): void {
     if (tab.id && tab.openerTabId && sharedPages.has(tab.openerTabId)) pauseAutomaticAccess(tab.id);
   });
   browser.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => {
-    if (sharedPages.has(sourceTabId)) pauseAutomaticAccess(tabId);
+    const source = sharedPages.get(sourceTabId);
+    if (!source) return;
+    pauseAutomaticAccess(tabId);
+    const group = source.group;
+    if (!group || !source.managed || !matchesSiteGroup(group, source.document.url)) return;
+    void Promise.all([browser.tabs.get(sourceTabId), browser.tabs.get(tabId)]).then(([parent, tab]) => {
+      if (sharedPages.get(sourceTabId) !== source || parent.groupId !== group.chromeId || tab.windowId !== group.windowId
+        || tab.pinned || tab.incognito || tab.groupId !== -1 || !matchesSiteGroup(group, tab.pendingUrl || tab.url)) return;
+      return browser.tabs.group({ tabIds: [tabId], groupId: group.chromeId });
+    }).catch(() => undefined);
   });
   browser.tabs.onActivated.addListener(() => scheduleManagedTabs());
   browser.tabs.onUpdated.addListener((tabId, change, tab) => {
