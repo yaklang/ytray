@@ -309,7 +309,10 @@ final class BrowserUseTests: XCTestCase {
                 XCTAssertEqual(result["observation_error"] as? String, "target_unavailable")
                 XCTAssertNil(result["observation"])
             }
+            let shared = try await browser.call("browser_list_pages", arguments: [:])
+            XCTAssertTrue((shared["hint"] as? String)?.contains("Only shared tabs") == true)
             let list = try await browser.call("browser_list_pages", arguments: ["group_id": group])
+            XCTAssertNil(list["hint"])
             let info = (list["pages"] as? [Object])?.first { $0["page_id"] as? String == page }
             let last = try XCTUnwrap(info?["last_action"] as? Object)
             XCTAssertEqual(last["action_id"] as? String, action)

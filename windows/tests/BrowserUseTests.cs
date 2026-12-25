@@ -687,7 +687,9 @@ namespace YTray.Tests
                     await BrowserUseWire.WriteAsync(host, share, deadline.Token);
                     var hello = await BrowserUseWire.ReadAsync(host, deadline.Token);
                     Assert.AreEqual("ready", (string?)hello["type"]);
-                    var pageId = (string?)(await Pages()).First?["page_id"];
+                    var shared = (await Call("browser_list_pages", new JObject()))["structuredContent"]!;
+                    StringAssert.Contains((string)shared["hint"]!, "Only shared tabs");
+                    var pageId = (string?)shared["pages"]!.First?["page_id"];
                     StringAssert.Matches(pageId, new System.Text.RegularExpressions.Regex(@"^p[0-9a-f]{8}-1$"));
                     var denied = await Call("browser_observe", new JObject { ["page_id"] = "p999" });
                     Assert.AreEqual(true, (bool?)denied["isError"]);
@@ -994,6 +996,77 @@ namespace YTray.Tests
                 }
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        [TestMethod]
+        public async Task ConcurrentQueriesWaitForTheirOwnCaptureButActionsNeverQueue()
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var token = deadline.Token;
+            var name = "ytray-observe-" + Guid.NewGuid().ToString("N");
+            using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            using var peer = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+            var accepting = pipe.WaitForConnectionAsync(token);
+            await peer.ConnectAsync(5_000, token);
+            await accepting;
+            var instance = Guid.NewGuid();
+            var directory = Path.Combine(Path.GetTempPath(), name);
+            var enrollment = new BrowserUseEnrollment(directory);
+            string ticket;
+            try { ticket = enrollment.Issue(instance); }
+            finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+            using var page = new BrowserUseSession(pipe, new JObject
+            {
+                ["type"] = "share", ["version"] = 1, ["instance_id"] = instance.ToString("D"),
+                ["instance_label"] = "Test", ["url"] = "https://example.test/", ["title"] = "Editor",
+                ["managed_ticket"] = ticket,
+            }, "p1", enrollment);
+            var ready = BrowserUseWire.ReadAsync(peer, token);
+            await page.SendReadyAsync(token);
+            await ready;
+            Task<JObject> Query(string text, CancellationToken ct) =>
+                page.CallAsync("observe", new JObject { ["query"] = text }, ct);
+            void Complete(JObject request) => page.Receive(new JObject
+            {
+                ["type"] = "response", ["id"] = request["id"], ["result"] = new JObject(),
+            });
+
+            var first = Query("title", token);
+            var a = await BrowserUseWire.ReadAsync(peer, token);
+            var second = Query("drafts", token);
+            Assert.IsFalse(second.IsCompleted);
+            Assert.AreEqual("page_busy", (await Assert.ThrowsExactlyAsync<BrowserUseException>(
+                () => page.CallAsync("click", new JObject(), token))).Code);
+            Assert.AreEqual("page_busy", (await Assert.ThrowsExactlyAsync<BrowserUseException>(
+                () => page.CallAsync("observe", new JObject { ["wait_for"] = "editor" }, token))).Code);
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var dropped = Query("cancelled", cancel.Token);
+            cancel.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => dropped);
+            Complete(a);
+            var b = await BrowserUseWire.ReadAsync(peer, token);
+            Assert.AreEqual("drafts", (string?)b["params"]?["query"]);
+            Complete(b);
+            Assert.AreEqual((string?)a["params"]?["capture_id"], (string?)(await first)["capture_id"]);
+            Assert.AreEqual((string?)b["params"]?["capture_id"], (string?)(await second)["capture_id"]);
+            Assert.AreEqual((string?)b["params"]?["capture_id"], page.CaptureId);
+            Assert.AreNotEqual((string?)a["params"]?["capture_id"], page.CaptureId);
+
+            foreach (var handoff in new[] { false, true })
+            {
+                var active = Query("active", token);
+                var c = await BrowserUseWire.ReadAsync(peer, token);
+                var stale = Query("previous document", token);
+                if (handoff) page.ResetAfterHandoff();
+                else page.Receive(new JObject
+                {
+                    ["type"] = "page_changed", ["url"] = "https://example.test/next", ["title"] = "Next",
+                });
+                Complete(c);
+                await active;
+                Assert.AreEqual("stale_document", (await Assert.ThrowsExactlyAsync<BrowserUseException>(() => stale)).Code);
+                Assert.IsNull(page.CaptureId);
+            }
         }
 
         [TestMethod]

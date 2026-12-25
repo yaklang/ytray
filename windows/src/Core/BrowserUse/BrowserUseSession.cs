@@ -51,6 +51,7 @@ namespace YTray.Core.BrowserUse
         private readonly object _gate = new object();
         private readonly TaskCompletionSource<bool> _ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly SemaphoreSlim _writer = new SemaphoreSlim(1, 1);
+        private readonly SemaphoreSlim _observations = new SemaphoreSlim(1, 1);
         private long _captureSequence;
         private long _documentVersion;
         private int _handoffGeneration;
@@ -295,8 +296,38 @@ namespace YTray.Core.BrowserUse
             finally { _writer.Release(); }
         }
 
-        internal async Task<JObject> CallAsync(string method, JObject arguments, CancellationToken cancellation,
+        internal Task<JObject> CallAsync(string method, JObject arguments, CancellationToken cancellation,
             string? followCapture = null, Task? stopWaiting = null)
+        {
+            // A client may batch independent queries. Never queue actions, hover
+            // probes, long waits or the readback tied to an action's capture.
+            if (method == "observe" && followCapture == null && stopWaiting == null
+                && arguments["wait_for"] == null && arguments["probe_toolbar"] == null)
+                return ObserveAsync(arguments, cancellation);
+            return CallCoreAsync(method, arguments, cancellation, followCapture, stopWaiting);
+        }
+
+        private async Task<JObject> ObserveAsync(JObject arguments, CancellationToken cancellation)
+        {
+            long document;
+            int handoff;
+            lock (_gate)
+            {
+                document = _documentVersion;
+                handoff = _handoffGeneration;
+            }
+            if (!await _observations.WaitAsync(TimeSpan.FromSeconds(2), cancellation).ConfigureAwait(false))
+                throw new BrowserUseException("page_busy", "Observe this page one query at a time.");
+            try
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return await CallCoreAsync("observe", arguments, cancellation, null, null, document, handoff).ConfigureAwait(false);
+            }
+            finally { _observations.Release(); }
+        }
+
+        private async Task<JObject> CallCoreAsync(string method, JObject arguments, CancellationToken cancellation,
+            string? followCapture, Task? stopWaiting, long? document = null, int handoff = 0)
         {
             if (!await _ready.Task.ConfigureAwait(false))
                 throw new BrowserUseException("page_not_shared", "The page is no longer shared.");
@@ -308,6 +339,8 @@ namespace YTray.Core.BrowserUse
             lock (_gate)
             {
                 if (_closed) throw new BrowserUseException("page_not_shared", "The page is no longer shared.");
+                if (document != null && (document != _documentVersion || handoff != _handoffGeneration))
+                    throw new BrowserUseException("stale_document", "The document changed while waiting. Observe it again.");
                 if (_pending != null) throw new BrowserUseException("page_busy", "Another operation is running on this page.");
                 if ((_managed || _requiresObservation) && method is ("click" or "type" or "fill" or "scroll" or "set_files" or "file_chunk") && _captureId == null)
                     throw new BrowserUseException("stale_node", "Observe the selected tab before operating it.");

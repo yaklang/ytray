@@ -650,7 +650,7 @@ final class BrowserUse {
             let group = UUID(uuidString: arguments["group_id"] as? String ?? "")
             if arguments["group_id"] != nil && group == nil { throw MCPToolError.invalidArguments("无效的 group_id") }
             let pages = matching.filter { $0.id.hasPrefix("p") && (group == nil || $0.groupID == group) }
-            return ["pages": pages.map { page -> Object in
+            let shared = pages.map { page -> Object in
                 var info = page.summary
                 info["url"] = page.url
                 if group != nil {
@@ -661,7 +661,12 @@ final class BrowserUse {
                     }
                 }
                 return info
-            }]
+            }
+            var listing: Object = ["pages": shared]
+            if group == nil && !shared.isEmpty {
+                listing["hint"] = "Only shared tabs are listed. Restored background tabs may be absent. For a missing site, use browser_open with a confirmed URL in the same instance."
+            }
+            return listing
         case "open":
             if let group = arguments["group_id"] as? String {
                 guard instance != nil, arguments["group_name"] == nil, UUID(uuidString: group) != nil else {

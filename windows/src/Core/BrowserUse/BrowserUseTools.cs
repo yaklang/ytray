@@ -111,7 +111,7 @@ namespace YTray.Core.BrowserUse
             {
                 ["query"] = Observe["query"]!.DeepClone()
             }, false, "page_id", "query"),
-            Define("observe", "Read the target document and list available same-origin frames. Use frame_id to observe a listed frame. Operations use the frame of the latest capture_id.", Observe, true, "page_id"),
+            Define("observe", "Read the target document and list available same-origin frames. Use frame_id to observe a listed frame. Run one query at a time per page. Only the latest capture_id and its frame are valid.", Observe, true, "page_id"),
             Define("fill", "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and select by unique label. For multiple=true replace all choices with one label per line. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.", new JObject(Page)
             {
                 ["capture_id"] = Node["capture_id"]!.DeepClone(),
@@ -130,7 +130,7 @@ namespace YTray.Core.BrowserUse
             Define("list_runtimes", "List browsers installed or configured in YTray. Use a runtime ID to start a new browser instance.", new JObject(), true),
             Define("list_environments", "List saved browser environments for opening a new browser instance.", new JObject(), true),
             Define("list_instances", "List running YTray instances, pid for matching native windows, runtimes, and extension readiness. An empty list does not require user action. Call browser_open with the URL to start a browser automatically.", new JObject(), true),
-            Define("list_pages", "List shared tabs. First call with {}. Never supply a guessed ID. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", new JObject { ["instance_id"] = Open["instance_id"]!.DeepClone(), ["group_id"] = String("Group UUID from browser_open.") }, true),
+            Define("list_pages", "List shared tabs only. First call with {}. Restored background tabs may be absent. Never guess an ID. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", new JObject { ["instance_id"] = Open["instance_id"]!.DeepClone(), ["group_id"] = String("Group UUID from browser_open.") }, true),
             Define("focus", "Activate the tab and bring its browser window to the foreground. Use only when the user explicitly asks to see or activate the page.", Page, false, "page_id"),
             Define("request_files", "Ask the user once in this conversation via MCP form elicitation. Do not ask separately or retry a denied request. Request one batch for this managed page (12 nonempty files, 8 MiB total). Supply absolute local paths on the YTray computer. Returns file_ids for this page only, valid up to 10 minutes or until navigation or another batch. Grants access only. Do not open an upload dialog to request access. Insert inline images one at a time at their intended positions.", new JObject(Page)
             {

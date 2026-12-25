@@ -563,7 +563,7 @@ namespace YTray.Core.BrowserUse
                         ["hint"] = pages.Count == 0
                             ? group != null ? "Group unavailable. List shared pages before continuing. Do not replay writes."
                             : "Check browser_list_instances once. If extension_ready=false, stop and restore the original session in YTray. Do not switch profiles. If connected, open an HTTP(S) tab. For an unmanaged browser, use Share this page."
-                            : null,
+                            : group == null ? "Only shared tabs are listed. Restored background tabs may be absent. For a missing site, use browser_open with a confirmed URL in the same instance." : null,
                     });
                 }
                 if (method == "list_runtimes" || method == "list_instances" || method == "list_environments" || method == "open")
