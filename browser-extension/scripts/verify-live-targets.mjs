@@ -642,10 +642,12 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
   // from the editor root to the text endpoint before a trailing empty block.
   for (const [deferred, suffix, collapse] of [
     [false, '', true], [true, '', true], ['nested', '', true], ['interrupted', '', false], [false, '\n\n', true], [true, '\r\n\r\n', true],
+    ['placeholder', '\n\n', true], ['placeholder-interrupted', '\n\n', false], ['later', '\n\n', false],
     [false, '  \n\n', false] // Markdown drops the spaces. Do not assume the text is identical.
   ]) {
     await region.locator('div').evaluate((editor, defer) => {
-      editor.innerHTML = '<p><br></p>'
+      const placeholder = defer === 'placeholder' || defer === 'placeholder-interrupted'
+      editor.innerHTML = placeholder ? '<p><span contenteditable="false" data-placeholder>请输入正文</span><br></p>' : '<p><br></p>'
       editor.addEventListener('paste', event => {
         event.preventDefault()
         event.stopImmediatePropagation()
@@ -653,9 +655,16 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
         const redraw = () => {
           editor.innerHTML = html + '<p><br></p>'
           const text = editor.firstChild.firstChild
-          getSelection().setBaseAndExtent(editor, 0, text, text.length)
+          const select = () => getSelection().setBaseAndExtent(editor, 0, text, text.length)
+          if (defer === 'later') setTimeout(select, 0)
+          else select()
         }
-        if (defer === 'nested' || defer === 'interrupted') {
+        if (placeholder) {
+          // Removing an empty editor's hint and rendering the paste are separate mutations.
+          editor.querySelector('[data-placeholder]').remove()
+          if (defer === 'placeholder-interrupted') editor.dispatchEvent(new Event('keydown', { bubbles: true }))
+          setTimeout(redraw, 0)
+        } else if (defer === 'nested' || defer === 'interrupted') {
           queueMicrotask(() => {
             if (defer === 'interrupted') editor.dispatchEvent(new Event('pointerdown', { bubbles: true }))
             queueMicrotask(redraw)
@@ -665,6 +674,7 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
       }, { capture: true, once: true })
     }, deferred)
     await richPaste('正文不能被图片替换' + suffix, 'replace')
+    if (typeof deferred === 'string') await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)))
     const caret = await region.locator('div').evaluate(editor => {
       const s = getSelection()
       return [s.isCollapsed, s.focusNode === editor.firstChild.firstChild, s.focusOffset]
@@ -804,6 +814,25 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
     action_id: randomUUID().replaceAll('-', ''), draft_only: true
   })
   assert.equal(await region.getAttribute('data-followed'), 'yes')
+
+  // A targeted query may omit the source field. Leaving a populated
+  // editor can open a native confirmation that stalls all other tabs.
+  await region.evaluate(section => {
+    section.innerHTML = '<a href="#previous">返回</a><pre contenteditable="true">已有正文</pre>'
+    section.firstChild.onclick = event => { event.preventDefault(); section.dataset.left = 'yes' }
+  })
+  const back = async expected => {
+    const view = await observe({ query: '返回' })
+    await call(id, 'click', {
+      capture_id: view.capture_id, node_id: node(view, '返回').node_id,
+      action_id: randomUUID().replaceAll('-', ''), draft_only: true
+    }, expected)
+  }
+  await back('draft_only')
+  assert.equal(await region.getAttribute('data-left'), null)
+  await region.locator('pre').evaluate(editor => editor.replaceChildren(document.createElement('br')))
+  await back()
+  assert.equal(await region.getAttribute('data-left'), 'yes')
 
 
   await region.evaluate(section => {

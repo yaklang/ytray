@@ -1816,6 +1816,15 @@ async function operateRegisteredNode(input: {
       })) {
         return { ok: false as const, code: 'draft_only', message: '链接没有明确名称，未点击。请观察并选择有名称的入口。' }
       }
+      // A query for the back link can omit the editor. Check the live
+      // source before a navigation that could discard an unsaved document.
+      if (labels.some(label => /^(返回|退出编辑器|离开编辑器|back|leave editor|exit editor)$/i.test(label?.trim() || ''))
+        && !candidate.closest('dialog,[role="dialog"]')
+        && Array.from(document.querySelectorAll<HTMLElement>('pre[contenteditable]')).some(editor =>
+          editor.isContentEditable && editor.getClientRects().length && !editor.closest('[inert],[aria-hidden="true"]')
+          && (registry.editorText(editor).trim() || registry.hasEditorMedia(editor)))) {
+        return { ok: false as const, code: 'draft_only', message: '源码编辑器有内容，已保留当前页。请在同一实例另开已核实的入口。' }
+      }
       if (labels.some((label) => /发布|发表|提交审核|删除|清空|丢弃|覆盖草稿|publish|submitforreview|discard|delete/i.test((label || '').replace(/\s/g, '')))) {
         return { ok: false as const, code: 'draft_only', message: '仅保存草稿，已阻止发布或破坏性操作' };
       }
@@ -2072,10 +2081,14 @@ async function operateRegisteredNode(input: {
       try {
         const consumed = !element.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }))
         if (!consumed) return { ok: false as const, code: 'action_unconfirmed', message: '编辑器未确认格式粘贴，请回读现状，不要重发或降为纯文字' }
-        if (element.textContent === before && !stop.signal.aborted) {
+        // An editor may remove its placeholder in a separate render. An
+        // empty block is not the pasted text and cannot establish a caret.
+        const contentUpdated = () => element.textContent !== before
+          && (append || (!!element.textContent?.trim() && !registry.placeholderOnly(element)))
+        if (!contentUpdated() && !stop.signal.aborted) {
           await new Promise<void>(resolve => {
             const changes = new MutationObserver(() => {
-              if (element.textContent !== before) finish()
+              if (contentUpdated()) finish()
             })
             const finish = () => {
               clearTimeout(timer)
