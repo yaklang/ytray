@@ -262,11 +262,11 @@ final class SystemControlController: ObservableObject {
         return result
     }
 
-    func confirmFileAccess(_ confirm: () async -> Bool) async -> Bool {
-        guard !busy, !confirmingFiles else { return false }
+    func confirmFileAccess(_ confirm: () async throws -> Bool) async throws -> Bool {
+        guard !busy, !confirmingFiles else { throw MCPFileApproval.Failure.unavailable }
         confirmingFiles = true
         defer { confirmingFiles = false }
-        return await confirm()
+        return try await confirm()
     }
 
     func perform(_ name: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {

@@ -110,8 +110,18 @@ namespace YTray.Core.BrowserUse
             {
                 if (!_pending.TryGetValue((string)response["id"]!, out var prompt) || prompt.SessionId != session)
                     return false;
-                if (response["error"] is JObject && response["result"] == null)
-                    return prompt.Reply.TrySetResult(false);
+                if (response["error"] is JObject error && response["result"] == null)
+                {
+                    if (prompt.HandoffId != null) return prompt.Reply.TrySetResult(false);
+                    // Never echo arbitrary client messages or paths into model output.
+                    var limited = ((error["data"] as JObject)?["reason"] as JValue)?.Value as string == "elicitation_limit";
+                    var invalid = error["code"]?.Type == JTokenType.Integer && error["code"]!.ToString() == "-32602";
+                    var code = limited ? "file_approval_limit" : invalid ? "file_approval_invalid" : "file_approval_unavailable";
+                    var reason = limited ? "The client reached its tool question limit."
+                        : invalid ? "The client rejected the form schema." : "The client could not process the file approval form.";
+                    return prompt.Reply.TrySetException(new BrowserUseException(code,
+                        reason + " No files were read. Do not retry automatically."));
+                }
                 if (response["error"] != null || response["result"] is not JObject answer) return false;
                 var action = (answer["action"] as JValue)?.Value as string;
                 if (action is "cancel" or "decline") return prompt.Reply.TrySetResult(false);
@@ -162,7 +172,7 @@ namespace YTray.Core.BrowserUse
 
         internal static JObject FileForm(string origin, string[] paths) => new JObject
         {
-            ["message"] = $"允许这个网站使用 {paths.Length} 个本地文件吗？",
+            ["message"] = $"允许 {origin} 使用 {paths.Length} 个本地文件吗？",
             ["requestedSchema"] = new JObject
             {
                 ["type"] = "object",

@@ -319,8 +319,8 @@ final class YTrayMCPRouter {
             return jsonRPCResult(id: id, result: ["tools": toolDefinitions])
         case "tools/call":
             return await callTool(id: id, params: params, client: fileApproval.client(session) ?? BrowserUse.Client()) { origin, paths in
-                await self.store.systemControl.confirmFileAccess {
-                    await self.fileApproval.ask(session: session, accept: headers["accept"], events: events, origin: origin, paths: paths)
+                try await self.store.systemControl.confirmFileAccess {
+                    try await self.fileApproval.ask(session: session, accept: headers["accept"], events: events, origin: origin, paths: paths)
                 }
             }
         default:
@@ -344,21 +344,24 @@ final class YTrayMCPRouter {
         return [
             tool(name: "browser_open", description: "Open HTTP(S) in a connected instance, in the background by default.",
                  schema: actionSchema(properties: instanceIDProperty.merging(["url": string, "background": ["type": "boolean"],
+                    "switch_action_id": ["type": "string", "description": "Use only the switch_target returned by browser_click to attach the exact new editor tab once. Requires instance_id and the exact URL in switch_target."],
                     "task_id": ["type": "string", "minLength": 1, "maxLength": 96, "description": "Optional separate tab group within this session."],
                     "group_name": ["type": "string", "minLength": 1, "maxLength": 80, "description": "Create a task tab group."],
                     "group_id": ["type": "string", "description": "Reuse this tab group with its instance_id."]]) { a, _ in a },
                                       required: ["url"]), readOnly: false),
-            tool(name: "browser_observe", description: "Read the page and its same-origin frames. Use the latest capture_id and node_id.",
+            tool(name: "browser_probe_toolbar", description: "Hover over unnamed editor toolbar buttons to find a visible tooltip such as 图片. No clicks. Use only when a normal query cannot find a named tool.",
+                 schema: objectSchema(properties: ["page_id": string, "query": string], required: ["page_id", "query"]), readOnly: false),
+            tool(name: "browser_observe", description: "Read the page and its same-origin frames. Run one query at a time per page. Use the latest capture_id and node_id.",
                  schema: objectSchema(properties: ["page_id": string, "frame_id": ["type": "integer", "minimum": 0],
-                    "detail": ["type": "string", "enum": ["full", "summary", "interactive", "changes", "delta"],
-                               "description": "Default full. summary: text. interactive: controls. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view."],
+                    "detail": ["type": "string", "enum": ["full", "summary", "interactive", "editor", "changes", "delta"],
+                               "description": "Default full. summary: text. interactive: controls. editor: visible title and body, image positions, formatting and empty/truncated flags. Activate click_only controls to reveal the real input. Check editable_body frames. If selection_active=true, changed_since_input=true or value_matches_view=false, check the original text and selection before doing anything else. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view."],
                     "query": ["type": "string", "minLength": 1, "maxLength": 160,
                               "description": "Find matching controls and a short visible text excerpt now. Returns at most 24 controls, enabled first, plus matched_controls. Omit wait_for."],
                     "since_capture": ["type": "string", "description": "Latest capture_id for this page and frame in this session. A missing baseline returns a full view."],
                     "wait_for": ["type": "string", "minLength": 1, "maxLength": 160,
                                  "description": "Wait up to 3 seconds for visible text or an enabled control label. Returns wait_status ready or timeout and a fresh capture."]], required: ["page_id"])),
-            tool(name: "browser_click", description: "Click once. Use wait_for to wait for a visible change. When a link opens a tab, observation.page_id and text describe that tab. Check the returned observation before any extra read. Never replay an uncertain write.",
-                 schema: actionSchema(properties: node, required: nodeFields), readOnly: false),
+            tool(name: "browser_click", description: "Click once. For an editor switch or draft, check the site and any draft ID. If switch_target is present, pass it unchanged to browser_open once. Opening just the URL duplicates the tab. Check the new page for editor_mode or saved content. For other links check observation.page_id. Never replay an uncertain click.",
+                 schema: actionSchema(properties: node.merging(["draft_only": ["type": "boolean"]]) { current, _ in current }, required: nodeFields), readOnly: false),
             tool(name: "browser_fill", description: "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and select by unique label. For multiple=true replace all choices with one label per line. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.",
                  schema: actionSchema(properties: [
                     "page_id": string, "capture_id": string,
@@ -369,15 +372,17 @@ final class YTrayMCPRouter {
             tool(name: "browser_type", description: "Prefer browser_fill for multiple fields. Replace or insert text. Append subsequent chunks at the end of long text. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For contenteditable use plain text with newlines. For a range slider pass an exact numeric text and check range_value.",
                  schema: actionSchema(properties: [
                     "page_id": string, "capture_id": string, "node_id": string, "text": ["type": "string", "maxLength": 8000],
+                    "format": ["type": "string", "enum": ["markdown"], "description": "Render Markdown as a formatted paste in a rich text body only. Omit images. Check detail=editor after dispatch."],
+                    "empty_only": ["type": "boolean"],
                     "mode": ["type": "string", "enum": ["replace", "insert", "append"]], "input_method": ["type": "string", "enum": ["native"]],
                  ], required: nodeFields + ["text"]), readOnly: false),
             tool(name: "browser_list_instances", description: "List running YTray instances, pid for matching native windows and extension readiness.", schema: objectSchema()),
-            tool(name: "browser_list_pages", description: "List shared tabs. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", schema: objectSchema(properties: instanceIDProperty.merging(["group_id": string]) { a, _ in a })),
-            tool(name: "browser_request_files", description: "Ask the user once in this conversation via MCP form elicitation. Do not ask separately or retry a denied request. Request a batch of up to 12 nonempty files, 8 MiB total. Use absolute paths on the YTray computer. Returns file IDs for this page for up to 10 minutes, until navigation or a new batch. Does not upload.",
+            tool(name: "browser_list_pages", description: "List shared tabs only. First call with {}. Restored background tabs may be absent. Never guess an ID. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", schema: objectSchema(properties: instanceIDProperty.merging(["group_id": string]) { a, _ in a })),
+            tool(name: "browser_request_files", description: "Ask the user once in this conversation via MCP form elicitation. Do not ask separately or retry a denied request. Request a batch of up to 12 nonempty files, 8 MiB total. Use absolute paths on the YTray computer. Returns file IDs for this page for up to 10 minutes, until navigation or a new batch. Grants access only. Do not open an upload dialog to request access. Insert inline images one at a time at their intended positions.",
                  schema: objectSchema(properties: ["page_id": string, "capture_id": string,
                      "paths": ["type": "array", "items": string, "minItems": 1, "maxItems": 12]],
                      required: ["page_id", "capture_id", "paths"]), readOnly: false),
-            tool(name: "browser_set_files", description: "Deliver approved files to an observed file input, paste into an editor or drop onto a target. This may upload immediately. Verify before continuing or retrying.",
+            tool(name: "browser_set_files", description: "Deliver previously approved files. A site may upload immediately. input_state describes the control after dispatch (retained, cleared, detached or changed), not upload success. Verify the site before continuing. Never resend based on selected=false. On editor_changed or editor_selection, inspect once and stop edits. Never append placeholder characters, renew or resend to bypass the guard.",
                  schema: actionSchema(properties: [
                      "page_id": string, "capture_id": string, "node_id": string,
                      "file_ids": ["type": "array", "items": string, "minItems": 1, "maxItems": 12],
@@ -543,6 +548,10 @@ final class YTrayMCPRouter {
                 return jsonRPCError(id: id, code: -32602, message: "Unknown tool: \(name)")
             }
             return jsonRPCResult(id: id, result: toolResult(output))
+        } catch let failure as MCPFileApproval.Failure {
+            return jsonRPCResult(id: id, result: toolResult(
+                ["code": failure.rawValue, "error": failure.localizedDescription], isError: true
+            ))
         } catch {
             return jsonRPCResult(id: id, result: toolResult(
                 ["error": error.localizedDescription],

@@ -309,7 +309,10 @@ final class BrowserUseTests: XCTestCase {
                 XCTAssertEqual(result["observation_error"] as? String, "target_unavailable")
                 XCTAssertNil(result["observation"])
             }
+            let shared = try await browser.call("browser_list_pages", arguments: [:])
+            XCTAssertTrue((shared["hint"] as? String)?.contains("Only shared tabs") == true)
             let list = try await browser.call("browser_list_pages", arguments: ["group_id": group])
+            XCTAssertNil(list["hint"])
             let info = (list["pages"] as? [Object])?.first { $0["page_id"] as? String == page }
             let last = try XCTUnwrap(info?["last_action"] as? Object)
             XCTAssertEqual(last["action_id"] as? String, action)
@@ -363,6 +366,16 @@ final class BrowserUseTests: XCTestCase {
         XCTAssertEqual(browser.tasks.first?["state"] as? String, "stopped")
     }
 
+    func testAutomaticGroupUsesOnlyTheSite() {
+        let editor = BrowserUse.automaticGroup("https://editor.csdn.net/md?draft=1")
+        XCTAssertEqual(editor.title, "YTray · editor.csdn.net")
+        XCTAssertEqual(editor.site, BrowserUse.automaticGroup("https://editor.csdn.net/content").site)
+        let other = BrowserUse.automaticGroup("https://mp.toutiao.com/")
+        XCTAssertEqual(other.title, "YTray · mp.toutiao.com")
+        XCTAssertNotEqual(editor.site, other.site)
+        XCTAssertEqual(BrowserUse.automaticGroup("https://notcsdn.net/path?draft=1").title, "YTray · notcsdn.net")
+    }
+
     func testSplitFrameAndUnknownWriteNeedFreshSameSiteReadback() async throws {
         let browser = BrowserUse()
         defer { browser.close() }
@@ -395,7 +408,7 @@ final class BrowserUseTests: XCTestCase {
             let url = "https://" + site + "/drafts"
             let opening = Task { try await browser.call("browser_open", arguments: ["url": url, "observe_after": false]) }
             let openRequest = try await Task.detached { try BrowserEngineNativeHost.readFrame(channel) }.value
-            XCTAssertTrue(((openRequest["params"] as? Object)?["group_name"] as? String)?.hasPrefix("YTray · ") == true)
+            XCTAssertEqual((openRequest["params"] as? Object)?["group_name"] as? String, "YTray · " + site)
             let id = try XCTUnwrap(openRequest["id"] as? String)
             let (reader, readPage) = try connect(browser, instance: instance, hello: [
                 "type": "share", "version": 1, "verification_handoff": true, "action_evidence": true,
@@ -459,7 +472,7 @@ final class BrowserUseTests: XCTestCase {
         let capture = try XCTUnwrap(observed["capture_id"] as? String)
         let args: Object = ["page_id": page, "capture_id": capture, "paths": [image.path]]
         do { _ = try await browser.call("browser_request_files", arguments: args, confirmFiles: confirm); XCTFail("Read after denial") }
-        catch MCPToolError.unavailable {}
+        catch MCPFileApproval.Failure.denied {}
         let client = BrowserUse.Client()
         let loading = Task { try await browser.call("browser_request_files", arguments: args, client: client, confirmFiles: confirm) }
         var received = Data()

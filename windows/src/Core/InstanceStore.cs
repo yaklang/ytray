@@ -99,6 +99,7 @@ namespace YTray.Core
         public long? InstallBytesTotal { get; private set; }
         public string? ErrorMessage { get; private set; }
         public Func<ExtensionLaunchPrompt, bool>? ConfirmLaunchWithoutPlugins { get; set; }
+        internal Func<string, bool>? ConfirmExtensionEnabled { get; set; }
         public bool IsConfirmingLaunch { get; private set; }
         public bool LaunchWasCancelled { get; private set; }
         public ExtensionManifest? ExtensionManifest { get; private set; }
@@ -1236,7 +1237,29 @@ namespace YTray.Core
             {
                 LaunchMessage = "正在验证并加载插件…";
                 OnPropertyChanged(string.Empty);
-                try { await launch.InitializeExtensionsAsync(); }
+                try
+                {
+                    try { await launch.InitializeExtensionsAsync(); }
+                    catch (ExtensionLoadingException disabled) when ((disabled.Disabled || disabled.RequiresReload) && !browserUse && restoring != null
+                        && runtime.Kind == BrowserKind.ChromeForTesting && ConfirmExtensionEnabled != null)
+                    {
+                        // Keep the original profile open while the user handles a disabled
+                        // extension. Never enable it on their behalf or retry in a loop.
+                        if (!IsCurrentLaunch(launch, token)) return;
+                        try
+                        {
+                            await CreateBrowserStartupTabAsync(launch, token, "chrome://extensions/", background: false);
+                            if (!IsCurrentLaunch(launch, token)) return;
+                            IsConfirmingLaunch = true;
+                            if (!ConfirmExtensionEnabled(disabled.Message)) throw;
+                        }
+                        catch (ExtensionLoadingException) { throw; }
+                        catch (Exception failure) { throw new ExtensionLoadingException("无法打开扩展管理页", failure); }
+                        finally { IsConfirmingLaunch = false; }
+                        if (!IsCurrentLaunch(launch, token)) return;
+                        await launch.InitializeExtensionsAsync();
+                    }
+                }
                 catch (OperationCanceledException) { return; }
                 catch (ExtensionLoadingException ex)
                 {

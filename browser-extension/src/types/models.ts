@@ -1685,7 +1685,7 @@ export interface PageNodeSummary {
   expanded?: boolean;
   required: boolean;
   checked?: boolean;
-  fileInput?: { accept: string; multiple: boolean; directory: boolean; selected_count: number; via_label: boolean };
+  fileInput?: { accept: string; multiple: boolean; directory: boolean; selected_count: number; via_label: boolean; via_button?: boolean }
   editable?: boolean;
   options?: Array<{ label: string; selected?: boolean; disabled?: boolean }>;
   multiple?: boolean;

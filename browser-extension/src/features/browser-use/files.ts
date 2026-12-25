@@ -15,10 +15,16 @@ interface ApprovedFile {
 // The native host sends only explicitly approved bytes, never paths. Keep one
 // batch per shared document, outside page JS, extension storage and MCP output.
 const batches = new Map<SharedDocument, {
+  id: string
   expires: number;
   timer: ReturnType<typeof setTimeout>;
   files: Map<string, ApprovedFile>;
 }>();
+
+export function currentFileBatch(page: SharedDocument) {
+  const batch = batches.get(page)
+  return batch && batch.expires > Date.now() ? batch.id : undefined
+}
 
 export function clearFiles(page: SharedDocument) {
   const batch = batches.get(page);
@@ -39,6 +45,7 @@ export function receiveFileChunk(page: SharedDocument, params: Record<string, un
   if (params.reset === true && offset === 0) {
     clearFiles(page);
     batches.set(page, {
+      id: crypto.randomUUID(),
       expires: Date.now() + 600_000,
       timer: setTimeout(() => clearFiles(page), 600_000),
       files: new Map(),
@@ -76,19 +83,21 @@ export async function setSharedFiles(page: SharedDocument, target: SharedDocumen
   const [injection] = await browser.scripting.executeScript({
     target: scriptingTarget(target.target),
     world: 'ISOLATED',
-    args: [target, captureId, nodeId, files, mode],
-    func: (doc: SharedDocument, captureId: string, nodeId: string, files: ApprovedFile[], mode: string) => {
+    args: [target, captureId, nodeId, files, mode, batch!.id],
+    func: (doc: SharedDocument, captureId: string, nodeId: string, files: ApprovedFile[], mode: string, batchId: string) => {
       const registry = Reflect.get(globalThis, Symbol.for('com.yaklang.browser.context.registry.v1'));
       const element = registry?.nodes?.get(nodeId);
-      if (location.href !== doc.url || globalThis.origin !== new URL(doc.url).origin
+      if (location.href !== doc.url || globalThis.origin !== (doc.editorOrigin ?? new URL(doc.url).origin)
         || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== doc.id
         || Reflect.has(globalThis, Symbol.for('com.yaklang.browser.use.picker'))
         || registry?.captureId !== captureId || !(element instanceof HTMLElement)
         || !registry.targets.get(nodeId)?.(element)) return { error: 'stale_node' };
       const visible = (node: Element) => node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible';
-      const input = element instanceof HTMLInputElement && element.type === 'file' ? element : undefined;
+      const input: HTMLInputElement | undefined = element instanceof HTMLInputElement && element.type === 'file'
+        ? element : mode === 'input' ? registry.fileForButton?.(element) : undefined
       if (registry.disabled(element) || registry.readOnly(element)
-        || (!visible(element) && !(input && Array.from(input.labels || []).some(visible)))) {
+        || (input && (registry.disabled(input) || registry.readOnly(input)))
+        || (!visible(element) && !(input === element && Array.from(input.labels || []).some(visible)))) {
         return { error: 'node_not_actionable' };
       }
       if (mode === 'input') {
@@ -99,8 +108,18 @@ export async function setSharedFiles(page: SharedDocument, target: SharedDocumen
             || rule === '*/*' || (rule.endsWith('/*') && file.type.startsWith(rule.slice(0, -1)))))) {
           return { error: 'file_type_mismatch' };
         }
-      } else if (mode === 'paste' && !element.isContentEditable && !(element instanceof HTMLTextAreaElement && !element.readOnly)) {
+      } else if (mode === 'paste' && !registry.summaries.get(nodeId)?.editable && !(element instanceof HTMLTextAreaElement && !element.readOnly)) {
         return { error: 'file_target_mismatch' };
+      }
+      // Recheck inside the target document before delivering any files.
+      // A fresh toolbar snapshot alone does not establish editor stability.
+      const pendingKey = Symbol.for('com.yaklang.browser.use.pending-editor')
+      const pending = Reflect.get(globalThis, pendingKey)
+      // A new file grant invalidates the old batch's text baseline. It does
+      // not collapse a live selection in the same document.
+      if (pending?.grant === doc.id) {
+        if (pending.batch === batchId && !registry.editorUnchanged(pending)) return { error: 'editor_changed' }
+        if (registry.hasEditorSelection(pending.ref.deref())) return { error: 'editor_selection' }
       }
       const transfer = new DataTransfer();
       for (const file of files) {
@@ -108,13 +127,21 @@ export async function setSharedFiles(page: SharedDocument, target: SharedDocumen
         transfer.items.add(new File(parts, file.name, { type: file.type }));
       }
       const dispatchedAt = Date.now();
+      if (pending?.grant === doc.id) {
+        clearTimeout(pending.timer)
+        Reflect.deleteProperty(globalThis, pendingKey)
+      }
       if (mode === 'input' && input) {
+        if (input !== element) Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.use.file-trigger'))
         input.files = transfer.files;
         if (input.files.length !== files.length || files.some(({ name, size }, index) =>
           input.files?.[index]?.name !== name || input.files[index].size !== size)) return { error: 'action_unconfirmed' };
         input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
-        return { dispatchedAt, selected: input.isConnected && input.files?.length === files.length };
+        // A handler can consume the file synchronously and clear or replace its control.
+        const state = !input.isConnected ? 'detached' : !input.files?.length ? 'cleared'
+          : input.files.length === files.length && files.every((_, i) => input.files?.[i] === transfer.files[i]) ? 'retained' : 'changed'
+        return { dispatchedAt, selected: state === 'retained', input_state: state }
       }
       const options = { bubbles: true, cancelable: true, composed: true };
       const event = mode === 'paste' ? new ClipboardEvent('paste', { ...options, clipboardData: transfer })
@@ -123,7 +150,13 @@ export async function setSharedFiles(page: SharedDocument, target: SharedDocumen
     },
   }).catch(() => { throw new ExtensionError('action_unconfirmed', '文件操作结果未知，请先核对网页'); });
   const result = injection?.result;
+  if (result?.error === 'editor_selection') {
+    throw new ExtensionError('editor_selection', '正文仍有选区，插图可能覆盖所选内容。未交付文件，请先核对正文与光标位置')
+  }
+  if (result?.error === 'editor_changed') {
+    throw new ExtensionError('editor_changed', '正文在输入后发生变化或未确认，未交付文件。请回读正文和插图位置，不要自动重发')
+  }
   if (!result || result.error) throw new ExtensionError(result?.error ?? 'action_unconfirmed', '请核对目标控件和文件要求');
   // A form change or a handled paste/drop is not evidence of a server upload.
-  return { status: 'dispatched', mode, file_count: files.length, ...result, requires_verification: true };
+  return { status: 'dispatched', mode, file_count: files.length, ...result, requires_verification: true, automatic_replay_allowed: false };
 }

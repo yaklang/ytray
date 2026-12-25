@@ -18,6 +18,45 @@ namespace YTray.Tests
             new JObject { ["id"] = ID, ["path"] = PluginPath, ["enabled"] = enabled }) };
 
         [TestMethod]
+        public void OnlyAnExplicitDeveloperSwitchAllowsAutomaticReload()
+        {
+            var profile = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var root = Path.Combine(profile, "Default");
+            Directory.CreateDirectory(root);
+            try
+            {
+                Assert.IsFalse(BrowserLauncher.DeveloperModeEnabled(profile));
+                const string enabled = @"{""extensions"":{""ui"":{""developer_mode"":true}}}";
+                File.WriteAllText(Path.Combine(root, "Preferences"), enabled);
+                Assert.IsTrue(BrowserLauncher.DeveloperModeEnabled(profile));
+                var secure = Path.Combine(root, "Secure Preferences");
+                File.WriteAllText(secure, enabled.Replace("true", "false"));
+                Assert.IsFalse(BrowserLauncher.DeveloperModeEnabled(profile));
+                File.WriteAllText(secure, enabled);
+                Assert.IsTrue(BrowserLauncher.DeveloperModeEnabled(profile));
+                Assert.AreEqual(enabled, File.ReadAllText(secure));
+            }
+            finally { Directory.Delete(profile, true); }
+        }
+
+        [TestMethod]
+        public async Task RestoredAgentChecksRunningWorkerAndReloadsAtMostOnce()
+        {
+            int reloads = 0;
+            Task Reload() { reloads++; return Task.CompletedTask; }
+            const string expected = "0.2.35";
+            await BrowserEngineControl.VerifyWorkerAsync(expected, false, () => Task.FromResult<string?>(expected), Reload);
+            await Assert.ThrowsExactlyAsync<ExtensionLoadingException>(() =>
+                BrowserEngineControl.VerifyWorkerAsync(expected, false, () => Task.FromResult<string?>(null), Reload));
+            Assert.AreEqual(0, reloads);
+            await BrowserEngineControl.VerifyWorkerAsync(expected, true, () => Task.FromResult<string?>(reloads == 0 ? null : expected), Reload);
+            Assert.AreEqual(1, reloads);
+            await Assert.ThrowsExactlyAsync<ExtensionLoadingException>(() =>
+                BrowserEngineControl.VerifyWorkerAsync(expected, true, () => Task.FromResult<string?>("0.2.34"), Reload));
+            Assert.AreEqual(2, reloads);
+        }
+
+        [TestMethod]
         public async Task ExistingEnabledPluginDoesNotGetReloaded()
         {
             var calls = 0;
@@ -58,7 +97,7 @@ namespace YTray.Tests
         public async Task LoadFailureCannotBeReportedAsSuccess(string failure)
         {
             var calls = 0;
-            await Assert.ThrowsExactlyAsync<ExtensionLoadingException>(() => BrowserExtensionService.EnsureLoadedAsync(new[] { PluginPath }, false, (method, args) =>
+            var error = await Assert.ThrowsExactlyAsync<ExtensionLoadingException>(() => BrowserExtensionService.EnsureLoadedAsync(new[] { PluginPath }, false, (method, args) =>
             {
                 calls++;
                 if (calls == 1) return Task.FromResult(new JObject { ["extensions"] = new JArray() });
@@ -71,6 +110,7 @@ namespace YTray.Tests
                 if (failure == "wrong-path") list["extensions"]![0]!["path"] = Path.GetFullPath("different-plugin");
                 return Task.FromResult(list);
             }));
+            Assert.AreEqual(failure == "disabled", error.Disabled);
         }
 
         [TestMethod]

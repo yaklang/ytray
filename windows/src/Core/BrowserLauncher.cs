@@ -57,9 +57,17 @@ namespace YTray.Core
             internal bool SuppressInstallOptions { get; set; }
             internal string? DeferredStartupURL { get; set; }
 
-            internal Task InitializeExtensionsAsync() => ExtensionPaths.Count == 0 ? Task.CompletedTask
-                : BrowserExtensionService.EnsureLoadedAsync(Instance.DebugPort, ExtensionPaths,
+            internal string? ExpectedWorkerVersion { get; set; }
+
+            internal async Task InitializeExtensionsAsync()
+            {
+                if (ExtensionPaths.Count == 0) return;
+                await BrowserExtensionService.EnsureLoadedAsync(Instance.DebugPort, ExtensionPaths,
                     LegacyExtensionLoadingExpected, _initialization.Token, SuppressInstallOptions);
+                if (ExpectedWorkerVersion != null)
+                    await BrowserEngineControl.VerifyWorkerAsync(Instance.DebugPort, ExpectedWorkerVersion,
+                        DeveloperModeEnabled(Instance.ProfilePath), _initialization.Token);
+            }
 
             internal bool EnvironmentConnected => Instance.SettingsSnapshot?.Environment?.RequiresPageEmulation != true
                 || _environmentSession?.IsConnected == true;
@@ -283,6 +291,30 @@ namespace YTray.Core
                 $"&startupProxy={Uri.EscapeDataString(string.IsNullOrWhiteSpace(proxyServer) ? "direct" : HTTPProxyAddress.Normalize(proxyServer))}" +
                 browserIdentity + (browserUseTicket == null ? "" : "&browserUseTicket=" + Uri.EscapeDataString(browserUseTicket)) +
                 "&" + connectionParameter + "=" + Uri.EscapeDataString(connection.ToWire().ToString(Newtonsoft.Json.Formatting.None));
+        }
+
+        internal static bool DeveloperModeEnabled(string profilePath)
+        {
+            // On Windows Chromium can move the UI switch into Secure Preferences.
+            // Read only the boolean. Never write or enable the switch.
+            foreach (var name in new[] { "Secure Preferences", "Preferences" })
+            {
+                var path = Path.Combine(profilePath, "Default", name);
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var reader = new JsonTextReader(new StreamReader(stream)) { CloseInput = true };
+                    while (reader.Read())
+                        if (reader.TokenType == JsonToken.Boolean && reader.Path == "extensions.ui.developer_mode")
+                            return reader.Value is true;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
+                {
+                    return false;
+                }
+            }
+            return false;
         }
 
         internal static void PreparePinnedExtensions(string profilePath, IEnumerable<BrowserPlugin> loadedPlugins,
@@ -545,6 +577,9 @@ namespace YTray.Core
             return new LaunchResult(runningProcess, instance, taskbarController, logStream)
             {
                 ExtensionPaths = extensionPaths,
+                ExpectedWorkerVersion = restoring != null && runtime.Kind == BrowserKind.ChromeForTesting
+                    && managedPlugin != null && "chrome-extension://" + managedID + "/" == BrowserUse.BrowserUseNativeHost.AllowedOrigin
+                    && ExtensionInstaller.CompareVersions(managedPlugin.Version, "0.2.35") >= 0 ? managedPlugin.Version : null,
                 LegacyExtensionLoadingExpected = BrowserExtensionService.LegacyLoadingExpected(runtime),
                 SuppressInstallOptions = restoring == null,
                 DeferredStartupURL = extensionPaths.Count == 0 && launchSettings.Environment == null ? null : managedID == null ? startupURL
