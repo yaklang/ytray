@@ -10,6 +10,24 @@ namespace YTray.Tests
     public class ControlActionResultTests
     {
         [TestMethod, TestCategory("ControlProtocol")]
+        [DataRow("Unknown", "结果未确认")]
+        [DataRow("Completed", "已执行")]
+        [DataRow("NotStarted", "未开始")]
+        public void FailureTextDistinguishesDeliveryFromReadback(string execution, string expected)
+        {
+            var failure = new ControlException("InputFailure", "test", execution).Result();
+            var observation = ControlJson.Result(new JObject { ["window_id"] = 42 }, "fresh view");
+            var result = ControlActionResult.Combine(failure, observation, "click");
+            var error = (JObject)result["structuredContent"]!["error"]!;
+            var text = ControlActionResult.FailureText(error, (string)result["content"]![0]!["text"]!, action: true);
+            Assert.AreEqual("test\nfresh view", ControlActionResult.FailureText(error, "fresh view", action: false));
+            StringAssert.Contains(text, expected);
+            StringAssert.Contains(text, "fresh view");
+            Assert.AreEqual(execution != "NotStarted", text.Contains("不要重复执行"));
+            Assert.AreEqual(execution, (string?)result["structuredContent"]?["error"]?["execution_state"]);
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
         public void DeliveredInputSurvivesAReadbackFailureWithoutInvitingReplay()
         {
             var action = ControlJson.Result(new JObject { ["execution_state"] = "Completed" });

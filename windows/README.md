@@ -76,7 +76,7 @@ YTray 通过已注册的 Native Messaging Host 与扩展连接。工具按浏览
 
 观察和动作返回 Windows 原生控件、焦点和窗口列表。UI Automation 控件视图只提供容器或窗口标题栏时，在同一时间预算内再查原始视图。只有窗口框架时，`get_window_state` 标记 `layout_status:window_only` 并尝试直接从目标窗口取图。后台截图失败时返回 `screenshot_error` 和可取得的控件。显式选择前台且获得授权的观察请求可切换到目标主窗口重试，返回 `foreground_for_capture:true`。`include_screenshot:false` 仅读控件。需要自绘区域的画面时，可传 `include_screenshot:true`。截图坐标与同一回包的 `state_id` 一起使用。
 
-默认后台单击使用控件的调用、切换或选择能力，滚动使用控件的滚动能力。`type_text` 在后台通过 `element_index` 定位可读、可写的控件，默认追加文字。传入 `replace:true` 可替换整个值，传入空字符串可清空。YTray 会读回控件确认替换结果。结果无法确认时返回 `TextNotVerified`，此时先重新观察，再决定是否需要重试。`press_key`、`submit:true` 和 `input_method` 需要显式前台模式。前台默认使用 Unicode 键盘输入，兼容的窗口可选 `input_method:"window_message"` 并分步选择、输入、核对和提交。
+默认后台单击使用控件的调用、切换或选择能力，滚动使用控件的滚动能力。`type_text` 在后台通过 `element_index` 定位可读、可写的控件，默认追加文字。传入 `replace:true` 可替换整个值，传入空字符串可清空。写入前会比对观察时的原值，切换复选框前也会核对先前的勾选状态。发现变化时返回 `ElementChanged`，操作未执行。追加和替换都会回读完整文本。返回 `TextNotVerified` 表示输入可能已经生效，先重新观察并核对差异，避免重复写入。精简回读中输入框保留空格、制表符和换行。标有 `value_truncated` 的值不能当作完整原文。可写文档控件明确提供普通文本值时也会显示该值。部分控件在值末尾附加回车，只有第二个文本接口确认这是文档结束标记时才排除。`press_key`、`submit:true` 和 `input_method` 需要显式前台模式。前台默认使用 Unicode 键盘输入，兼容的窗口可选 `input_method:"window_message"` 并分步选择、输入、核对和提交。
 
 前台操作期间，YTray 在派发前检查最近输入时间、指针位置以及鼠标键和修饰键是否按住。连续键入时还会复查焦点。收到 `UserIntervened` 后停止后续输入，等用户交还控制再观察。若 `execution_state` 为 `Unknown` 或 `text_sent` 为真，先核对实际结果，避免重复输入或提交。已经交给 Windows 的同批事件可能继续完成，包括已提交的拖动。YTray 不会在批次结束后再次把鼠标移回旧位置。
 

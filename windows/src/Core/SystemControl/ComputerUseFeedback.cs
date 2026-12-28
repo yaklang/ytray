@@ -88,9 +88,8 @@ namespace YTray.Core.SystemControl
             if (error != null && snapshot["error"]?["step"] is JToken step) {
                 error["step"] = step.DeepClone();
                 if (result["content"]?[0] is JObject block && (string?)block["text"] is string text) {
-                    var reason = (string?)error["message"] ?? "";
                     block["text"] = "失败阶段 " + ControlOperation.StepTitle((string?)step) + "\n"
-                        + (reason.Length != 0 && !text.StartsWith(reason, StringComparison.Ordinal) ? reason + "\n" : "") + text;
+                        + ControlActionResult.FailureText(error, text, HasOperationFeedback(operation.Tool));
                 }
             }
             structured["operation"] = snapshot;
@@ -98,8 +97,13 @@ namespace YTray.Core.SystemControl
                 RecordTaskObservation(operation, structured, failed, arguments);
                 var taskSummary = task.Summary();
                 structured["task"] = taskSummary;
-                if (taskSummary["checkpoint"]?["id"] is JToken checkpoint && result["content"] is JArray content)
-                    content.Add(new JObject { ["type"] = "text", ["text"] = "任务断点 resume_from " + checkpoint });
+                if (taskSummary["checkpoint"] is JObject checkpoint && result["content"] is JArray content) {
+                    var notice = checkpoint.Value<bool>("needs_observation") ? "先用同一任务重新观察失败目标。" : "";
+                    notice += "核对后，下一次必要操作需传 resume_from=" + checkpoint["id"] + "。";
+                    if (failed && content.First is JObject first && (string?)first["text"] is string body)
+                        first["text"] = notice + "\n" + body;
+                    else content.Add(new JObject { ["type"] = "text", ["text"] = notice });
+                }
             }
             return result;
         }

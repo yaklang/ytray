@@ -39,6 +39,8 @@ namespace YTray.ControlFixture
             var increment = new Button { Content = "Increment", Height = 44, Margin = new Thickness(0, 0, 0, 12) }; AutomationProperties.SetAutomationId(increment, "Increment"); panel.Children.Add(increment);
             var countValue = new TextBlock { Text = "Count: 0", FontSize = 20 }; AutomationProperties.SetAutomationId(countValue, "CountValue"); panel.Children.Add(countValue);
             var message = new TextBox { Height = 40, Margin = new Thickness(0, 16, 0, 12), FontSize = 18 }; AutomationProperties.SetName(message, "Message"); AutomationProperties.SetAutomationId(message, "Message"); panel.Children.Add(message);
+            var notify = new CheckBox { Content = "Notify" };
+            if (noActivate) panel.Children.Add(notify);
             if (takeover) {
                 // Change pointer position from the receiving process, after the
                 // first event of a sequence. No global hooks or user input capture.
@@ -60,7 +62,7 @@ namespace YTray.ControlFixture
             var scroll = new ScrollViewer { Height = 240, Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Visible }; AutomationProperties.SetAutomationId(scroll, "FixtureScroll"); panel.Children.Add(scroll);
             var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); var port = ((IPEndPoint)listener.LocalEndpoint).Port;
             object Bounds(FrameworkElement element) { var point = element.PointToScreen(new Point()); return new { x = point.X, y = point.Y, width = element.ActualWidth, height = element.ActualHeight }; }
-            string State() => JsonConvert.SerializeObject(new { count, text = message.Text, submissions, scroll = scroll.VerticalOffset, buttonLabel = increment.Content, pid = System.Diagnostics.Process.GetCurrentProcess().Id, port,
+            string State() => JsonConvert.SerializeObject(new { count, text = message.Text, notify = notify.IsChecked, submissions, scroll = scroll.VerticalOffset, buttonLabel = increment.Content, pid = System.Diagnostics.Process.GetCurrentProcess().Id, port,
                 selectionStart = message.SelectionStart, selectionLength = message.SelectionLength, messageBounds = Bounds(message), statusBounds = Bounds(countValue),
                 incrementBounds = Bounds(increment), windowText = windowText.ToString() });
             void Save() { try { File.WriteAllText(args[0], State()); } catch { } }
@@ -80,12 +82,23 @@ namespace YTray.ControlFixture
                 });
             };
             increment.Click += (_, __) => { count++; countValue.Text = "Count: " + count; Save(); };
+            notify.Checked += (_, __) => Save();
+            notify.Unchecked += (_, __) => Save();
             var renameButton = args[0] + ".rename-button";
             var changes = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
             changes.Tick += (_, __) => {
+                if (Consume(args[0] + ".revise")) {
+                    message.Text = "Local revision";
+                    notify.IsChecked = true;
+                    Save();
+                }
                 if (Consume(renameButton)) { increment.Content = "Renamed"; Save(); }
             };
-            message.TextChanged += (_, __) => Save(); message.KeyDown += (_, e) => { if (e.Key == Key.Return) { submissions++; window.Title = "YTray Control Fixture · Submitted " + submissions; Save(); } };
+            message.TextChanged += (_, __) => {
+                if (File.Exists(args[0] + ".trim")) message.Text = message.Text.TrimEnd();
+                Save();
+            };
+            message.KeyDown += (_, e) => { if (e.Key == Key.Return) { submissions++; window.Title = "YTray Control Fixture · Submitted " + submissions; Save(); } };
             message.SelectionChanged += (_, __) => Save();
             scroll.ScrollChanged += (_, __) => Save(); window.LocationChanged += (_, __) => Save();
             window.Loaded += (_, __) => { changes.Start(); Save(); };
