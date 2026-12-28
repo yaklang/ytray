@@ -306,7 +306,7 @@ final class YTrayMCPRouter {
                     "name": "YTray", "title": "YTray 浏览器",
                     "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
                 ],
-                "instructions": "Use browser_open for web tasks, in the background. New tabs group by MCP session. Omit group fields unless the user requests a specific group. Specify task_id only to separate concurrent tasks. Reuse the returned instance and page. Actions include a fresh observation by default. Use its capture_id, nodes and text to continue or verify without redundant reads. If truncated, read only what is missing. Re-observe after navigation, errors or user handoff. Never repeat an uncertain write. Page changes do not prove persistence. Verify saves by reading back the stored record. For local files observe the target, request one authorized batch via browser_request_files, wait for its in-chat approval, then use browser_set_files in the same session. Do not approve, ask separately, or retry a denial. Never switch profiles or activate windows without permission.",
+                "instructions": "For an existing browser start with browser_list_pages {}. For new drafts open a fresh editor with new_draft=true. Check detail=editor before typing. After changes, use the returned observation.editors and draft_state when present. Read again for pending uploads, incomplete evidence or changes. Only start with a blank body and title. Use browser_type separately, format=markdown for rich bodies, plain Markdown for source. Stop writes on conflicts. For visible new tabs set background=false and verify observation.visibility. New tabs group by MCP session. Omit group fields unless the user requests a specific group. Specify task_id only to separate concurrent tasks. Reuse the returned instance and page. Actions include a fresh observation by default. Use its capture_id, nodes and text to continue or verify without redundant reads. If truncated, read only what is missing. Re-observe after navigation, errors or user handoff. Never repeat an uncertain write. Page changes do not prove persistence. Verify saves by reading back the stored record. For local files observe the target, request one authorized batch via browser_request_files, wait for its in-chat approval, then use browser_set_files in the same session. Do not approve, ask separately, or retry a denial. Never switch profiles or activate windows without permission.",
             ])
             let capabilities = params["capabilities"] as? [String: Any] ?? [:]
             guard let sessionID = fileApproval.open(version: version, capabilities: capabilities) else { return response }
@@ -318,7 +318,7 @@ final class YTrayMCPRouter {
         case "tools/list":
             return jsonRPCResult(id: id, result: ["tools": toolDefinitions])
         case "tools/call":
-            return await callTool(id: id, params: params, client: fileApproval.client(session) ?? BrowserUse.Client()) { origin, paths in
+            return await callTool(id: id, params: params, client: fileApproval.client(session) ?? BrowserUse.Client(persistent: false)) { origin, paths in
                 try await self.store.systemControl.confirmFileAccess {
                     try await self.fileApproval.ask(session: session, accept: headers["accept"], events: events, origin: origin, paths: paths)
                 }
@@ -342,24 +342,28 @@ final class YTrayMCPRouter {
             return objectSchema(properties: fields, required: required)
         }
         return [
-            tool(name: "browser_open", description: "Open HTTP(S) in a connected instance, in the background by default.",
-                 schema: actionSchema(properties: instanceIDProperty.merging(["url": string, "background": ["type": "boolean"],
+            tool(name: "browser_open", description: "Open HTTP(S) in a connected instance. For a visible new tab pass background=false and check observation.visibility. The default leaves the current tab selected.",
+                 schema: actionSchema(properties: instanceIDProperty.merging(["url": string, "background": ["type": "boolean", "default": true,
+                    "description": "false selects the new tab in its window. Use browser_focus only if the user requests foreground activation."],
+                    "new_draft": ["type": "boolean", "description": "Protect all subsequent browser actions in this MCP session for new drafts. Requires a persistent session. End the session to reset."],
                     "switch_action_id": ["type": "string", "description": "Use only the switch_target returned by browser_click to attach the exact new editor tab once. Requires instance_id and the exact URL in switch_target."],
                     "task_id": ["type": "string", "minLength": 1, "maxLength": 96, "description": "Optional separate tab group within this session."],
                     "group_name": ["type": "string", "minLength": 1, "maxLength": 80, "description": "Create a task tab group."],
                     "group_id": ["type": "string", "description": "Reuse this tab group with its instance_id."]]) { a, _ in a },
                                       required: ["url"]), readOnly: false),
-            tool(name: "browser_probe_toolbar", description: "Hover over unnamed editor toolbar buttons to find a visible tooltip such as 图片. No clicks. Use only when a normal query cannot find a named tool.",
-                 schema: objectSchema(properties: ["page_id": string, "query": string], required: ["page_id", "query"]), readOnly: false),
-            tool(name: "browser_observe", description: "Read the page and its same-origin frames. Run one query at a time per page. Use the latest capture_id and node_id.",
-                 schema: objectSchema(properties: ["page_id": string, "frame_id": ["type": "integer", "minimum": 0],
+            tool(name: "browser_list_pages", description: "List shared tabs only. First call with {}. Restored background tabs may be absent. Never guess an ID. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", schema: objectSchema(properties: instanceIDProperty.merging(["group_id": string]) { a, _ in a })),
+            tool(name: "browser_list_instances", description: "List running YTray instances, pid for matching native windows and extension readiness.", schema: objectSchema()),
+            tool(name: "browser_observe", description: "Read the main document by default. A positive frame_id selects one listed same-origin child frame. Only the latest capture on this page is valid. Re-observe after switching frames.",
+                 schema: objectSchema(properties: ["page_id": string, "frame_id": ["type": "integer", "minimum": 0, "description": "Omit or use 0 for the main document. A positive ID selects a child frame from the previous observation."],
                     "detail": ["type": "string", "enum": ["full", "summary", "interactive", "editor", "changes", "delta"],
-                               "description": "Default full. summary: text. interactive: controls. editor: visible title and body, image positions, formatting and empty/truncated flags. Activate click_only controls to reveal the real input. Check editable_body frames. If selection_active=true, changed_since_input=true or value_matches_view=false, check the original text and selection before doing anything else. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view."],
+                               "description": "Default full. summary: text. interactive: controls. editor: title, body, images, formatting and empty/truncated flags. Report missing_formatting differences without repeating the paste. Activate click_only controls to reveal the real input. Check editable_body frames. If selection_active=true, changed_since_input=true or value_matches_view=false, check the original text and selection before doing anything else. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view."],
                     "query": ["type": "string", "minLength": 1, "maxLength": 160,
                               "description": "Find matching controls and a short visible text excerpt now. Returns at most 24 controls, enabled first, plus matched_controls. Omit wait_for."],
                     "since_capture": ["type": "string", "description": "Latest capture_id for this page and frame in this session. A missing baseline returns a full view."],
                     "wait_for": ["type": "string", "minLength": 1, "maxLength": 160,
                                  "description": "Wait up to 3 seconds for visible text or an enabled control label. Returns wait_status ready or timeout and a fresh capture."]], required: ["page_id"])),
+            tool(name: "browser_probe_toolbar", description: "Hover over unnamed editor toolbar buttons to find a visible tooltip such as 图片. No clicks. Use only when a normal query cannot find a named tool.",
+                 schema: objectSchema(properties: ["page_id": string, "query": string], required: ["page_id", "query"]), readOnly: false),
             tool(name: "browser_click", description: "Click once. For an editor switch or draft, check the site and any draft ID. If switch_target is present, pass it unchanged to browser_open once. Opening just the URL duplicates the tab. Check the new page for editor_mode or saved content. For other links check observation.page_id. Never replay an uncertain click.",
                  schema: actionSchema(properties: node.merging(["draft_only": ["type": "boolean"]]) { current, _ in current }, required: nodeFields), readOnly: false),
             tool(name: "browser_fill", description: "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and select by unique label. For multiple=true replace all choices with one label per line. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.",
@@ -369,20 +373,18 @@ final class YTrayMCPRouter {
                                "items": objectSchema(properties: ["node_id": string, "text": ["type": "string", "maxLength": 8000]],
                                                      required: ["node_id", "text"])],
                  ], required: ["page_id", "capture_id", "fields"]), readOnly: false),
-            tool(name: "browser_type", description: "Prefer browser_fill for multiple fields. Replace or insert text. Append subsequent chunks at the end of long text. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For contenteditable use plain text with newlines. For a range slider pass an exact numeric text and check range_value.",
+            tool(name: "browser_type", description: "Outside new drafts prefer browser_fill for multiple fields. Replace or insert text. Append subsequent chunks at the end of long text. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For rich drafts use format=markdown. Preserve source line endings at chunk boundaries. Without a trailing newline, the caret may stay inside the last paragraph. Standalone whitespace appends are blocked in protected drafts. For a range slider pass an exact numeric text and check range_value.",
                  schema: actionSchema(properties: [
                     "page_id": string, "capture_id": string, "node_id": string, "text": ["type": "string", "maxLength": 8000],
-                    "format": ["type": "string", "enum": ["markdown"], "description": "Render Markdown as a formatted paste in a rich text body only. Omit images. Check detail=editor after dispatch."],
+                    "format": ["type": "string", "enum": ["markdown"], "description": "Render Markdown in a rich text body. Use mode=replace on a blank body, then mode=append for further text. Omit input_method. Markdown does not support mode=insert. Omit images and any separate title. Check the editor readback."],
                     "empty_only": ["type": "boolean"],
                     "mode": ["type": "string", "enum": ["replace", "insert", "append"]], "input_method": ["type": "string", "enum": ["native"]],
                  ], required: nodeFields + ["text"]), readOnly: false),
-            tool(name: "browser_list_instances", description: "List running YTray instances, pid for matching native windows and extension readiness.", schema: objectSchema()),
-            tool(name: "browser_list_pages", description: "List shared tabs only. First call with {}. Restored background tabs may be absent. Never guess an ID. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", schema: objectSchema(properties: instanceIDProperty.merging(["group_id": string]) { a, _ in a })),
-            tool(name: "browser_request_files", description: "Ask the user once in this conversation via MCP form elicitation. Do not ask separately or retry a denied request. Request a batch of up to 12 nonempty files, 8 MiB total. Use absolute paths on the YTray computer. Returns file IDs for this page for up to 10 minutes, until navigation or a new batch. Grants access only. Do not open an upload dialog to request access. Insert inline images one at a time at their intended positions.",
+            tool(name: "browser_request_files", description: "For new drafts require detail=editor with draft_state blank_body or body_present first. Each batch requires MCP form confirmation. Do not ask separately or retry a denied request. Request a batch of up to 12 nonempty files, 8 MiB total. Use absolute paths on the YTray computer. Returns file IDs for this page for up to 10 minutes, until navigation or a new batch. Grants access only. Do not open an upload dialog to request access. On confirmed expiry, recheck the page and request only outstanding files. Do not replay completed or uncertain deliveries.",
                  schema: objectSchema(properties: ["page_id": string, "capture_id": string,
                      "paths": ["type": "array", "items": string, "minItems": 1, "maxItems": 12]],
                      required: ["page_id", "capture_id", "paths"]), readOnly: false),
-            tool(name: "browser_set_files", description: "Deliver previously approved files. A site may upload immediately. input_state describes the control after dispatch (retained, cleared, detached or changed), not upload success. Verify the site before continuing. Never resend based on selected=false. On editor_changed or editor_selection, inspect once and stop edits. Never append placeholder characters, renew or resend to bypass the guard.",
+            tool(name: "browser_set_files", description: "Deliver previously approved files. Use mode=paste for a rich editor body, input only for an observed file input or its associated control, drop for a drop target. A site may upload immediately. input_state describes the control after dispatch (retained, cleared, detached or changed), not upload success. Verify the site before continuing. Never resend based on selected=false. On editor_changed or editor_selection, inspect once and stop edits. Never append placeholder characters, renew or resend to bypass the guard.",
                  schema: actionSchema(properties: [
                      "page_id": string, "capture_id": string, "node_id": string,
                      "file_ids": ["type": "array", "items": string, "minItems": 1, "maxItems": 12],
@@ -436,7 +438,8 @@ final class YTrayMCPRouter {
     private var instanceIDProperty: [String: [String: Any]] {
         ["instance_id": [
             "type": "string",
-            "description": "YTray instance UUID. May be omitted only when exactly one browser is running.",
+            "format": "uuid",
+            "description": "Copy the full instance UUID from browser_list_instances. A display number or badge is not an ID. Omit for the first browser_list_pages call.",
         ]]
     }
 

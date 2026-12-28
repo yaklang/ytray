@@ -15,6 +15,32 @@ final class BrowserUse {
     }
 
     final class Client {
+        private let persistent: Bool
+        private(set) var newDraft = false
+
+        init(persistent: Bool = true) { self.persistent = persistent }
+
+        func protectDraft(_ method: String, _ params: inout Object, supported: Bool) throws {
+            if method == "open" {
+                if let flag = params.removeValue(forKey: "new_draft") {
+                    guard let enable = flag as? Bool else { throw MCPToolError.invalidArguments("new_draft 必须为布尔值") }
+                    if enable {
+                        guard persistent else { throw MCPToolError.unavailable("请初始化并复用 MCP 会话") }
+                        newDraft = true
+                    }
+                }
+                return
+            }
+            guard newDraft else { return }
+            if method == "fill" { throw MCPToolError.invalidArguments("新建草稿请用 detail=editor 观察后逐项输入") }
+            guard ["click", "type", "set_files", "observe", "request_files"].contains(method) else { return }
+            guard supported || method == "observe" else { throw MCPToolError.unavailable("请更新插件后再新建草稿") }
+            if method == "click" { params["draft_only"] = true }
+            if method == "type" || method == "set_files" || (method == "observe" && params["detail"] as? String == "editor") {
+                params["draft_scope"] = editorScope
+            }
+        }
+
         fileprivate let editorScope = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         fileprivate var waits: [AnyHashable: () -> Void] = [:]
         func cancelWait(_ id: AnyHashable) { waits[id]?() }
@@ -98,11 +124,13 @@ final class BrowserUse {
         let extensionVersion: String
         let supportsFiles: Bool
         let supportsAppend: Bool
+        let supportsNewDraft: Bool
         let supportsMarkdownPaste: Bool
         let supportsFill: Bool
         let supportsTargetedObservation: Bool
         var document = 0
         var capture: String?
+        var draftFilesScope: String?
         var captureFrame = 0
         var touched = false
         var stopped = false
@@ -127,6 +155,7 @@ final class BrowserUse {
             self.supportsFiles = hello["file_transfer"] as? Bool == true
             self.supportsTargetedObservation = hello["targeted_observation"] as? Bool == true
             self.supportsFill = hello["form_fill"] as? Bool == true
+            self.supportsNewDraft = hello["new_draft"] as? Bool == true && hello["action_evidence"] as? Bool == true
             self.supportsMarkdownPaste = hello["markdown_paste"] as? Bool == true
             self.supportsAppend = hello["append_input"] as? Bool == true
             self.title = String((hello["title"] as? String ?? "").prefix(160))
@@ -550,7 +579,7 @@ final class BrowserUse {
         return ["files": files, "status": "prepared", "page_id": page.id]
     }
 
-    func call(_ name: String, arguments: Object, client: Client = Client(), request: AnyHashable? = nil, confirmFiles: FileConfirmation = { _, _ in false }) async throws -> Object {
+    func call(_ name: String, arguments: Object, client: Client = Client(persistent: false), request: AnyHashable? = nil, confirmFiles: FileConfirmation = { _, _ in false }) async throws -> Object {
         if let value = arguments["wait_for"] {
             guard let text = value as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   text.utf16.count <= 160, arguments["observe_after"] as? Bool != false else {
@@ -573,7 +602,8 @@ final class BrowserUse {
                 }
             }
             let since = input.removeValue(forKey: "since_capture") as? String
-            let detail = input.removeValue(forKey: "detail") as? String ?? (since == nil ? "full" : "changes")
+            let fallback = client.newDraft && input["query"] == nil ? "editor" : "full"
+            let detail = input.removeValue(forKey: "detail") as? String ?? (since == nil ? fallback : "changes")
             guard ["full", "summary", "interactive", "editor", "changes", "delta"].contains(detail) else {
                 throw MCPToolError.invalidArguments("请使用有效的 detail")
             }
@@ -602,7 +632,10 @@ final class BrowserUse {
               result["status"] as? String != "unverified",
               let id = result["page_id"] as? String, let source = peers[id] else { return result }
         if result["switch_to"] != nil && result["new_tab"] as? String == "observed" { return result }
-        if result["switch_to"] != nil || input["switch_action_id"] != nil { read["detail"] = "editor" }
+        if result["switch_to"] != nil || input["switch_action_id"] != nil ||
+            (client.newDraft && (name == "browser_type" || name == "browser_set_files")) {
+            read["detail"] = "editor"
+        }
         var page = source
         if let target = result["opened_page_id"] as? String {
             guard let opened = peers[target], target != id, opened.instance == source.instance,
@@ -643,7 +676,7 @@ final class BrowserUse {
     private func perform(_ name: String, arguments: Object, client: Client, confirmFiles: FileConfirmation, request: AnyHashable? = nil) async throws -> Object {
         let method = String(name.dropFirst("browser_".count))
         let instance = arguments["instance_id"] as? String
-        if let instance, UUID(uuidString: instance) == nil { throw MCPToolError.invalidArguments("无效的 instance_id") }
+        if let instance, UUID(uuidString: instance) == nil { throw MCPToolError.invalidArguments("请从 browser_list_instances 复制完整 UUID，首次 browser_list_pages 请传 {}") }
         let matching = peers.values.filter { instance == nil || $0.instance == UUID(uuidString: instance ?? "") }
         switch method {
         case "list_pages":
@@ -674,6 +707,7 @@ final class BrowserUse {
                 }
             }
             var params = arguments
+            try client.protectDraft(method, &params, supported: true)
             params.removeValue(forKey: "automatic_groups")
             let task = params.removeValue(forKey: "task_id") as? String ?? ""
             if arguments["task_id"] != nil && (task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || task.count > 96) {
@@ -738,6 +772,7 @@ final class BrowserUse {
             page.touched = true
             remember(Receipt(id: action, page: page, method: method, started: started))
             var result = page.summary
+            if client.newDraft { result["new_draft"] = true }
             result["url"] = page.url
             result["action_id"] = action
             return result
@@ -762,6 +797,7 @@ final class BrowserUse {
             return pause(page, reason: arguments["reason"] as? String ?? "manual")
         }
         guard page.pending == nil else { throw MCPToolError.unavailable("页面正在操作") }
+        try client.protectDraft(method, &params, supported: page.supportsNewDraft)
         if method == "type", let format = arguments["format"] {
             guard format as? String == "markdown", arguments["input_method"] == nil, arguments["mode"] as? String != "insert" else {
                 throw MCPToolError.invalidArguments("格式粘贴只支持空白正文和追加")
@@ -784,6 +820,9 @@ final class BrowserUse {
             }
         }
         if method == "request_files" {
+            if client.newDraft && page.draftFilesScope != client.editorScope {
+                throw MCPToolError.invalidArguments("未申请文件。用 detail=editor 核对标题、正文及可编辑框架，确认 blank_body 或 body_present 后再申请。")
+            }
             let result = try await shareFiles(page, arguments: arguments, confirmFiles: confirmFiles)
             page.fileOwner = client
             page.approvedFileIDs = Set((result["files"] as? [Object] ?? []).compactMap { $0["file_id"] as? String })
@@ -856,6 +895,8 @@ final class BrowserUse {
             guard document == page.document, (result["capture_id"] as? String) == (params["capture_id"] as? String)
                 else { throw MCPToolError.unavailable("页面已变化，请重新观察") }
             page.capture = result["capture_id"] as? String
+            page.draftFilesScope = ["blank_body", "body_present"].contains(result["draft_state"] as? String ?? "")
+                ? params["draft_scope"] as? String : nil
             page.captureFrame = result["frame_id"] as? Int ?? 0
         }
         result["page_id"] = pageID

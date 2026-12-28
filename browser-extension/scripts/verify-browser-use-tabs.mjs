@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
-import { verifyBrowserFiles } from './verify-browser-files.mjs';
+import { verifyBrowserFiles, verifyDraftPaste } from './verify-browser-files.mjs';
 import { verifyLiveTargets } from './verify-live-targets.mjs';
 import { startBrowserUseFixture } from './browser-use-fixture.mjs';
 import { resolveChromiumPath } from './resolve-chromium.mjs';
@@ -600,6 +600,21 @@ try {
   const sourceEditor = await call(followed.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
   assert.equal(sourceEditor.editor_mode, 'markdown')
   assert.equal(sourceEditor.editors[0].kind, 'source')
+  // A source editor can mirror its single visible break into a hidden
+  // line feed and leave an empty block to carry the caret.
+  for (const [html, blank] of [
+    ['<br>', true],
+    ['<div><span><br><span hidden>\n</span></span></div><div></div>', true],
+    ['<div><span><br><span style="display:none">\n</span></span></div><div></div>', true],
+    ['<div><br><span hidden>existing text</span></div><div></div>', false],
+    ['<div><br></div><div>second line</div>', false],
+    ['<div><span><br><span hidden>\n</span></span></div><div><img></div>', false],
+  ]) {
+    await modeTab.locator('pre[contenteditable]').evaluate((el, value) => { el.innerHTML = value }, html)
+    const snapshot = await call(followed.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
+    const field = snapshot.editors[0]
+    assert.equal(field.empty && field.value_matches_view && field.images === 0, blank, html)
+  }
   await call('instance', 'open', switched.switch_target, 'target_unavailable')
   assert.equal(context.pages().length, count)
   await modeTab.close()
@@ -643,6 +658,31 @@ try {
   assert.equal((await hello(reopened.page_id)).group_id, group_id)
   await call('instance', 'open', editResult.switch_target, 'target_unavailable')
   assert.equal(context.pages().length, openCount)
+  // A script-only drafts link needs a trusted click. The return ticket
+  // identifies the exact new tab without disclosing its query string.
+  await listTab.bringToFront()
+  await listTab.evaluate(() => {
+    document.body.innerHTML = '<a style="cursor:pointer">More drafts</a>'
+    document.querySelector('a').onclick = event => {
+      if (event.isTrusted) window.open('/records?view=all')
+    }
+  })
+  const clickLibrary = async error => {
+    const view = await call(library.page_id, 'observe', { capture_id: randomUUID(), query: 'More drafts' })
+    return call(library.page_id, 'click', {
+      capture_id: view.capture_id, node_id: view.nodes[0].node_id, draft_only: true,
+      editor_scope: editAction, action_id: randomUUID().replaceAll('-', '')
+    }, error)
+  }
+  const libraryResult = await clickLibrary()
+  assert.equal(libraryResult.switch_target?.url, author + '/')
+  assert.equal(libraryResult.draft_editor_url, undefined)
+  const newList = await call('instance', 'open', libraryResult.switch_target)
+  assert.equal((await hello(newList.page_id)).group_id, group_id)
+  await listTab.bringToFront()
+  await listTab.evaluate(() => { document.querySelector('a').onclick = () => {} })
+  assert.equal((await clickLibrary()).new_tab, 'unconfirmed')
+  await clickLibrary('draft_check_required')
   for (const tab of context.pages().filter(tab => tab.url().startsWith(author + '/'))) await tab.close()
   // A restored editor has no group. Only the client that actually observed
   // that editor can use it as evidence for a draft-list popup.
@@ -972,7 +1012,7 @@ try {
   assert.equal(newUrl.status, 'verified');
   assert.equal(newUrl.url_changed, true);
 
-  await verifyBrowserFiles({ origin, context, call, hello, observe, nodeAction, group_id });
+  const draftPage = await verifyBrowserFiles({ origin, context, call, hello, observe, nodeAction, group_id });
   const embeddedUrl = origin + '/embedded';
   const embedded = await call('instance', 'open', { url: embeddedUrl, group_id });
   const embeddedPage = context.pages().find((entry) => entry.url() === embeddedUrl);
@@ -1115,6 +1155,7 @@ try {
   assert.equal(await active(), foregroundId);
   assert.equal(await foreground.evaluate(() => document.activeElement?.id), 'marker');
   assert.deepEqual(await worker.evaluate(() => globalThis.browserUseFixture.focusChanges), []);
+  await verifyDraftPaste(call, draftPage);
   await target.bringToFront();
   await target.locator('#apply').evaluate((button) => {
     const filled = document.createElement('div');

@@ -394,7 +394,7 @@ namespace YTray.Core.BrowserUse
                         ["protocolVersion"] = negotiated,
                         ["capabilities"] = new JObject { ["tools"] = new JObject() },
                         ["serverInfo"] = new JObject { ["name"] = "ytray-browser", ["title"] = "YTray 浏览器", ["version"] = YTrayBuildInfo.Version },
-                        ["instructions"] = "Use browser_open for web tasks, in the background. New tabs group by MCP session. Omit group fields unless the user requests a specific group. Specify task_id only to separate concurrent tasks. Reuse the returned instance and page. Actions include a fresh observation by default. Use its capture_id, nodes and text to continue or verify without redundant reads. If truncated, read only what is missing. Re-observe after navigation, errors or user handoff. Never repeat an uncertain write. Page changes do not prove persistence. Verify saves by reading back the stored record. For local files observe the target, request one authorized batch via browser_request_files, wait for its in-chat approval, then use browser_set_files in the same session. Do not approve, ask separately, or retry a denial. Never switch profiles or activate windows without permission. When a new result page already shows the saved record, check it directly. Use browser_verify_action for unresolved outcomes. Use browser_request_handoff and browser_wait_handoff for manual steps.",
+                        ["instructions"] = "For an existing browser start with browser_list_pages {}. For new drafts open a fresh editor with new_draft=true. Check detail=editor before typing. After changes, use the returned observation.editors and draft_state when present. Read again for pending uploads, incomplete evidence or changes. Only start with a blank body and title. Use browser_type separately, format=markdown for rich bodies, plain Markdown for source. Stop writes on conflicts. For visible new tabs set background=false and verify observation.visibility. New tabs group by MCP session. Omit group fields unless the user requests a specific group. Specify task_id only to separate concurrent tasks. Reuse the returned instance and page. Actions include a fresh observation by default. Use its capture_id, nodes and text to continue or verify without redundant reads. If truncated, read only what is missing. Re-observe after navigation, errors or user handoff. Never repeat an uncertain write. Page changes do not prove persistence. Verify saves by reading back the stored record. For local files observe the target, request one authorized batch via browser_request_files, wait for its in-chat approval, then use browser_set_files in the same session. Do not approve, ask separately, or retry a denial. Never switch profiles or activate windows without permission. When a new result page already shows the saved record, check it directly. Use browser_verify_action for unresolved outcomes. Use browser_request_handoff and browser_wait_handoff for manual steps.",
                     };
                     result["instructions"] = (string?)result["instructions"] + " " + BrowserUseTools.HandoffInstructions;
                     newSession = _elicitation.OpenSession(parameters["capabilities"] as JObject ?? new JObject(), negotiated);
@@ -562,7 +562,7 @@ namespace YTray.Core.BrowserUse
                         ["pages"] = pages,
                         ["hint"] = pages.Count == 0
                             ? group != null ? "Group unavailable. List shared pages before continuing. Do not replay writes."
-                            : "Check browser_list_instances once. If extension_ready=false, stop and restore the original session in YTray. Do not switch profiles. If connected, open an HTTP(S) tab. For an unmanaged browser, use Share this page."
+                            : "Check browser_list_instances once. If extension_ready=false, wait for instance synchronization to finish before considering a restore in YTray. Do not switch profiles. If connected, open an HTTP(S) tab. For an unmanaged browser, use Share this page."
                             : group == null ? "Only shared tabs are listed. Restored background tabs may be absent. For a missing site, use browser_open with a confirmed URL in the same instance." : null,
                     });
                 }
@@ -571,6 +571,13 @@ namespace YTray.Core.BrowserUse
                     var store = _store ?? throw new BrowserUseException("instance_management_unavailable", "This MCP server is not attached to YTray instance management.");
                     if (method == "open")
                     {
+                        if ((bool?)arguments["new_draft"] == true)
+                        {
+                            if (client.Expires == default)
+                                throw new BrowserUseException("session_required", "Initialize and reuse an MCP session for new_draft.");
+                            client.NewDraft = true;
+                        }
+                        arguments.Remove("new_draft");
                         var startedAt = Stopwatch.GetTimestamp();
                         var opened = await client.OpenAsync(arguments, async input =>
                         {
@@ -594,6 +601,7 @@ namespace YTray.Core.BrowserUse
                         var openedPage = FindPage((string)opened["page_id"]!);
                         var action = _workflow.Start(openedPage, method, startedAt);
                         _workflow.Complete(action, opened, null);
+                        if (client.NewDraft) opened["new_draft"] = true;
                         opened["action_id"] = action.Id;
                         return await FinishPageActionAsync(openedPage, opened, TakeObservation(arguments), null, cancellation).ConfigureAwait(false);
                     }
@@ -634,6 +642,7 @@ namespace YTray.Core.BrowserUse
                     handoff["handoff_id"] = handoff["id"]!.DeepClone();
                     return BrowserUseTools.HandoffResult(handoff);
                 }
+                client.ProtectDraft(method, arguments, session.SupportsNewDraft);
                 if (method == "observe" && arguments["query"] != null && !session.SupportsTargetedObservation)
                     throw new BrowserUseException("extension_update_required", "Update the extension or observe without query.");
                 if (method == "observe" && (int?)arguments["frame_id"] > 0 && !session.SupportsFrameCapture)
@@ -729,7 +738,7 @@ namespace YTray.Core.BrowserUse
         {
             var paths = args["paths"]!.Values<string>().Select(path => path!).ToArray();
             var capture = (string)args["capture_id"]!;
-            using (_workflow.Enter(page.WorkflowScope)) page.RequireCapture(capture);
+            using (_workflow.Enter(page.WorkflowScope)) page.RequireCapture(capture, client);
             if (!_fileApproval.Wait(0))
                 throw new BrowserUseException("file_approval_unavailable", "Another file request is pending.");
             try
@@ -741,7 +750,7 @@ namespace YTray.Core.BrowserUse
                         : await OnDispatcherAsync(() => _store.SystemControl.ConfirmFileAccessAsync(() => askFiles(page, paths)), cancellation).Unwrap().ConfigureAwait(false);
                     if (approved)
                     {
-                        using (_workflow.Enter(page.WorkflowScope)) page.RequireCapture(capture);
+                        using (_workflow.Enter(page.WorkflowScope)) page.RequireCapture(capture, client);
                     }
                     return approved;
                 }, async chunk =>
@@ -775,13 +784,21 @@ namespace YTray.Core.BrowserUse
             ? page
             : throw new BrowserUseException("page_not_shared", "The page is not shared. List the currently shared pages.");
 
-        private static JObject? TakeObservation(JObject args)
+        internal static JObject? TakeObservation(JObject args)
         {
             var observe = (bool?)args["observe_after"] != false || args["wait_for"] != null;
             args.Remove("observe_after");
             if (!observe) return null;
             var request = new JObject();
             if (args["switch_action_id"] != null) request["detail"] = "editor";
+            // Only a protected write carries the server-owned draft scope.
+            // Capture the same editor and frame as an explicit read would.
+            if ((string?)args["draft_scope"] is string scope)
+            {
+                request["detail"] = "editor";
+                request["draft_scope"] = scope;
+                request["editor_scope"] = scope;
+            }
             if (args["wait_for"] != null) request["wait_for"] = args["wait_for"]!.DeepClone();
             args.Remove("wait_for");
             return request;
@@ -1229,6 +1246,12 @@ namespace YTray.Core.BrowserUse
                 await Task.Delay(150, cancellation).ConfigureAwait(false);
             }
             while (wait.Elapsed < timeout);
+            var port = await OnDispatcherAsync(() => store.RunningInstances
+                .FirstOrDefault(item => item.Id == id && !item.IsStopping)?.DebugPort ?? 0, cancellation).ConfigureAwait(false);
+            var synchronizing = await ScreenshotService.HasBrowserUseBootstrapAsync(port, id).ConfigureAwait(false);
+            if (_instances.TryGetValue(id, out var connected) && connected.IsConnected) return connected;
+            if (synchronizing)
+                throw new BrowserUseException("extension_connecting", "插件启动页仍在同步实例身份。保留当前会话，等待同步结束后用 browser_list_instances 核实 extension_ready，未就绪时不要重开或切换实例。", id);
             throw new BrowserUseException("extension_not_ready", "浏览器插件未接入。停止本次操作，请在 YTray 关闭并恢复原会话。恢复时已加载插件，此后在 Chrome 手动重新加载会断开连接。不要更换实例或改用电脑控制。", id);
         }
 

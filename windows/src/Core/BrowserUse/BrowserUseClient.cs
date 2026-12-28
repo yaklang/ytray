@@ -14,6 +14,22 @@ namespace YTray.Core.BrowserUse
     {
         internal DateTimeOffset Expires;
         internal bool CanAsk;
+        internal volatile bool NewDraft;
+
+        internal void ProtectDraft(string method, JObject input, bool supported)
+        {
+            if (!NewDraft) return;
+            if (method == "fill")
+                throw new BrowserUseException("draft_check_required", "Use browser_observe detail=editor and browser_type for each field.");
+            if (method is not ("click" or "type" or "set_files" or "observe" or "request_files")) return;
+            if (!supported && method != "observe")
+                throw new BrowserUseException("extension_update_required", "Update the extension before preparing a new draft.");
+            if (method == "observe" && input["query"] == null && input["detail"] == null) input["detail"] = "editor";
+            if (method == "click") input["draft_only"] = true;
+            if (method is "type" or "set_files" || (method == "observe" && (string?)input["detail"] == "editor"))
+                input["draft_scope"] = EditorScope;
+        }
+
         // Opaque correlation only. Never forward an MCP session ID to the extension.
         internal readonly string EditorScope = Guid.NewGuid().ToString("N");
         internal readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<bool>> Waits = new();

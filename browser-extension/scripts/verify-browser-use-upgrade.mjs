@@ -59,6 +59,40 @@ try {
       await page.goto(url)
     }
     assert.equal((await probe(page)).data?.version, version)
+    // A restored window can have only the launcher's empty staging tab in
+    // its history. The bootstrap must still bind, then close only its own tab.
+    const bootstrap = origin + '/ytray-bootstrap.html?manager=ytray&instanceId=test-restore&badge=A&restore=1&target='
+    const startup = await restored.newPage()
+    await startup.goto(bootstrap + encodeURIComponent('about:config'))
+    await startup.getByText('浏览器实例目标地址无效').waitFor({ timeout: 3000 })
+    // Subscribe before navigation. Cold worker startup and the instance
+    // binding can take several seconds on a busy machine.
+    await Promise.all([
+      startup.waitForEvent('close', { timeout: 10_000 }),
+      startup.goto(bootstrap + encodeURIComponent('about:blank')),
+    ])
+    assert.equal(await page.evaluate(async () => {
+      const key = 'session.ytray-launch-bound.v1'
+      return (await chrome.storage.session.get(key))[key]
+    }), true)
+    assert.equal(page.url(), url)
+    // Chrome can put the startup tab in a window of its own. A previous
+    // normal window already contains the target, including a user group.
+    const grouped = await page.evaluate(async () => {
+      const tab = await chrome.tabs.getCurrent()
+      const groupId = await chrome.tabs.group({ tabIds: [tab.id] })
+      await chrome.tabGroups.update(groupId, { title: 'User workspace' })
+      return groupId
+    })
+    const extra = restored.waitForEvent('page')
+    await page.evaluate(url => chrome.windows.create({ url }), url)
+    const isolated = await extra
+    await Promise.all([
+      isolated.waitForEvent('close', { timeout: 10_000 }),
+      isolated.goto(bootstrap + encodeURIComponent('chrome://newtab/')),
+    ])
+    assert.equal(await page.evaluate(async () => (await chrome.tabs.getCurrent()).groupId), grouped)
+    assert.equal(page.url(), url)
     console.log(JSON.stringify({ version, reloaded: first.data?.version !== version }))
   } finally {
     await restored.close()

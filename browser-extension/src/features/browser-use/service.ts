@@ -4,6 +4,7 @@ import { getState } from '@/platform/storage/state';
 import { ExtensionError, errorCode } from '@/shared/errors';
 import { assertBrowserAccessPolicy, getEnterprisePolicy } from '@/platform/policy/managed';
 import { editorMode, switchDestination, switchOrigin, type EditorMode } from './editor-mode'
+import { NewDraft } from './new-draft'
 import { richTextFromMarkdown } from './rich-text'
 import { findSiteGroup, siteKey, groupBrowserUseTab, includeSiteHome, matchesSiteGroup, resolveBrowserUseGroup, type BrowserUseGroup } from './tab-groups';
 import { isWorkflowReference, pickWorkflowElement, readWorkflowPage } from './workflow';
@@ -30,6 +31,8 @@ interface ManagedBrowser {
 }
 
 type PageDocument = SharedDocument;
+const drafts = new WeakMap<PageDocument, NewDraft>()
+const unresolvedLinks = new WeakMap<PageDocument, { scope: string; node: string }>()
 
 interface SharedPage {
   tabId: number;
@@ -289,6 +292,7 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?
           file_transfer: Boolean(managed),
           append_input: true,
           markdown_paste: true,
+          new_draft: true,
           form_fill: Boolean(managed),
           host_port: __YTRAY_BROWSER_PORT__,
           instance_id: identity && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identity.instanceId)
@@ -649,6 +653,13 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
       await capturedDocument(page, document, params.capture_id as string);
     };
     requireCurrentPage(page, document);
+    const scope = isWorkflowReference(params.draft_scope) ? params.draft_scope : undefined
+    let draft = scope ? drafts.get(document) : undefined
+    if (scope && draft?.scope !== scope) {
+      if (method !== 'observe') throw new ExtensionError('draft_check_required', '请先用 detail=editor 检查新稿的标题和正文。')
+      draft = new NewDraft(scope)
+      drafts.set(document, draft)
+    }
     const verify = method === 'check_verification';
     const guarded = page.verificationHandoff && (verify || mutation || method === 'observe' || method === 'observe_selection');
     const verification = guarded && await hasSliderVerification(document);
@@ -665,7 +676,7 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
         evidenceId = actionId;
         await startActionEvidence(page, document, target, actionId, true);
         await capturedDocument(page, document, params.capture_id);
-        const { dispatchedAt, ...delivery } = await setSharedFiles(document, target, params.capture_id, params.node_id, params.file_ids, params.mode ?? 'input');
+        const { dispatchedAt, ...delivery } = await setSharedFiles(document, target, params.capture_id, params.node_id, params.file_ids, params.mode ?? 'input', draft);
         if (dispatchedAt !== undefined) markActionDispatched(actionId, dispatchedAt);
         result = delivery;
       }
@@ -819,6 +830,9 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
           !!frames?.some(frame => 'editable_body' in frame && frame.editable_body))
         result = {
           ...observation,
+          ...(draft && params.query === undefined
+            ? { draft_state: draft.observe(capture.id, target.target.documentId, observation.editors ?? [], frameId === 0) } : {}),
+          ...(draft && (params.query === undefined || draft.readOnlyHint) ? draft.feedback(frameId === 0, capture.fillable) : {}),
           ...(mode ? { editor_mode: mode } : {}),
           ...(params.document_scope === true ? { document_scope: target.target.documentId } : {}),
           ...(page.frameCapture ? { frame_id: frameId } : {}),
@@ -911,14 +925,27 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
       const receiptId = evidenceId;
       const beforeClick = receiptId && method === 'click'
         ? () => startActionEvidence(page, document, target, receiptId, true) : undefined;
+      const linkScope = method === 'click' && params.draft_only === true && isWorkflowReference(params.editor_scope)
+        ? params.editor_scope : undefined
+      const locked = linkScope && drafts.get(document)
+      if (locked && locked.scope === linkScope && locked.readOnlyHint && page.capture?.fillable.has(params.node_id)) {
+        throw new ExtensionError('draft_check_required', locked.readOnlyHint)
+      }
+      const pending = unresolvedLinks.get(document)
+      if (linkScope && pending?.scope === linkScope && pending.node === params.node_id) {
+        throw new ExtensionError('draft_check_required', '上次点击已发出但未确认新标签。请只读核对已共享的页面，不要再次点击。')
+      }
       const switchTo = method === 'click' && receiptId && params.draft_only === true
         ? page.capture?.switches.get(params.node_id) : undefined
       if (switchTo) page.switchTarget = undefined
+      const confirmType = method === 'type' ? draft?.type(params) : undefined
+      const markdownHtml = method === 'type' && params.format === 'markdown' ? richTextFromMarkdown(params.text as string) : undefined
       const { backgroundUrl, dispatchedAt, ...action } = await actOnSharedPage(target.target, target, {
         captureId: params.capture_id,
         nodeId: params.node_id,
         operation: method === 'type' ? 'setValue' : method,
-        draftOnly: method === 'click' && params.draft_only === true,
+        draftOnly: method === 'click' ? params.draft_only === true : !!confirmType,
+        activeDraft: !!locked && locked.scope === linkScope && locked.hasInput,
         editorSwitch: !!switchTo,
         emptyOnly: method === 'type' && params.empty_only === true,
         value: method === 'type' ? params.text as string : undefined,
@@ -926,14 +953,14 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
           inputOptions: {
             native: params.input_method === 'native',
             fileBatch: currentFileBatch(document),
-            ...(params.format === 'markdown' ? { markdownHtml: richTextFromMarkdown(params.text as string) } : {}),
+            markdownHtml,
             mode: params.mode === 'append' ? 'append' as const : params.mode === 'insert' ? 'insert' as const : 'replace' as const,
           },
         } : {}),
       }, observing, target.target.frameId === 0 ? actionId : undefined, {
         beforeClick, recheck,
-        switchTarget: method === 'click' && params.draft_only && receiptId ? (tabId, initial) =>
-          rememberSwitch(page, document, receiptId, tabId, initial, !switchTo).catch(() => undefined) : undefined,
+        switchTarget: method === 'click' && params.draft_only && receiptId ? (tabId, initial, exact) =>
+          rememberSwitch(page, document, receiptId, tabId, initial, exact).catch(() => undefined) : undefined,
         draftEditors: method === 'click' && params.draft_only && page.managed && page.group
           ? [...sharedPages.values()].flatMap(other => {
             if (!other.connected || other.navigating || other.managed !== page.managed || !other.editorRoute) return []
@@ -945,6 +972,10 @@ async function answerRequest(page: SharedPage, port: PagePort, id: string, metho
           })
           : []
       })
+      if (linkScope && 'new_tab' in action && !action.switch_target) {
+        unresolvedLinks.set(document, { scope: linkScope, node: params.node_id })
+      }
+      confirmType?.(markdownHtml)
       if (receiptId && dispatchedAt !== undefined) markActionDispatched(receiptId, dispatchedAt);
       result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl, actionId) }
         : switchTo ? { ...action, switch_to: switchTo } : action

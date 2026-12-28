@@ -245,8 +245,9 @@ namespace YTray.Core
                 .Where(plugin => plugin.Enabled && plugin.Name == ExtensionInstaller.ExtensionName)
                 .Select(ExtensionInstaller.ChromiumExtensionId)
                 .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
-            if (mode != LaunchMode.Isolated && managedInstanceId.HasValue
-                && "chrome-extension://" + managedExtensionId + "/" == BrowserUse.BrowserUseNativeHost.AllowedOrigin)
+            var managedBootstrap = mode != LaunchMode.Isolated && managedInstanceId.HasValue
+                && "chrome-extension://" + managedExtensionId + "/" == BrowserUse.BrowserUseNativeHost.AllowedOrigin;
+            if (managedBootstrap)
             {
                 // Chromium's legacy screenshot path can stall waiting for a hidden tab.
                 AddChromiumFeature(arguments, "--enable-features=", "CDPScreenshotNewSurface");
@@ -254,7 +255,11 @@ namespace YTray.Core
             if (deferExtensionStartup)
             {
                 if (restoreLastSession) arguments.Add("--restore-last-session");
-                arguments.Add("about:blank");
+                // The managed bootstrap gets its own disposable tab after
+                // restore. A positional URL would add a persistent tab on
+                // every launch. Other deferred paths still need a blank tab.
+                if (!restoreLastSession || !managedBootstrap || string.IsNullOrWhiteSpace(instanceBadge))
+                    arguments.Add("about:blank");
                 return arguments;
             }
             var managedExtensionLoaded = mode != LaunchMode.Isolated && managedInstanceId.HasValue

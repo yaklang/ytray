@@ -18,6 +18,20 @@ namespace YTray.Tests
             new JObject { ["id"] = ID, ["path"] = PluginPath, ["enabled"] = enabled }) };
 
         [TestMethod]
+        public void OnlyTheManagedStartupTabCountsAsPendingForItsInstance()
+        {
+            var id = Guid.NewGuid();
+            const string extension = "mcnaombmlombekhbonfndagbcfhmoail";
+            var url = BrowserLauncher.ManagedBrowserBootstrapURL(extension, id, "A", "https://example.test", true);
+            Assert.IsTrue(ScreenshotService.IsBrowserUseBootstrap(url, id));
+            Assert.IsFalse(ScreenshotService.IsBrowserUseBootstrap(url, Guid.NewGuid()));
+            Assert.IsFalse(ScreenshotService.IsBrowserUseBootstrap(url.Replace(extension, ID), id));
+            Assert.IsFalse(ScreenshotService.IsBrowserUseBootstrap(url + "&connectionOnly=1", id));
+            Assert.IsFalse(ScreenshotService.IsBrowserUseBootstrap("https://example.test/?" + url, id));
+            Assert.IsFalse(ScreenshotService.IsBrowserUseBootstrap(null, id));
+        }
+
+        [TestMethod]
         public void OnlyAnExplicitDeveloperSwitchAllowsAutomaticReload()
         {
             var profile = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));

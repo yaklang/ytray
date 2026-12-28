@@ -212,6 +212,15 @@ async function collectDocumentContext(input: {
   // (media, hidden or unrecognized nested nodes) on the regular path.
   const sourceLines = (editor: HTMLElement) => {
     if (editor.localName !== 'pre') return
+    // Some highlighters pair a single visible break with a hidden LF.
+    // Read it once. Never discard other text, additional lines or media.
+    if (editor.textContent === '\n' && editor.innerText === '\n'
+      && editor.querySelectorAll('br').length === 1
+      && !editor.querySelector(':not(div,span,br),[contenteditable="false"]')
+      && Array.from(editor.querySelectorAll('span')).some(span =>
+        span.textContent === '\n' && !span.childElementCount && getComputedStyle(span).display === 'none')) {
+      return '\n'
+    }
     // A highlighted source may encode line endings in text nodes and end
     // with a separate caret BR. Only trust explicit, visible line endings.
     if (editor.lastChild instanceof HTMLBRElement && editor.firstChild instanceof HTMLDivElement) {
@@ -524,7 +533,8 @@ async function collectDocumentContext(input: {
       // Inline links and other controls inherit editability, but only the
       // editing host owns the document and can receive a whole-body write.
       ...(input.shared && element instanceof HTMLElement && element.isContentEditable
-        && (!element.parentElement?.isContentEditable || element === document.body) ? { editable: true } : {}),
+        && (!element.parentElement?.isContentEditable || element === document.body)
+        && !element.matches('[data-cke-widget-wrapper="1"] [data-cke-widget-editable]') ? { editable: true } : {}),
       ...(input.shared && element instanceof HTMLSelectElement && visible ? {
         ...(element.multiple ? { multiple: true } : {}),
         options: Array.from(element.options).filter((option) => !option.closest('[hidden]')).slice(0, 16).map((option) => ({
@@ -1113,6 +1123,9 @@ async function collectDocumentContext(input: {
     return { changed, stop };
   };
   const hasEditorSelection = (editor?: HTMLElement) => {
+    // A collapsed DOM range can still replace a widget while the editor
+    // retains its temporary selection proxy.
+    if (editor === document.body && editor.lastElementChild?.matches('div[data-cke-hidden-sel="1"][data-cke-temp="1"]')) return true
     const selection = window.getSelection()
     return !!editor && !!selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(editor)
   }
@@ -1168,7 +1181,7 @@ async function collectDocumentContext(input: {
     // Keep editor readback separate from truncated page text. Only return
     // visible text and media positions, never HTML, image URLs or DOM IDs.
     let remaining = 16_000;
-    const editors: { node_id: string; kind: string; text: string; empty: boolean; default_title?: boolean; changed_since_input?: boolean; selection_active?: boolean; value_matches_view?: boolean; formatting?: Record<string, number>; images: number; truncated: boolean }[] = [];
+    const editors: { node_id: string; kind: string; text: string; empty: boolean; default_title?: boolean; changed_since_input?: boolean; selection_active?: boolean; value_matches_view?: boolean; formatting?: Record<string, number>; heading_levels?: string; images_sharing_text_block?: number[]; images: number; truncated: boolean }[] = [];
     const editorFrames: string[] = []
     if (input.editor) {
       // Report eligibility separately from frame grants. Never read the
@@ -1198,6 +1211,7 @@ async function collectDocumentContext(input: {
         let text = '';
         let images = 0;
         const formatting: Record<string, number> = {}
+        let headings = ''
         let truncated = false;
         const add = (value: string) => {
           if (value.length > remaining) truncated = true;
@@ -1205,46 +1219,57 @@ async function collectDocumentContext(input: {
           text += part;
           remaining -= part.length;
         };
-        const visit = (item: Node, depth: number, mediaOnly = false) => {
+        // Keep block identities until traversal finishes. Text can follow a
+        // photo, and user content can itself contain a literal image marker.
+        const imageBlocks: { hasText: boolean }[] = []
+        const visit = (item: Node, depth: number, parentBlock: { hasText: boolean }, mediaOnly = false) => {
           if (truncated || depth > 64) { truncated = true; return; }
           if (item.nodeType === Node.TEXT_NODE) {
-            if (!mediaOnly) add(item.nodeValue || '')
+            if (!mediaOnly) {
+              const value = item.nodeValue || ''
+              add(value)
+              if (!truncated && value.trim()) parentBlock.hasText = true
+            }
             return
           }
-          if (isBodyHint(item)) return
+          if (isBodyHint(item) || (item instanceof HTMLDivElement && item.matches('[data-cke-hidden-sel="1"][data-cke-temp="1"]'))) return
           if (!(item instanceof HTMLElement) || item.matches('script,style,noscript,button,input,textarea,[hidden],[aria-hidden="true"]')) return;
           const style = getComputedStyle(item);
           if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0') return;
+          const block = /^(block|list-item|table-row|flex|grid)$/.test(style.display)
+          const currentBlock = block ? { hasText: false } : parentBlock
           if (item.localName === 'br') {
             if (!mediaOnly) add('\n')
             return
           }
           if (item instanceof HTMLImageElement) {
             if (item.matches('.cke_widget_drag_handler,.ProseMirror-separator[alt=""]:not([src]):not([srcset])')) return
+            if (images < 128) imageBlocks.push(currentBlock)
             add('[图片' + (++images) + ']')
             return
           }
           // A non-editable widget can contain multiple photos alongside
           // hidden previews, drag handles and buttons. Visit visible media only.
           if (mediaOnly || (item.contentEditable === 'false' && item.querySelector('img'))) {
-            for (let child = item.firstChild; child && !truncated; child = child.nextSibling) visit(child, depth + 1, true)
+            for (let child = item.firstChild; child && !truncated; child = child.nextSibling) visit(child, depth + 1, currentBlock, true)
             return
           }
           if (item !== el && item.matches('h1,h2,h3,h4,h5,h6,strong,b,blockquote,ul,ol,li,code,pre,a[href],i,em')) {
             const tag = item.localName === 'b' ? 'strong' : item.localName === 'i' ? 'em' : item.localName
-            formatting[tag] = (formatting[tag] || 0) + 1
+            // Empty anchors are placeholders, not retained hyperlinks.
+            if (tag !== 'a' || item.getAttribute('href')?.trim()) formatting[tag] = (formatting[tag] || 0) + 1
+            if (/^h[1-6]$/.test(tag) && headings.length <= 128) headings += tag[1]
           }
-          const block = /^(block|list-item|table-row|flex|grid)$/.test(style.display);
           if (block && text && !text.endsWith('\n')) add('\n');
           const before = text.length;
-          for (let child = item.firstChild; child && !truncated; child = child.nextSibling) visit(child, depth + 1);
+          for (let child = item.firstChild; child && !truncated; child = child.nextSibling) visit(child, depth + 1, currentBlock);
           if (block && (text.length === before || !text.endsWith('\n'))) add('\n');
         };
         const generatedTitle = title && defaultTitle(el)
         const source = sourceLines(el)
         if (title) add(el.value);
         else if (source !== undefined) add(source)
-        else if (!placeholderOnly(el)) visit(el, 0);
+        else if (!placeholderOnly(el)) visit(el, 0, { hasText: false });
         editors.push({
           node_id: node.nodeId, kind: title ? 'title' : el.localName === 'pre' ? 'source' : 'body',
           text, images, truncated, empty: !truncated && (!text.trim() || generatedTitle) && !hasEditorMedia(el),
@@ -1254,6 +1279,9 @@ async function collectDocumentContext(input: {
             ? { changed_since_input: true } : {}),
           ...(el.localName === 'pre' && !truncated ? { value_matches_view: matchesValue(el, text) } : {}),
           ...(!title && el.localName !== 'pre' ? { formatting } : {}),
+          ...(images && imageBlocks.length === images && !truncated
+            ? { images_sharing_text_block: imageBlocks.flatMap((block, i) => block.hasText ? [i + 1] : []) } : {}),
+          ...(headings && headings.length <= 128 ? { heading_levels: headings } : {}),
         });
         if (editors.length >= 8) break;
       }
@@ -1618,7 +1646,7 @@ export async function capturePageContext(options: PageContextOptions = {}, input
 
 async function operateRegisteredNode(input: {
   captureId: string; nodeId: string; operation: 'inspect' | PageNodeAction | 'scrollPage';
-  draftOnly?: boolean; emptyOnly?: boolean; editorSwitch?: boolean
+  draftOnly?: boolean; activeDraft?: boolean; emptyOnly?: boolean; editorSwitch?: boolean
   value?: string; deltaY?: number; feedback?: boolean; observing?: boolean; shared?: SharedDocument; actionId?: string;
   inputOptions?: { native?: boolean; fileBatch?: string; markdownHtml?: string; mode?: 'replace' | 'insert' | 'append' };
   inputPhase?: 'prepare' | 'commit' | 'readback';
@@ -1775,7 +1803,7 @@ async function operateRegisteredNode(input: {
   if (shared && (document.hidden || !input.feedback) && !input.inputPhase
     && (input.operation === 'click' || input.operation === 'setValue')
     && registry.rowMoved(element)) {
-    return { ok: false as const, code: 'stale_node', message: '后台列表已滚动，请等待目标行出现并重新观察' };
+    return { ok: false as const, code: 'stale_node', message: '列表位置已变化，请等待目标行稳定后重新观察' };
   }
   if (replacement instanceof HTMLInputElement || replacement instanceof HTMLTextAreaElement) {
     (registry.recovered ??= new Map()).set(input.nodeId, replacement);
@@ -1810,11 +1838,22 @@ async function operateRegisteredNode(input: {
       const candidate = element.closest('button,a,[role="button"],[role="link"],input[type="submit"]') ?? element;
       const labels = [focusEditor ? '' : node.accessibleName, focusEditor ? '' : candidate.textContent, candidate.getAttribute('title'),
         candidate.getAttribute('aria-label'), candidate instanceof HTMLInputElement ? candidate.value : ''];
-      if (candidate.matches('a,[role="link"]') && !labels.some(label => {
-        const name = label?.trim().toLowerCase()
-        return name && name !== 'a' && name !== 'link'
-      })) {
-        return { ok: false as const, code: 'draft_only', message: '链接没有明确名称，未点击。请观察并选择有名称的入口。' }
+      if (candidate.matches('a,button,[role="link"],[role="button"],input[type="button"],input[type="submit"]')
+        && !labels.some(label => {
+          const name = label?.trim().toLowerCase()
+          return name && name !== 'link' && name !== 'button' && name !== candidate.localName
+        })) {
+        return { ok: false as const, code: 'draft_only', message: '控件没有明确名称，未点击。请用目标名称查询工具提示，不要试点无名控件。' }
+      }
+      if (labels.some(label => /^(撤[销消銷]|重做|undo|redo)(?:$|[\s(（])/i.test(label?.trim() || ''))) {
+        return { ok: false as const, code: 'draft_only', message: '仅保存草稿，已阻止撤销或重做。请回读当前稿件。' }
+      }
+      // An edit link on an active document can target an older record,
+      // even when there is only one such link. A dialog can instead offer
+      // to dismiss a prompt and stay in the current editor.
+      if (input.activeDraft && candidate.matches('a,[role="link"]') && !candidate.closest('dialog,[role="dialog"]')
+        && labels.some(label => /^(?:(?:继续|恢复|重新)?编辑(?:草稿|文档|文章)?|(?:continue|resume) editing|(?:resume|edit) (?:draft|document))$/i.test(label?.trim() || ''))) {
+        return { ok: false as const, code: 'draft_only', message: '当前编辑页已有新输入，编辑链接可能指向其他记录。未点击。请从独立列表按记录标识核对本次保存结果，不要按同名标题猜测。' }
       }
       // A query for the back link can omit the editor. Check the live
       // source before a navigation that could discard an unsaved document.
@@ -1887,6 +1926,21 @@ async function operateRegisteredNode(input: {
       if (!targetReceivesClick()) {
         const outside = right <= left || bottom <= top
         const hit = outside ? null : document.elementFromPoint(x, y)
+        // A nearest scroll can put a control underneath a fixed edge bar.
+        // Move only the viewport. The next preflight must revalidate both
+        // the original node and the hit point before any click is dispatched.
+        if (hit && !hit.closest('dialog,[role="dialog"],[aria-modal="true"]')) {
+          for (let cover: Element | null = hit; cover; cover = cover.parentElement) {
+            if (cover.contains(element)) break
+            const position = getComputedStyle(cover).position
+            if (position !== 'fixed' && position !== 'sticky') continue
+            const bar = cover.getBoundingClientRect()
+            if (bar.height < innerHeight / 2 && (bar.top <= 0 || bar.bottom >= innerHeight)) {
+              element.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' })
+            }
+            break
+          }
+        }
         const reason = outside ? '目标超出可见区域' : '命中 ' + (hit?.localName || '未知元素') + '，目标可能被遮挡'
         const rect = [bounds.left, bounds.top, bounds.width, bounds.height].map(Math.round).join(',')
         return { ok: false as const, code: 'node_obscured', message: reason + '。目标位置和尺寸（像素）' + rect + '。请重新观察，勿穿透点击' }
@@ -1903,11 +1957,13 @@ async function operateRegisteredNode(input: {
       // not carry user activation. Return the hit-tested point before dispatch.
       const editLink = element.matches('a:not([href])')
         && /^(编辑(草稿|文章)?|edit( draft)?)$/i.test(element.textContent?.trim() || '')
-      if (window === window.top && input.actionId && (editLink || input.editorSwitch)) {
+      const draftList = input.draftOnly && element.matches('a:not([href])')
+        && /^(更多草稿|草稿箱|more drafts|all drafts|drafts)$/i.test(element.textContent?.trim() || '')
+      if (window === window.top && input.actionId && (editLink || draftList || input.editorSwitch)) {
         if (input.draftOnly && document.hidden) {
           return { ok: false as const, code: 'page_hidden', message: '目标标签在后台，未点击。先选中此页并重新观察目标控件' }
         }
-        return { ok: true as const, node, feedbackVisible, nativePoint: { x, y } };
+        return { ok: true as const, node, feedbackVisible, draftList, nativePoint: { x, y } };
       }
       if (input.inputPhase === 'prepare') return { ok: false as const, code: 'stale_node', message: '编辑链接已变化' };
       const pointer = {
@@ -2020,15 +2076,15 @@ async function operateRegisteredNode(input: {
         return { ok: false as const, code: 'editor_changed', message: '正文与上次输入结果不一致，未追加。请只读核对原文。' }
       }
     }
-    // Text comparisons belong to one approved batch. Keep the editor reference
-    // for the live selection check even when file access is renewed.
-    const trackInput = (expected?: string) => {
+    // File grants may rotate. Keep a pending edit bound to its document.
+    const trackInput = (expected?: string, placeholder?: HTMLParagraphElement) => {
       const batch = input.inputOptions?.fileBatch
-      if (!batch || !shared || !richText) return
+      if ((!batch && !input.draftOnly) || !shared || !richText) return
       const key = Symbol.for('com.yaklang.browser.use.pending-editor')
       clearTimeout(Reflect.get(globalThis, key)?.timer)
       const timer = setTimeout(() => Reflect.deleteProperty(globalThis, key), 600_000)
-      Reflect.set(globalThis, key, { batch, grant: shared.id, ref: new WeakRef(element), expected, timer })
+      Reflect.set(globalThis, key, { grant: shared.id, ref: new WeakRef(element), expected, timer,
+        placeholder: placeholder && new WeakRef(placeholder) })
     }
     // Let the editor parse a formatted paste. Never assign its innerHTML,
     // edit a nonempty selection, or retry as plain text after dispatch.
@@ -2065,8 +2121,33 @@ async function operateRegisteredNode(input: {
         return { ok: false as const, code: 'stale_node', message: '选区或正文已变化，未粘贴' }
       }
       const insertAfter = append ? (emptyBlock ? block.previousSibling : element.lastChild) : null
-      const html = input.inputOptions.markdownHtml
+      // Markdown drops the separator after the final paragraph. An editable
+      // document (e.g. a same-origin frame) needs a real block for the next image.
+      const separate = input.draftOnly && element === document.body && input.value.endsWith('\n')
+      const blankLine = separate && /(?:\r?\n){2}$/.test(input.value)
+      const markdownHtml = input.inputOptions.markdownHtml
+      const source = input.value
+      const html = markdownHtml + '<p><br></p>'.repeat(blankLine ? 2 : separate ? 1 : 0)
       const data = new DataTransfer()
+      // Real rich clipboards carry both representations in the same event.
+      // Derive plain text from the safe rendering, without exposing Markdown
+      // syntax or dispatching a second paste if the editor declines.
+      const renderedText = new DOMParser().parseFromString(markdownHtml, 'text/html')
+      for (const br of renderedText.querySelectorAll('br')) {
+        // MarkdownIt already emits a newline after a hard break.
+        br.replaceWith(br.nextSibling?.nodeValue?.startsWith('\n') ? '' : '\n')
+      }
+      // textContent skips list markers. Flatten innermost lists first so
+      // continuation lines of nested items keep their indentation.
+      for (const list of Array.from(renderedText.querySelectorAll('ol,ul')).reverse()) {
+        const lines = Array.from(list.children, (item, index) => {
+          const marker = list instanceof HTMLOListElement ? (list.start + index) + '. ' : '- '
+          return marker + (item.textContent ?? '').replace(/^\n|\n$/g, '').replaceAll('\n', '\n  ')
+        })
+        list.textContent = lines.join('\n')
+      }
+      const plain = Array.from(renderedText.body.children, block => block.textContent).join('\n\n')
+      data.setData('text/plain', plain + (source.match(/(?:\r?\n)+$/)?.[0] ?? ''))
       data.setData('text/html', html)
       trackInput()
       // Wait for the first content update, even when the paste handler
@@ -2074,7 +2155,7 @@ async function operateRegisteredNode(input: {
       // evidence of a paste. Never touch it or a user's intervening input.
       const stop = new AbortController()
       const interrupt = () => stop.abort()
-      for (const action of ['keydown', 'pointerdown', 'beforeinput', 'focusout']) {
+      for (const action of ['keydown', 'pointerdown', 'beforeinput', 'focusout', 'visibilitychange']) {
         element.ownerDocument.addEventListener(action, interrupt, { capture: true, signal: stop.signal })
       }
       let updated = false
@@ -2102,36 +2183,83 @@ async function operateRegisteredNode(input: {
         } else {
           await Promise.resolve()
         }
+        // A view may restore the selection after laying out the new blocks.
+        // Observe that render while the user-input and focus guards still apply.
+        // In a hidden tab the browser can batch the editor's timer just
+        // after ours. If the caret is still collapsed, let that batch finish
+        // before checking the range. User input aborts both waits.
+        if (input.draftOnly && contentUpdated() && !stop.signal.aborted) {
+          await new Promise<void>(resolve => {
+            const afterLayout = () => {
+              clearTimeout(timer)
+              cancelAnimationFrame(frame)
+              // An editor can select the pasted paragraph from a later timer
+              // even in a visible tab. Wait only for the trailing empty block.
+              const last = element.lastElementChild
+              const trailing = element !== document.body && last instanceof HTMLElement && last.matches('p,div') && !last.textContent
+                && !registry.hasEditorMedia(last)
+              if (selection.isCollapsed && (document.hidden || trailing)) {
+                timer = setTimeout(finish, document.hidden ? 90 : 500)
+              } else finish()
+            }
+            let timer = setTimeout(afterLayout, 90)
+            let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(afterLayout) })
+            function finish() {
+              clearTimeout(timer)
+              cancelAnimationFrame(frame)
+              resolve()
+            }
+            stop.signal.addEventListener('abort', finish, { once: true })
+          })
+        }
         updated = !stop.signal.aborted
       } finally {
         stop.abort()
       }
       if (updated && currentTarget() && isSharedDocument() && element.textContent !== before && element.textContent?.trim()) {
+        let placeholder: HTMLParagraphElement | undefined
         if (ownsFocus() && selection.rangeCount === 1 && !selection.isCollapsed) {
           const ownRange = selection.getRangeAt(0) === range && element.contains(range.commonAncestorContainer)
           // An editor can represent the final line breaks as empty paragraphs
           // with no text nodes. Never trim spaces, inner breaks or the selection.
           const end = selection.focusNode
           const text = element.textContent
-          const pastedText = !append && selection.anchorNode === element && selection.anchorOffset === 0
-            && end instanceof Text && element.contains(end) && selection.focusOffset === end.length
-            && input.value.startsWith(text) && /^[\r\n]*$/.test(input.value.slice(text.length))
-            && selection.toString() === text && !registry.hasEditorMedia(element)
-          // Some editors select the newly pasted blocks after an image. Require
-          // the same boundary, the full original prefix and the exact rendered
-          // suffix. Range.toString() excludes visual line breaks between blocks.
-          const appendedBlocks = () => {
-            if (!insertAfter || selection.anchorNode !== element || !selection.anchorOffset
-              || element.childNodes[selection.anchorOffset - 1] !== insertAfter
-              || !(end instanceof Text) || !element.contains(end) || selection.focusOffset !== end.length) return false
+          // The editor may select the complete rendered Markdown, including
+          // multiple blocks. Match the exact initial or post-image boundary.
+          const selectedPaste = () => {
+            if (!(end instanceof Text) || !element.contains(end) || selection.focusOffset !== end.length) return false
+            const start = selection.anchorNode
+            if (append) {
+              // A range may begin at the first new paragraph's offset zero
+              // instead of the equivalent offset in the editor root.
+              if (!insertAfter || insertAfter.parentNode !== element) return false
+              if (start === element) {
+                if (!selection.anchorOffset || element.childNodes[selection.anchorOffset - 1] !== insertAfter) return false
+              } else {
+                // A single plain paragraph may be selected from its text node
+                // instead of its block. Require the exact same insertion boundary.
+                const first = start === end && end.parentElement instanceof HTMLParagraphElement
+                  && end.parentElement.childNodes.length === 1 ? end.parentElement : start
+                if (!(first instanceof HTMLElement) || selection.anchorOffset !== 0 || first.previousSibling !== insertAfter) return false
+              }
+            } else if (start !== element || selection.anchorOffset !== 0 || registry.hasEditorMedia(element)) return false
             const selected = selection.getRangeAt(0)
             const suffix = selected.toString()
-            if (!suffix.trim() || text !== before + suffix
+            if (!suffix.trim() || text !== (append ? before : '') + suffix
               || selected.cloneContents().querySelector('img,video,figure,iframe,[contenteditable="false"]')) return false
-            const rendered = new DOMParser().parseFromString(html, 'text/html')
+            if (!append) {
+              if (source.startsWith(text) && /^[\r\n]*$/.test(source.slice(text.length))
+                && selection.toString() === text) return true
+              // Only extend matching to complete, protected multi-block pastes.
+              // Markdown can silently discard trailing whitespace.
+              if (!input.draftOnly || /[ \t](?:\r?\n|$)/.test(source)) return false
+            }
+            const rendered = new DOMParser().parseFromString(markdownHtml, 'text/html')
+            if (!append && rendered.body.childElementCount < 2) return false
             // Block editors may preserve the renderer's newlines inside lists
             // and quotes or discard them. Never trim text inside a paragraph.
-            if (Array.from(rendered.body.children, child => child.textContent).join('') === suffix) return true
+            if (rendered.body.textContent === suffix
+              || Array.from(rendered.body.children, child => child.textContent).join('') === suffix) return true
             for (const container of rendered.querySelectorAll('body,ol,ul,blockquote')) {
               for (const child of Array.from(container.childNodes)) {
                 if (child.nodeType === Node.TEXT_NODE && child.nodeValue === '\n') child.remove()
@@ -2139,9 +2267,37 @@ async function operateRegisteredNode(input: {
             }
             return rendered.body.textContent === suffix
           }
-          if (ownRange || pastedText || appendedBlocks()) selection.collapseToEnd()
+          const matchesPaste = selectedPaste()
+          if (ownRange || matchesPaste) selection.collapseToEnd()
+          // Some block editors leave a final empty paragraph but select only
+          // the pasted text. Inserting at the text end puts the gap after the
+          // image. Follow only the exact paste into its adjacent empty block.
+          const tail = element.lastChild
+          // A block editor can supply its own separator even when the
+          // clipboard text has no final newline. Never create another block.
+          if (matchesPaste && input.draftOnly && element !== document.body
+            && tail instanceof HTMLParagraphElement
+            && tail.isContentEditable && !tail.hasAttributes() && tail.childNodes.length === 1
+            && tail.firstChild instanceof HTMLBRElement && tail.previousSibling?.contains(end)
+            && selection.focusNode === end && selection.isCollapsed) {
+            selection.collapse(tail, 0)
+            // Retain an explicitly requested blank line. Only a newly created
+            // empty block after this exact paste can be a replaceable slot.
+            if (tail !== block && !/(?:\r?\n){2}$/.test(source)) placeholder = tail
+          }
         }
-        trackInput(registry.editorText(element))
+        if (separate && ownsFocus() && selection.isCollapsed && element.contains(selection.focusNode)) {
+          const last = element.lastElementChild
+          const spacer = (p?: Element | null): p is HTMLParagraphElement => p instanceof HTMLParagraphElement
+            && p.isContentEditable && !p.hasAttributes() && p.childNodes.length === 1 && p.firstChild instanceof HTMLBRElement
+          const previous = last?.previousElementSibling
+          const textBlock = blankLine && spacer(previous) ? previous.previousElementSibling : previous
+          if (spacer(last) && textBlock?.contains(selection.focusNode) && selection.focusNode instanceof Text
+            && selection.focusOffset === selection.focusNode.length && !selection.focusNode.nextSibling) {
+            selection.collapse(last, 0)
+          }
+        }
+        trackInput(registry.editorText(element), placeholder)
       }
       showFeedback(element, '粘贴')
       return { ok: true as const, node, feedbackVisible, formattedPaste: true as const, dispatchedAt: Date.now() }
@@ -2631,12 +2787,12 @@ export async function checkSharedFields(target: BrowserTarget, shared: SharedDoc
 export async function actOnSharedPage(
   target: BrowserTarget,
   shared: SharedDocument,
-  action: { captureId: string; nodeId: string; operation: PageNodeAction; value?: string; draftOnly?: boolean; emptyOnly?: boolean; editorSwitch?: boolean
+  action: { captureId: string; nodeId: string; operation: PageNodeAction; value?: string; draftOnly?: boolean; activeDraft?: boolean; emptyOnly?: boolean; editorSwitch?: boolean
     inputOptions?: { native?: boolean; fileBatch?: string; markdownHtml?: string; mode?: 'replace' | 'insert' | 'append' } }
     | { operation: 'scrollPage'; deltaY: number },
   observing = false,
   actionId?: string,
-  hooks?: { switchTarget?: (tabId: number, url: string) => Promise<unknown>; draftEditors?: string[]; beforeClick?: () => Promise<void>; recheck?: () => Promise<void>; onChecked?: (expected: string) => void },
+  hooks?: { switchTarget?: (tabId: number, url: string, exact: boolean) => Promise<unknown>; draftEditors?: string[]; beforeClick?: () => Promise<void>; recheck?: () => Promise<void>; onChecked?: (expected: string) => void },
 ) {
   const input = 'captureId' in action ? action : { ...action, captureId: '', nodeId: '' };
   const feedback = ('captureId' in action || observing) && await trackActionFeedback(target, 'ISOLATED', observing).catch(() => false);
@@ -2711,7 +2867,8 @@ export async function actOnSharedPage(
       await hooks?.recheck?.();
       const prepared = await operate('prepare');
       const frame = await browser.webNavigation.getFrame({ tabId: target.tabId, frameId: target.frameId });
-      if (!frame || frame.documentId !== target.documentId || frame.url !== shared.url || !prepared.nativePoint) {
+      if (!frame || frame.documentId !== target.documentId || frame.url !== shared.url || !prepared.nativePoint
+        || prepared.draftList !== result.draftList) {
         throw new ExtensionError('stale_document', '原编辑控件已变化，请重新观察');
       }
       browser.webNavigation.onCreatedNavigationTarget.addListener(onCreated);
@@ -2728,10 +2885,14 @@ export async function actOnSharedPage(
       for (let i = 0; i < 20 && awaitingTab !== undefined; i++) await new Promise<void>((resolve) => setTimeout(resolve, 60))
       const destination = switched
       const switching = action.operation === 'click' && action.editorSwitch
-      const draftLink = destination && !switching
+      // A script-only drafts list has no observed editor route or record ID.
+      // Only follow the same HTTPS origin. Never expose the popup query in the receipt.
+      const list = prepared.draftList && destination && URL.canParse(destination.url)
+        && destination.url.startsWith('https://') && new URL(destination.url).origin === new URL(shared.url).origin
+      const draftLink = destination && !switching && !prepared.draftList
         ? draftEditorLink(shared.url, destination.url, hooks?.draftEditors ?? []) : undefined
-      const next = destination && (switching || draftLink)
-        ? await hooks?.switchTarget?.(destination.tabId, destination.url) : undefined
+      const next = destination && (switching || draftLink || list)
+        ? await hooks?.switchTarget?.(destination.tabId, destination.url, !!draftLink) : undefined
       return {
         status: 'dispatched', node_id: input.nodeId, label: prepared.node.accessibleName || prepared.node.text, dispatchedAt, backgroundUrl: undefined,
         feedback_visible: prepared.feedbackVisible, preview_ready: Boolean(actionId),

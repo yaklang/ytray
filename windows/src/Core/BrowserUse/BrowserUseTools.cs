@@ -20,13 +20,15 @@ namespace YTray.Core.BrowserUse
         private static readonly JObject Page = new JObject { ["page_id"] = String("Page ID from browser_list_pages.") };
         private static readonly JObject Open = new JObject
         {
+            ["new_draft"] = new JObject { ["type"] = "boolean", ["description"] = "Protect all subsequent browser actions in this MCP session for new drafts. Requires a persistent session. End the session to reset." },
             ["url"] = String("HTTP or HTTPS URL to open."),
             ["switch_action_id"] = String("Use only the switch_target returned by browser_click to attach the exact new editor tab once. Requires instance_id and the exact URL in switch_target."),
-            ["instance_id"] = String("Running YTray browser instance ID from browser_list_instances."),
+            ["instance_id"] = new JObject { ["type"] = "string", ["format"] = "uuid",
+                ["description"] = "Copy the full instance UUID from browser_list_instances or browser_list_pages. A display number or badge is not an ID." },
             ["environment_id"] = String("Saved environment ID from browser_list_environments. Applies only when creating an instance."),
             ["runtime_id"] = String("Browser runtime ID from browser_list_runtimes. Starts a new profile."),
             ["use_proxy"] = new JObject { ["type"] = "boolean", ["description"] = "Use the YTray preset proxy when starting a new instance. Defaults to false." },
-            ["background"] = new JObject { ["type"] = "boolean", ["default"] = true, ["description"] = "Leave the current tab selected by default. false selects the new tab inside its browser window. Use browser_focus to bring that window to the foreground." },
+            ["background"] = new JObject { ["type"] = "boolean", ["default"] = true, ["description"] = "false selects the new tab in its window. Use browser_focus only if the user requests foreground activation." },
             ["group_name"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 80, ["description"] = "Create a task tab group with this title." },
             ["task_id"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 96, ["description"] = "Optional separate tab group within this session." },
             ["group_id"] = String("Reuse a Browser Use tab group ID from a previous browser_open result in this instance."),
@@ -40,7 +42,7 @@ namespace YTray.Core.BrowserUse
         private static readonly JObject Observe = new JObject(Page)
         {
             ["detail"] = new JObject { ["type"] = "string", ["enum"] = new JArray("full", "summary", "interactive", "editor", "changes", "delta"),
-                ["description"] = "Default full. summary: text. interactive: controls. editor: visible title and body, image positions, formatting and empty/truncated flags. Activate click_only controls to reveal the real input. Check editable_body frames. If selection_active=true, changed_since_input=true or value_matches_view=false, check the original text and selection before doing anything else. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view." },
+                ["description"] = "Default full. summary: text. interactive: controls. editor: title, body, images, formatting and empty/truncated flags. Report missing_formatting differences without repeating the paste. Activate click_only controls to reveal the real input. Check editable_body frames. If selection_active=true, changed_since_input=true or value_matches_view=false, check the original text and selection before doing anything else. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view." },
             ["query"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 160,
                 ["description"] = "Find matching controls and a short visible text excerpt now. Returns at most 24 controls, enabled first, plus matched_controls. Omit wait_for." },
             ["since_capture"] = String("Latest capture_id for this page and frame in this session. A missing baseline returns a full view."),
@@ -49,7 +51,7 @@ namespace YTray.Core.BrowserUse
             ["frame_id"] = new JObject
             {
                 ["type"] = "integer", ["minimum"] = 0, ["maximum"] = int.MaxValue,
-                ["description"] = "Use 0 for the main document, or a same-origin frame_id from the previous observation.",
+                ["description"] = "Omit or use 0 for the main document. A positive ID selects a child frame from the previous observation.",
             },
         };
         private static readonly JObject ExpectedOutcome = new JObject
@@ -84,7 +86,7 @@ namespace YTray.Core.BrowserUse
         private static readonly JObject Type = new JObject(Node)
         {
             ["format"] = new JObject { ["type"] = "string", ["enum"] = new JArray("markdown"),
-                ["description"] = "Render Markdown as a formatted paste for rich contenteditable bodies only. Never use for source editors or titles. Omit images, upload separately. Check detail=editor after dispatch." },
+                ["description"] = "Render Markdown in a rich text body. Use mode=replace on a blank body, then mode=append for further text. Omit input_method. Markdown does not support mode=insert. Omit images and any separate title. Check the editor readback." },
             ["empty_only"] = new JObject { ["type"] = "boolean", ["description"] = "Require an empty editor or field before the initial entry." },
             ["text"] = new JObject { ["type"] = "string", ["maxLength"] = 8_000, ["description"] = "Text to enter." },
             ["mode"] = new JObject { ["type"] = "string", ["enum"] = new JArray("replace", "insert", "append"), ["default"] = "replace",
@@ -107,11 +109,13 @@ namespace YTray.Core.BrowserUse
 
         internal static readonly JArray Definitions = new JArray(
             DefineOpen(),
+            Define("list_pages", "List shared tabs only. First call with {}. Restored background tabs may be absent. Never guess an ID. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", new JObject { ["instance_id"] = Open["instance_id"]!.DeepClone(), ["group_id"] = String("Group UUID from browser_open.") }, true),
+            Define("list_instances", "List running YTray instances, pid for matching native windows, runtimes, and extension readiness. An empty list does not require user action. Call browser_open with the URL to start a browser automatically.", new JObject(), true),
+            Define("observe", "Read the main document by default. A positive frame_id selects one listed same-origin child frame. Only the latest capture on this page is valid. Re-observe after switching frames.", Observe, true, "page_id"),
             Define("probe_toolbar", "Hover over unnamed editor toolbar buttons to find a visible tooltip such as 图片. No clicks. Use only when a normal query cannot find a named tool.", new JObject(Page)
             {
                 ["query"] = Observe["query"]!.DeepClone()
             }, false, "page_id", "query"),
-            Define("observe", "Read the target document and list available same-origin frames. Use frame_id to observe a listed frame. Run one query at a time per page. Only the latest capture_id and its frame are valid.", Observe, true, "page_id"),
             Define("fill", "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and select by unique label. For multiple=true replace all choices with one label per line. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.", new JObject(Page)
             {
                 ["capture_id"] = Node["capture_id"]!.DeepClone(),
@@ -125,19 +129,17 @@ namespace YTray.Core.BrowserUse
                     },
                 },
             }, false, "page_id", "capture_id", "fields"),
-            Define("type", "Enter text in one field. Prefer browser_fill for multiple fields. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For contenteditable use plain text with newlines. For a range slider, pass an exact numeric text within range.min/max and step. Check range_value after the change. Read back the input result before using it. Returns an action_id.", Type, false, "page_id", "capture_id", "node_id", "text"),
+            Define("type", "Enter text in one field. Outside new drafts prefer browser_fill for multiple fields. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For rich drafts use format=markdown. Preserve source line endings at chunk boundaries. Without a trailing newline, the caret may stay inside the last paragraph. Standalone whitespace appends are blocked in protected drafts. For a range slider, pass an exact numeric text within range.min/max and step. Check range_value after the change. Read back the input result before using it. Returns an action_id.", Type, false, "page_id", "capture_id", "node_id", "text"),
             Define("click", "Click once. For an editor switch or draft, check the site and any draft ID. If switch_target is present, pass it unchanged to browser_open once. Opening just the URL duplicates the tab. Check the new page for editor_mode or saved content. For other links check observation.page_id. Never replay an uncertain click.", Click, false, "page_id", "capture_id", "node_id"),
             Define("list_runtimes", "List browsers installed or configured in YTray. Use a runtime ID to start a new browser instance.", new JObject(), true),
             Define("list_environments", "List saved browser environments for opening a new browser instance.", new JObject(), true),
-            Define("list_instances", "List running YTray instances, pid for matching native windows, runtimes, and extension readiness. An empty list does not require user action. Call browser_open with the URL to start a browser automatically.", new JObject(), true),
-            Define("list_pages", "List shared tabs only. First call with {}. Restored background tabs may be absent. Never guess an ID. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", new JObject { ["instance_id"] = Open["instance_id"]!.DeepClone(), ["group_id"] = String("Group UUID from browser_open.") }, true),
             Define("focus", "Activate the tab and bring its browser window to the foreground. Use only when the user explicitly asks to see or activate the page.", Page, false, "page_id"),
-            Define("request_files", "Ask the user once in this conversation via MCP form elicitation. Do not ask separately or retry a denied request. Request one batch for this managed page (12 nonempty files, 8 MiB total). Supply absolute local paths on the YTray computer. Returns file_ids for this page only, valid up to 10 minutes or until navigation or another batch. Grants access only. Do not open an upload dialog to request access. Insert inline images one at a time at their intended positions.", new JObject(Page)
+            Define("request_files", "For new drafts require detail=editor with draft_state blank_body or body_present first. Each batch requires MCP form confirmation. Do not ask separately or retry a denied request. Request one batch for this managed page (12 nonempty files, 8 MiB total). Supply absolute local paths on the YTray computer. Returns file_ids for this page only, valid up to 10 minutes or until navigation or another batch. Grants access only. Do not open an upload dialog to request access. On confirmed expiry, recheck the page and request only outstanding files. Do not replay completed or uncertain deliveries.", new JObject(Page)
             {
                 ["capture_id"] = Node["capture_id"]!.DeepClone(),
                 ["paths"] = new JObject { ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 12, ["items"] = String("Absolute local file path.") },
             }, false, "page_id", "capture_id", "paths"),
-            Define("set_files", "Deliver previously approved files. A site may upload immediately. input_state describes the control after dispatch (retained, cleared, detached or changed), not upload success. Verify the site before continuing. Never resend based on selected=false. On editor_changed or editor_selection, inspect once and stop edits. Never append placeholder characters, renew or resend to bypass the guard.", new JObject(Node)
+            Define("set_files", "Deliver previously approved files. Use mode=paste for a rich editor body, input only for an observed file input or its associated control, drop for a drop target. A site may upload immediately. input_state describes the control after dispatch (retained, cleared, detached or changed), not upload success. Verify the site before continuing. Never resend based on selected=false. On editor_changed or editor_selection, inspect once and stop edits. Never append placeholder characters, renew or resend to bypass the guard.", new JObject(Node)
             {
                 ["file_ids"] = new JObject { ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 12, ["items"] = String("ID from browser_request_files.") },
                 ["mode"] = new JObject { ["type"] = "string", ["enum"] = new JArray("input", "paste", "drop"), ["default"] = "input" },
@@ -203,7 +205,7 @@ namespace YTray.Core.BrowserUse
 
         private static JObject DefineOpen()
         {
-            var tool = Define("open", "Pass url for background navigation. Reuses a managed browser or starts the default if none is running. Groups new tabs within this session and returns page_id and observation by default. If opening is uncertain, list pages before retrying.", Open, false, "url");
+            var tool = Define("open", "For a visible new tab pass background=false and check observation.visibility. The default leaves the current tab selected. Reuses a managed browser or starts the default if none is running. Groups new tabs within this session and returns page_id and observation by default. If opening is uncertain, list pages before retrying.", Open, false, "url");
             tool["inputSchema"]!["oneOf"] = new JArray(
                 new JObject { ["required"] = new JArray("instance_id"), ["not"] = new JObject { ["anyOf"] = new JArray(Requires("runtime_id"), Requires("environment_id"), Requires("use_proxy")) } },
                 new JObject { ["anyOf"] = new JArray(Requires("runtime_id"), Requires("environment_id")), ["not"] = new JObject { ["anyOf"] = new JArray(Requires("instance_id"), Requires("group_id")) } },
@@ -242,7 +244,9 @@ namespace YTray.Core.BrowserUse
         private static void ValidateId(JObject arguments, string field)
         {
             if (arguments[field] is JToken value && (value.Type != JTokenType.String || !Guid.TryParseExact((string?)value, "D", out _)))
-                throw new BrowserUseException("invalid_arguments", field + " must be an ID from the corresponding list tool.");
+                throw new BrowserUseException("invalid_arguments", field == "instance_id"
+                    ? "Copy the exact UUID from browser_list_instances. Use browser_list_pages with {} to list shared tabs across instances."
+                    : field + " must be an ID from the corresponding list tool.");
         }
 
         internal static (string Method, JObject Arguments) Parse(JObject parameters)
@@ -259,7 +263,7 @@ namespace YTray.Core.BrowserUse
                 throw new BrowserUseException("invalid_arguments", "Check the tool's required and accepted fields.");
             if (arguments["observe_after"] is JToken after && after.Type != JTokenType.Boolean)
                 throw new BrowserUseException("invalid_arguments", "observe_after must be a boolean.");
-            if ((arguments["draft_only"] ?? arguments["empty_only"]) is JToken guard && guard.Type != JTokenType.Boolean)
+            if ((arguments["new_draft"] ?? arguments["draft_only"] ?? arguments["empty_only"]) is JToken guard && guard.Type != JTokenType.Boolean)
                 throw new BrowserUseException("invalid_arguments", "Draft safeguards must be boolean.");
             if (arguments["query"] is JToken query
                 && (query.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)query) || query.ToString().Length > 160 || arguments["wait_for"] != null))

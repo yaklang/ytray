@@ -1340,10 +1340,10 @@ namespace YTray.Core
                 {
                     if (usesProxyAuth) await Task.Delay(900);
                     if (!IsCurrentLaunch(launch, token)) return;
-                    if (configuration.Environment != null)
+                    if (configuration.Environment != null || (restoring != null && ScreenshotService.IsBrowserUseBootstrap(navigationTarget, instance.Id)))
                     {
-                        // The launch tab can be replaced during Chromium's first run. Give the
-                        // extension bootstrap its own target and wait for its native connection.
+                        // A restored foreground tab can contain unsaved edits. Never
+                        // use it to navigate to a disposable extension bootstrap.
                         await CreateBrowserStartupTabAsync(launch, token, navigationTarget!, background: false);
                     }
                     else await ScreenshotService.NavigateAsync(instance.DebugPort, navigationTarget!);

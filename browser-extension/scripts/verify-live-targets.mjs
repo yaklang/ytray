@@ -17,6 +17,25 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
     button.onclick = () => { section.querySelector('output').textContent = 'clicked'; };
     document.body.append(section);
   });
+  // A nearest scroll can leave a control fully behind a fixed header.
+  // Reveal it only before dispatch. Never click through a covering overlay.
+  for (const modal of [false, true]) {
+    await region.evaluate((section, modal) => {
+      const fixture = document.createElement('div')
+      fixture.id = 'covered-target'
+      fixture.style.paddingBlock = '125vh'
+      fixture.innerHTML = '<button>Open records</button><div style="position:fixed;top:0;left:0;right:0;height:48px;z-index:10000"><div style="height:100%"></div></div>'
+      if (modal) fixture.lastElementChild.setAttribute('role', 'dialog')
+      section.after(fixture)
+      const button = fixture.firstChild
+      button.onclick = () => { fixture.dataset.clicked = (fixture.dataset.clicked || '') + '1' }
+      button.scrollIntoView({ block: 'start', behavior: 'instant' })
+    }, modal)
+    const view = await observe({ query: 'Open records' })
+    await action(view, 'Open records', modal ? 'node_obscured' : undefined)
+    assert.equal(await page.locator('#covered-target').getAttribute('data-clicked'), modal ? null : '1')
+    await page.locator('#covered-target').evaluate(el => el.remove())
+  }
   const button = region.locator('button');
   const initial = await observe();
   await region.locator('span').evaluate((el) => { el.textContent = 'Row B'; });
@@ -683,7 +702,7 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
   }
   // A redraw after an image can select every new block, including formatted
   // text, without selecting earlier paragraphs. Never collapse a wider range.
-  for (const kind of ['sync', 'microtask', 'prefix', 'partial', 'changed', 'media', 'previous', 'later']) {
+  for (const kind of ['sync', 'microtask', 'block', 'block-user', 'block-skip', 'prefix', 'partial', 'changed', 'media', 'previous', 'later']) {
     await region.locator('div').evaluate((editor, kind) => {
       editor.innerHTML = '<p>已有段落</p><figure contenteditable="false"><img alt="已插图"></figure><p><br></p>'
       editor.addEventListener('paste', event => {
@@ -700,8 +719,15 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
           if (kind === 'previous') editor.firstChild.textContent = '旧段落发生改变'
           const end = editor.lastChild.previousSibling.lastChild
           if (kind === 'changed') end.data += '改'
-          const select = () => getSelection().setBaseAndExtent(editor, kind === 'prefix' ? 1 : 2,
-            end, end.length - (kind === 'partial' ? 1 : 0))
+          const select = () => {
+            if (kind.startsWith('block')) {
+              if (kind === 'block-user') editor.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+              const start = editor.children[2]
+              if (kind === 'block-skip') start.before(document.createElement('p'))
+              getSelection().setBaseAndExtent(start, 0, end, end.length)
+            } else getSelection().setBaseAndExtent(editor, kind === 'prefix' ? 1 : 2,
+              end, end.length - (kind === 'partial' ? 1 : 0))
+          }
           if (kind === 'later') setTimeout(select, 0)
           else select()
         }
@@ -715,7 +741,26 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
       const s = getSelection()
       return [s.isCollapsed, s.focusNode === el.lastChild.previousSibling.lastChild, s.focusOffset]
     })
-    assert.deepEqual(caret, [['sync', 'microtask'].includes(kind), true, kind === 'partial' ? 3 : kind === 'changed' ? 5 : 4], kind)
+    assert.deepEqual(caret, [['sync', 'microtask', 'block'].includes(kind), true, kind === 'partial' ? 3 : kind === 'changed' ? 5 : 4], kind)
+  }
+  // A block editor can select just the new text node after an image.
+  for (const kind of ['entire', 'partial', 'user', 'changed', 'skipped']) {
+    await region.locator('div').evaluate((editor, kind) => {
+      editor.innerHTML = '<p>已有段落</p><figure contenteditable="false"><img></figure><p><br></p>'
+      editor.addEventListener('paste', event => {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        const p = editor.lastChild
+        p.textContent = event.clipboardData.getData('text/plain')
+        if (kind === 'skipped') p.before(document.createElement('p'))
+        if (kind === 'changed') p.firstChild.appendData('改')
+        p.insertAdjacentHTML('afterend', '<p><br></p>')
+        if (kind === 'user') editor.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+        getSelection().setBaseAndExtent(p.firstChild, kind === 'partial' ? 1 : 0, p.firstChild, p.textContent.length)
+      }, { capture: true, once: true })
+    }, kind)
+    await richPaste('图后的一行普通文字', 'append')
+    assert.equal(await region.locator('div').evaluate(() => getSelection().isCollapsed), kind === 'entire', kind)
   }
   // A selection restored by the editor after focus must stop the paste.
   await region.locator('div').evaluate(editor => {
@@ -797,6 +842,23 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
     action_id: randomUUID().replaceAll('-', ''), text: '改写', empty_only: true,
   }, 'editor_not_empty');
   assert.equal(await region.locator('input').inputValue(), '保留旧标题');
+  await region.evaluate(section => {
+    section.innerHTML = '<button type="button"><svg width="24" height="24"></svg></button>'
+    section.firstChild.onclick = () => { section.dataset.guessed = 'yes' }
+  })
+  for (const label of ['', '撤销', '撤消', '撤消 (Ctrl+Z)', 'Redo']) {
+    await region.locator('button').evaluate((button, label) => button.setAttribute('aria-label', label), label)
+    const toolbar = await observe()
+    const button = toolbar.nodes.find(item => item.tag === 'button' && item.label === (label || 'button'))
+    await call(id, 'click', { capture_id: toolbar.capture_id, node_id: button.node_id,
+      action_id: randomUUID().replaceAll('-', ''), draft_only: true }, 'draft_only')
+    assert.equal(await region.getAttribute('data-guessed'), null)
+  }
+  await region.locator('button').evaluate(button => button.setAttribute('aria-label', '图片'))
+  const namedButton = await observe()
+  await call(id, 'click', { capture_id: namedButton.capture_id, node_id: node(namedButton, '图片').node_id,
+    action_id: randomUUID().replaceAll('-', ''), draft_only: true })
+  assert.equal(await region.getAttribute('data-guessed'), 'yes')
   await region.evaluate(section => {
     section.innerHTML = '<a href="#unknown" style="display:block;width:90px;height:28px"></a>'
     section.firstChild.onclick = e => { e.preventDefault(); section.dataset.followed = 'yes' }

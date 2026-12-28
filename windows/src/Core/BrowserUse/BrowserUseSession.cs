@@ -59,6 +59,7 @@ namespace YTray.Core.BrowserUse
         private bool _requiresObservation;
         private readonly LinkedList<JObject> _selections = new LinkedList<JObject>();
         private string? _captureId;
+        private string? _draftFilesScope;
         private int _captureFrame;
         private TaskCompletionSource<JObject>? _pending;
         private string? _pendingId;
@@ -79,6 +80,7 @@ namespace YTray.Core.BrowserUse
         internal bool SupportsVerificationHandoff { get; }
         internal bool SupportsFiles { get; }
         internal bool SupportsAppend { get; }
+        internal bool SupportsNewDraft { get; }
         internal bool SupportsMarkdownPaste { get; }
         internal bool SupportsFill { get; }
         internal bool SupportsTargetedObservation { get; }
@@ -119,6 +121,7 @@ namespace YTray.Core.BrowserUse
             SupportsTargetedObservation = share["targeted_observation"]?.Type == JTokenType.Boolean && share.Value<bool>("targeted_observation");
             SupportsFill = _managed && SupportsActionEvidence && SupportsVerificationHandoff
                 && share["form_fill"]?.Type == JTokenType.Boolean && share.Value<bool>("form_fill");
+            SupportsNewDraft = SupportsActionEvidence && share["new_draft"]?.Type == JTokenType.Boolean && share.Value<bool>("new_draft");
             SupportsMarkdownPaste = SupportsActionEvidence && share["markdown_paste"]?.Type == JTokenType.Boolean && share.Value<bool>("markdown_paste");
             SupportsAppend = SupportsActionEvidence && share["append_input"]?.Type == JTokenType.Boolean && share.Value<bool>("append_input");
             var url = ReadString(share, "url", 8_192);
@@ -175,11 +178,15 @@ namespace YTray.Core.BrowserUse
             _ready.TrySetResult(true);
         }
 
-        internal void RequireCapture(string capture)
+        internal void RequireCapture(string capture, BrowserUseClient client)
         {
             lock (_gate)
+            {
                 if (_closed || _captureId == null || capture != _captureId)
                     throw new BrowserUseException("stale_node", "Observe this page again before sharing files.");
+                if (client.NewDraft && _draftFilesScope != client.EditorScope)
+                    throw new BrowserUseException("draft_check_required", "No files requested. Use detail=editor to check the title and body, including any editable frame. Require blank_body or body_present.");
+            }
         }
 
         internal void ResetAfterHandoff()
@@ -268,6 +275,7 @@ namespace YTray.Core.BrowserUse
                 if (_pendingCaptureId != null && response["result"] is JObject result && response["error"] == null)
                 {
                     _captureId = _pendingCaptureId;
+                    if ((string?)result["draft_state"] is not ("blank_body" or "body_present")) _draftFilesScope = null;
                     _captureFrame = SupportsFrameCapture ? result.Value<int?>("frame_id") ?? 0 : 0;
                     result["capture_id"] = _captureId;
                 }
@@ -353,6 +361,8 @@ namespace YTray.Core.BrowserUse
                         if (_captureFrame > 0) arguments["frame_id"] = _captureFrame;
                     }
                     _captureId = null;
+                    // No live capture until the reply confirms a checked editor in this scope.
+                    _draftFilesScope = method == "observe" ? (string?)arguments["draft_scope"] : null;
                     _pendingCaptureId = Id + "c" + (++_captureSequence).ToString(CultureInfo.InvariantCulture);
                     arguments["capture_id"] = _pendingCaptureId;
                 }

@@ -210,6 +210,59 @@ namespace YTray.Tests
         }
 
         [TestMethod]
+        public void LimitedToolInventoriesIncludeBrowserDiscovery()
+        {
+            CollectionAssert.AreEqual(new[] { "browser_open", "browser_list_pages", "browser_list_instances", "browser_observe" },
+                BrowserUseTools.Definitions.Take(4).Select(tool => tool.Value<string>("name")).ToArray());
+        }
+
+        [TestMethod]
+        public void NewDraftIsScopedToTheInitializedClient()
+        {
+            var open = new JObject { ["name"] = "browser_open", ["arguments"] = new JObject {
+                ["url"] = "https://example.test/", ["new_draft"] = true } };
+            var client = new BrowserUseClient { NewDraft = BrowserUseTools.Parse(open).Arguments.Value<bool>("new_draft") };
+            open["arguments"]!["new_draft"] = "true";
+            Assert.ThrowsExactly<BrowserUseException>(() => BrowserUseTools.Parse(open));
+            var click = new JObject { ["draft_only"] = false };
+            new BrowserUseClient().ProtectDraft("click", click, false);
+            Assert.IsFalse(click.Value<bool>("draft_only"));
+            client.ProtectDraft("click", click, true);
+            Assert.IsTrue(click.Value<bool>("draft_only"));
+            var view = new JObject();
+            client.ProtectDraft("observe", view, true);
+            Assert.AreEqual("editor", view.Value<string>("detail"));
+            var write = new JObject();
+            client.ProtectDraft("type", write, true);
+            Assert.AreEqual(view.Value<string>("draft_scope"), write.Value<string>("draft_scope"));
+            Assert.AreEqual(client.EditorScope, write.Value<string>("draft_scope"));
+            Assert.ThrowsExactly<BrowserUseException>(() => client.ProtectDraft("fill", new JObject(), true));
+            Assert.ThrowsExactly<BrowserUseException>(() => client.ProtectDraft("type", new JObject(), false));
+        }
+
+        [TestMethod]
+        public void DraftWriteObservationCarriesOnlyItsOwnEditorScope()
+        {
+            var client = new BrowserUseClient { NewDraft = true };
+            foreach (var action in new[] { "set_files", "type" })
+            {
+                var args = new JObject { ["node_id"] = "n7", ["wait_for"] = "ready" };
+                client.ProtectDraft(action, args, true);
+                var request = BrowserUseServer.TakeObservation(args)!;
+                Assert.AreEqual(client.EditorScope, (string?)request["draft_scope"]);
+                Assert.AreEqual(client.EditorScope, (string?)request["editor_scope"]);
+                Assert.AreEqual("editor", (string?)request["detail"]);
+                Assert.AreEqual("ready", (string?)request["wait_for"]);
+                Assert.IsNull(request["node_id"]);
+                Assert.IsNull(args["wait_for"]);
+                Assert.AreEqual(client.EditorScope, (string?)args["draft_scope"]);
+                args["observe_after"] = false;
+                Assert.IsNull(BrowserUseServer.TakeObservation(args));
+            }
+            Assert.IsNull(BrowserUseServer.TakeObservation(new JObject())!["draft_scope"]);
+        }
+
+        [TestMethod]
         public void OnlyActionsAcceptInlineObservation()
         {
             var args = new JObject { ["url"] = "https://example.test/", ["observe_after"] = true, ["wait_for"] = "Ready" };
@@ -256,6 +309,10 @@ namespace YTray.Tests
         [TestMethod]
         public void MarkdownPasteDoesNotAcceptNativeOrSelectionReplacement()
         {
+            var type = BrowserUseTools.Definitions.Single(tool => tool.Value<string>("name") == "browser_type");
+            var description = (string)type["inputSchema"]!["properties"]!["format"]!["description"]!;
+            StringAssert.Contains(description, "mode=append");
+            StringAssert.Contains(description, "mode=insert");
             var args = new JObject { ["page_id"] = "p1", ["capture_id"] = "p1c1", ["node_id"] = "n1",
                 ["text"] = "## Title", ["format"] = "markdown", ["mode"] = "append" };
             var call = new JObject { ["name"] = "browser_type", ["arguments"] = args };
@@ -1066,6 +1123,44 @@ namespace YTray.Tests
                 await active;
                 Assert.AreEqual("stale_document", (await Assert.ThrowsExactlyAsync<BrowserUseException>(() => stale)).Code);
                 Assert.IsNull(page.CaptureId);
+            }
+        }
+
+        [TestMethod]
+        public async Task FileApprovalRequiresTheSameDraftAndCheckedBody()
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var token = deadline.Token;
+            var name = "ytray-files-" + Guid.NewGuid().ToString("N");
+            using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            using var peer = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+            var accepting = pipe.WaitForConnectionAsync(token);
+            await peer.ConnectAsync(5_000, token);
+            await accepting;
+            using var page = new BrowserUseSession(pipe, new JObject
+            {
+                ["type"] = "share", ["version"] = 1, ["instance_id"] = Guid.NewGuid().ToString("D"),
+                ["instance_label"] = "Test", ["url"] = "https://example.test/", ["title"] = "Editor",
+            }, "p1", null);
+            var ready = BrowserUseWire.ReadAsync(peer, token);
+            await page.SendReadyAsync(token);
+            await ready;
+            var client = new BrowserUseClient { NewDraft = true };
+            var other = new BrowserUseClient { NewDraft = true };
+            foreach (var state in new[] { "check_body", "blank_body", "check_result", "body_present", "read_only", "check_title" })
+            {
+                var args = new JObject();
+                client.ProtectDraft("observe", args, true);
+                var read = page.CallAsync("observe", args, token);
+                var request = await BrowserUseWire.ReadAsync(peer, token);
+                page.Receive(new JObject { ["type"] = "response", ["id"] = request["id"],
+                    ["result"] = new JObject { ["draft_state"] = state } });
+                var capture = (string)(await read)["capture_id"]!;
+                page.RequireCapture(capture, new BrowserUseClient());
+                Assert.ThrowsExactly<BrowserUseException>(() => page.RequireCapture(capture, other));
+                if (state is "blank_body" or "body_present") page.RequireCapture(capture, client);
+                else Assert.AreEqual("draft_check_required", Assert.ThrowsExactly<BrowserUseException>(
+                    () => page.RequireCapture(capture, client)).Code);
             }
         }
 

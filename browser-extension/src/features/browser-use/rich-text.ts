@@ -4,6 +4,13 @@ import { ExtensionError } from '@/shared/errors'
 // No raw HTML, external image loads, local paths or clipboard access. Images
 // must go through the independently authorized file tool.
 const parser = new MarkdownIt({ html: false, linkify: false, typographer: false })
+// Some rich-text importers recognize the font but flatten the code tag.
+// Keep both signals and let MarkdownIt perform the escaping.
+const renderInlineCode = parser.renderer.rules.code_inline!
+parser.renderer.rules.code_inline = (tokens, index, options, env, renderer) => {
+  tokens[index].attrSet('style', 'font-family: monospace')
+  return renderInlineCode(tokens, index, options, env, renderer)
+}
 parser.renderer.rules.image = () => {
   throw new ExtensionError('invalid_arguments', '分段输入 Markdown 正文，图片请通过已授权的文件工具插入')
 }

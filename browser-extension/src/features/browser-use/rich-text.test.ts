@@ -8,7 +8,7 @@ it('does not paste a trailing whitespace node or trim code content', () => {
 
 it('retains article structure without accepting raw HTML or fetching images', () => {
   const html = richTextFromMarkdown('## 标题\n\n> **引用**\n\n- `代码`\n- [正文](https://example.net/)\n\n<div>文字</div>')
-  for (const tag of ['<h2>标题</h2>', '<blockquote>', '<strong>引用</strong>', '<ul>', '<code>代码</code>', '<a href="https://example.net/">正文</a>', '&lt;div&gt;']) {
+  for (const tag of ['<h2>标题</h2>', '<blockquote>', '<strong>引用</strong>', '<ul>', '<code style="font-family: monospace">代码</code>', '<a href="https://example.net/">正文</a>', '&lt;div&gt;']) {
     expect(html).toContain(tag)
   }
   for (const text of ['![图片](images/01.png)', '![remote](https://example.org/a.png)', '[链接](./local)', '[链接](https://name@example.org/)']) {
