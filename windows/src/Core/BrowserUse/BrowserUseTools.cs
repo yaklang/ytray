@@ -161,7 +161,7 @@ namespace YTray.Core.BrowserUse
                 fields["wait_for"] = Observe["wait_for"]!.DeepClone();
                 description += " Returns an observation by default. Set observe_after=false to skip it.";
             }
-            return new JObject
+            return McpToolTitles.AddTo(new JObject
             {
                 ["name"] = Prefix + name, ["description"] = description,
                 ["inputSchema"] = new JObject
@@ -170,7 +170,7 @@ namespace YTray.Core.BrowserUse
                     ["required"] = new JArray(required),
                 },
                 ["annotations"] = new JObject { ["readOnlyHint"] = readOnly, ["openWorldHint"] = true },
-            };
+            });
         }
 
         internal static bool AllowsHandoffPrompt(string? name) => name is "browser_request_handoff" or "browser_open"

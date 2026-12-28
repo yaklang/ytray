@@ -425,7 +425,7 @@ final class YTrayMCPRouter {
                 ),
                 readOnly: false
             ),
-        ]
+        ].map(MCPToolTitles.localized)
     }
 
     private var instanceIDProperty: [String: [String: Any]] {

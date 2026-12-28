@@ -21,6 +21,27 @@ namespace YTray.Tests
     public class SystemControlTests
     {
         [TestMethod, TestCategory("ControlProtocol")]
+        public void PublicToolsExposeBilingualTitles()
+        {
+            using var controller = new SystemControlController(Path.Combine(Path.GetTempPath(), "ytray-titles-" + Guid.NewGuid().ToString("N")));
+            var tools = BrowserUseTools.Definitions.Concat(controller.Tools()).OfType<JObject>().ToArray();
+            foreach (var tool in tools)
+            {
+                var name = tool.Value<string>("name");
+                var titles = (JObject?)tool["_meta"]?["yaklang.com/titleI18n"];
+                Assert.IsNotNull(titles, name);
+                var en = titles!.Value<string>("en");
+                var zh = titles.Value<string>("zh");
+                Assert.IsFalse(string.IsNullOrWhiteSpace(en) || string.IsNullOrWhiteSpace(zh), name);
+                Assert.AreEqual(en, tool.Value<string>("title"), name);
+                Assert.AreNotEqual(en, zh, name);
+                Assert.IsNull(tool["inputSchema"]?["properties"]?["_meta"], name);
+            }
+            var tabs = tools.Single(t => t.Value<string>("name") == "browser_list_pages");
+            Assert.AreEqual("查看浏览器标签页", (string?)tabs["_meta"]?["yaklang.com/titleI18n"]?["zh"]);
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
         public void GatewayCanRebindWhileRedirectedChildIsStillRunning()
         {
             var root = Path.Combine(Path.GetTempPath(), "ytray-control-rebind-" + Guid.NewGuid().ToString("N"));

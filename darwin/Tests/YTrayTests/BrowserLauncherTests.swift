@@ -549,6 +549,17 @@ final class BrowserLauncherTests: XCTestCase {
         let toolsResponse = await router.handle(body: listToolsBody)
         let toolsText = String(decoding: toolsResponse.body, as: UTF8.self)
         XCTAssertEqual(toolsResponse.status, 200)
+        let desktop = DesktopNativeTools.definitions + [["name": "system_status"], ["name": "end_session"]]
+        for tool in router.toolDefinitions + desktop.map(MCPToolTitles.localized) {
+            let name = try XCTUnwrap(tool["name"] as? String)
+            let meta = try XCTUnwrap(tool["_meta"] as? [String: Any], name)
+            let titles = try XCTUnwrap(meta["yaklang.com/titleI18n"] as? [String: String], name)
+            let en = try XCTUnwrap(titles["en"], name)
+            let zh = try XCTUnwrap(titles["zh"], name)
+            XCTAssertEqual(tool["title"] as? String, en, name)
+            XCTAssertFalse(zh.isEmpty || en.isEmpty || en == zh, name)
+            if name == "browser_list_pages" { XCTAssertEqual(zh, "查看浏览器标签页") }
+        }
         for name in ["list_instances", "get_cdp_info", "get_page_content", "evaluate_javascript",
                      "browser_list_instances", "browser_list_pages", "browser_open", "browser_observe", "browser_click",
                      "browser_type", "browser_scroll", "browser_verify_action", "browser_request_handoff",
