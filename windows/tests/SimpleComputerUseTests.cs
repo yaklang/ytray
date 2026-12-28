@@ -21,6 +21,34 @@ namespace YTray.Tests
     public class SimpleComputerUseTests
     {
         [TestMethod, TestCategory("ControlProtocol")]
+        public void RefreshedControlMustStillMatchTheValueBeforeMutation()
+        {
+            var previous = new JObject { ["role"] = "Edit", ["value"] = "draft ", ["element_token"] = "a", ["frame"] = new JObject() };
+            var current = (JObject)previous.DeepClone();
+            var view = new JObject { ["elements"] = new JArray(current) };
+            JObject Match(string action) => SystemControlController.MatchControl(view, previous, action);
+
+            Assert.AreSame(current, Match("type_text"));
+            current["value"] = "draft";
+            Assert.ThrowsExactly<ControlException>(() => Match("type_text"));
+            Assert.AreSame(current, Match("scroll"));
+            current["element_token"] = "b";
+            current["value"] = "draft ";
+            Assert.AreSame(current, Match("type_text"));
+            previous["value_truncated"] = true;
+            Assert.ThrowsExactly<ControlException>(() => Match("type_text"));
+
+            previous["role"] = current["role"] = "CheckBox";
+            previous["checked"] = current["checked"] = false;
+            Assert.AreSame(current, Match("click"));
+            current["indeterminate"] = true;
+            Assert.ThrowsExactly<ControlException>(() => Match("click"));
+            current.Remove("indeterminate");
+            current["checked"] = true;
+            Assert.ThrowsExactly<ControlException>(() => Match("click"));
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
         public void UserInputStopsTheNextBatchWithoutReleasingUnsentKeys()
         {
             uint tick = 1;
@@ -231,6 +259,41 @@ namespace YTray.Tests
                 Assert.AreEqual(0, ReadFixture().Value<int>("submissions"));
                 AssertOkay(await WriteText("", replace: true));
                 Assert.AreEqual("", ReadFixture().Value<string>("text"));
+                // Simulate changes by another actor without changing the label, HWND or bounds.
+                async Task Revise() {
+                    File.WriteAllText(stateFile + ".revise", "");
+                    for (var i = 0; i < 40 && File.Exists(stateFile + ".revise"); ++i) await Task.Delay(50);
+                    await Task.Delay(100);
+                    Assert.AreEqual("Local revision", ReadFixture().Value<string>("text"));
+                }
+                var stale = await Target(@"\[(\d+)\] Edit.*Message");
+                await Revise();
+                stale["replace"] = true;
+                stale["text"] = "Outdated";
+                var conflict = await controller.CallAsync("type_text", stale);
+                Assert.AreEqual("ElementChanged", (string?)conflict["structuredContent"]?["error"]?["code"]);
+                Assert.AreEqual("NotStarted", (string?)conflict["structuredContent"]?["execution_state"]);
+                Assert.AreEqual("Local revision", ReadFixture().Value<string>("text"));
+                StringAssert.Contains(Text(conflict), "Local revision");
+
+                var toggle = await Target(@"\[(\d+)\] CheckBox.*Notify");
+                AssertOkay(await controller.CallAsync("click", toggle));
+                Assert.IsFalse(ReadFixture().Value<bool>("notify"));
+                toggle = await Target(@"\[(\d+)\] CheckBox.*Notify");
+                await Revise();
+                var changed = await controller.CallAsync("click", toggle);
+                Assert.AreEqual("ElementChanged", (string?)changed["structuredContent"]?["error"]?["code"]);
+                Assert.IsTrue(ReadFixture().Value<bool>("notify"));
+
+                // An app may silently normalize a write. Its actual value wins.
+                File.WriteAllText(stateFile + ".trim", "");
+                var normalized = await WriteText("  ticket  ", replace: false);
+                Assert.AreEqual("TextNotVerified", (string?)normalized["structuredContent"]?["error"]?["code"]);
+                Assert.AreEqual("Unknown", (string?)normalized["structuredContent"]?["execution_state"]);
+                Assert.AreEqual(false, (bool?)normalized["structuredContent"]?["automatic_replay_allowed"]);
+                Assert.AreEqual("Local revision  ticket", ReadFixture().Value<string>("text"));
+                StringAssert.Contains(Text(normalized), "Local revision  ticket");
+                File.Delete(stateFile + ".trim");
                 // A delayed query may publish its final probe directly. Its state
                 // and index must still resolve to the newly labelled button.
                 async Task Rename() {

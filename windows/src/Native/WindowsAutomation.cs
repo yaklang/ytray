@@ -95,7 +95,7 @@ namespace YTray.Native
         {
             void RangeFromPoint(); void RangeFromChild();
             ITextRangeArray? GetSelection();
-            void GetVisibleRanges(); void DocumentRange();
+            void GetVisibleRanges(); ITextRange? DocumentRange();
             int SupportedTextSelection();
         }
         [ComImport, Guid("ce4ae76a-e717-4c98-81ea-47371d028eb6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

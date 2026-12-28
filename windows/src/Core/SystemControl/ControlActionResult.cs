@@ -47,6 +47,19 @@ namespace YTray.Core.SystemControl
             return result;
         }
 
+        // Both dispatch failures and rejected inputs can return a fresh
+        // observation. Put the delivery state before a potentially long view.
+        internal static string FailureText(JObject error, string text, bool action)
+        {
+            var notice = (string?)error["execution_state"] switch {
+                "NotStarted" => "动作未开始，请核对前提。",
+                "Completed" => "动作已执行，请核对实际效果，不要重复执行。",
+                _ => "动作结果未确认，可能已生效。请先核对实际效果，不要重复执行。"
+            };
+            var reason = (string?)error["message"] ?? "";
+            return (action ? notice + "\n" : "") + (reason.Length != 0 && !text.StartsWith(reason, StringComparison.Ordinal) ? reason + "\n" : "") + text;
+        }
+
         internal static JObject ActionError(JObject action, string step)
         {
             var state = action["structuredContent"] as JObject ?? new JObject();

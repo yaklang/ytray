@@ -25,7 +25,7 @@ namespace YTray.Native
         private readonly WindowUpdates _updates = new WindowUpdates();
         private readonly WindowsClickVerification _clickVerification = new WindowsClickVerification();
         private static readonly int[] LayoutProperties = { 30001, 30003, 30005, 30008, 30010, 30011, 30022 };
-        private static readonly int[] DetailProperties = { 30019, 30045, 30070, 30079, 30086, 30093 };
+        private static readonly int[] DetailProperties = { 30019, 30045, 30046, 30070, 30079, 30086, 30093 };
         private static readonly (int Property, string Pattern)[] InspectionPatterns = {
             (30031, "Invoke"), (30034, "Scroll"), (30036, "SelectionItem"), (30040, "Text"), (30041, "Toggle"), (30043, "Value")
         };
@@ -165,7 +165,7 @@ namespace YTray.Native
             if (inspection) {
                 cache.AddProperty(30009); // IsKeyboardFocusable
                 foreach (var pattern in InspectionPatterns) cache.AddProperty(pattern.Property);
-            }
+            } else cache.AddProperty(30043); // IsValuePatternAvailable
             var depthLimited = false;
             (JArray Elements, Dictionary<string, IElement> Lookup, JObject Details) ReadView(IWalker walker, bool rawView)
             {
@@ -319,9 +319,36 @@ namespace YTray.Native
             if ((role == "TreeItem" || role == "ComboBox") && element.Cached(30070) is int expanded && expanded != 3) row["expanded"] = expanded == 1 || expanded == 2;
             if (element.Cached(30019) is true) return;
             var value = element.Cached(30045) as string;
-            if (string.IsNullOrEmpty(value)) value = element.Cached(30093) as string;
-            if (!string.IsNullOrEmpty(value)) row["value"] = Clip(value!, 2000);
+            // Advisory only. The action still verifies the current value,
+            // identity, password flag and write access before dispatch.
+            // Unsupported UIA properties can return default values ("" and false).
+            if (element.Cached(30043) is true && value != null && element.Cached(30019) is false && element.Cached(30046) is false)
+                row["background_input_candidate"] = true;
+            if (role is "Edit" or "Document" && value != null && element.Cached(30019) is false && element.Cached(30046) is false) {
+                if (role == "Document") row["editable_value"] = true;
+                value = FieldText(element, value);
+            } else if (string.IsNullOrEmpty(value)) value = element.Cached(30093) as string;
+            if (!string.IsNullOrEmpty(value)) {
+                row["value"] = Clip(value!, 2000);
+                if (value!.Length > 2000) row["value_truncated"] = true;
+            }
         }
+        // Some UIA providers expose the end-of-document marker only through
+        // ValuePattern. A trailing CR alone is not proof of such a marker.
+        internal static string ConfirmFieldText(string raw, string? document) =>
+            document != null && raw.Length == document.Length + 1 && raw.EndsWith("\r", StringComparison.Ordinal)
+                && raw.StartsWith(document, StringComparison.Ordinal) ? document : raw;
+
+        private static string FieldText(IElement element, string raw)
+        {
+            if (raw.Length > 32000 || !raw.EndsWith("\r", StringComparison.Ordinal)) return raw;
+            try {
+                if (element.Pattern(10014) is ITextPattern pattern)
+                    return ConfirmFieldText(raw, pattern.DocumentRange()?.GetText(raw.Length));
+            } catch (COMException) { }
+            return raw;
+        }
+
         private JObject Act(string method, WindowsControlTarget? target, JObject args, WaitHandle? cancellation, Action<string> stage)
         {
             ControlCancellation.Check(cancellation);
@@ -425,7 +452,7 @@ namespace YTray.Native
             if (foreground && target != null) target.Revalidate(requireGeometry: true);
             var watch = compact != null && target != null;
             string? verifiedCaret = null;
-            string? replacement = null;
+            string? expectedText = null;
             try {
                 if (observedBounds != null) {
                     var liveBounds = target == null ? System.Windows.Forms.Screen.PrimaryScreen!.Bounds : Bounds(WindowsControlTarget.ReadBounds(window));
@@ -475,16 +502,18 @@ namespace YTray.Native
                         if (!foreground) {
                             var replace = compact?["replace"]?.Value<bool>() == true;
                             if (postCharacters || element == null || !TryPattern<IValue>(element, 10002, out var value)
-                                || element.Current(30046) is not false || (replace && element.Current(30019) is true)
+                                || element.Cached(30019) is not false || element.Current(30019) is not false
+                                || element.Current(30046) is not false || element.Cached(30045) is not string observedText
                                 || element.Current(30045) is not string currentText)
-                                throw new ControlException("BackgroundUnavailable", "后台输入需要可读、可写的文本控件。请选择输入框的控件编号，或显式指定 foreground。");
+                                throw new ControlException("BackgroundUnavailable", "该目标不支持已验证的后台输入。只有确认另一个可写控件就是所需字段时才能改用它。不要试写相邻控件。未经授权不得切换到前台。");
+                            // Compare UIA's original value, not the shortened text shown in the prompt.
+                            if (!string.Equals(currentText, observedText, StringComparison.Ordinal))
+                                throw new ControlException("ElementChanged", "观察后输入框内容已变化，未写入。请核对最新内容。");
+                            expectedText = replace ? text : FieldText(element, currentText) + text;
                             stage("type_text");
                             ControlCancellation.Check(cancellation);
-                            if (replace) {
-                                try { value!.SetValue(text); }
-                                catch (COMException) { throw UnverifiedReplacement(); }
-                                replacement = text;
-                            } else value!.SetValue(currentText + text);
+                            try { value!.SetValue(expectedText); }
+                            catch (COMException) { throw UnverifiedText(); }
                             break;
                         }
                         if (compact != null) {
@@ -541,12 +570,13 @@ namespace YTray.Native
                     outcome["_change_wait_ms"] = wait.ElapsedMilliseconds;
                     outcome["_state_waited"] = true;
                 }
-                if (replacement != null) {
+                if (expectedText != null) {
                     ControlCancellation.Check(cancellation, dispatched: true);
                     try {
-                        if (!string.Equals(element!.Current(30045) as string, replacement, StringComparison.Ordinal))
-                            throw UnverifiedReplacement();
-                    } catch (COMException) { throw UnverifiedReplacement(); }
+                        if (element!.Current(30019) is not false || element.Current(30045) is not string actual
+                            || !string.Equals(FieldText(element, actual), expectedText, StringComparison.Ordinal))
+                            throw UnverifiedText();
+                    } catch (COMException) { throw UnverifiedText(); }
                 }
                 feedback.Complete();
                 return ControlJson.Result(outcome);
@@ -555,8 +585,8 @@ namespace YTray.Native
             }
         }
 
-        private static ControlException UnverifiedReplacement() =>
-            new ControlException("TextNotVerified", "未能确认后台替换后的文本，请重新观察控件再继续。", "Unknown");
+        private static ControlException UnverifiedText() =>
+            new ControlException("TextNotVerified", "未能确认后台输入后的完整文本，请核对当前值，不要重复输入。", "Unknown");
 
         private Rectangle ValidateObservedElement(IElement element, JObject expected)
         {
@@ -565,6 +595,9 @@ namespace YTray.Native
             var live = element.BuildUpdatedCache(cache);
             if (live.Cached(30010) is bool enabled && !enabled)
                 throw new ControlException("ElementDisabled", "控件当前不可用");
+            if ((string?)expected["role"] == "CheckBox" && element.Cached(30086) is int observedToggle
+                && !Equals(element.Current(30086), observedToggle))
+                throw new ControlException("ElementChanged", "观察后复选框状态已变化，未切换。请核对最新状态。");
             var role = Role(Convert.ToInt32(live.Cached(30003)));
             var automationId = live.Cached(30011) as string ?? "";
             var label = Clip(live.Cached(30005) as string ?? "", 2000);
