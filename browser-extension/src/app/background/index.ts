@@ -1,4 +1,5 @@
 import { browser, type Browser } from 'wxt/browser';
+declare const __YTRAY_EXTENSION_VERSION__: string
 import { bindLaunchTarget, hasNativeEngineTarget } from '@/features/engine-bridge/launch-target';
 import {
   clearNetworkRequests, exportNetworkRequest, listNetworkRequests, networkCaptureStatus,
@@ -461,6 +462,8 @@ async function handleRequest(request: ExtensionRequest, sender: Browser.runtime.
       else engineBridge.disconnect();
       return ok(state);
     }
+    case 'bridge.worker.version':
+      return ok({ version: __YTRAY_EXTENSION_VERSION__ })
     case 'bridge.managed-instance.bind':
     case 'bridge.managed-instance.bind.v2': {
       const senderURL = sender.url ? new URL(sender.url) : undefined;

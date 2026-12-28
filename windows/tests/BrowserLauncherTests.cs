@@ -602,7 +602,7 @@ namespace YTray.Tests
         }
 
         [TestMethod]
-        public void ManagedBrowserPreservesConfiguredFeaturesWhenEnablingBackgroundPreviews()
+        public void ManagedBrowserPreservesFeaturesAndRestoresWithoutAnExtraBlankTab()
         {
             var extension = Path.Combine(Path.GetTempPath(), "ytray-preview-flags-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(extension);
@@ -617,6 +617,14 @@ namespace YTray.Tests
                 var instanceId = Guid.NewGuid();
                 List<string> Arguments(LaunchMode mode) => BrowserLauncher.BuildArguments(mode, settings, "/tmp/profile", 9667,
                     plugins, BrowserKind.ChromeForTesting, managedInstanceId: instanceId, deferExtensionStartup: true);
+
+                var restored = BrowserLauncher.BuildArguments(LaunchMode.Quick, settings, "/tmp/profile", 9667,
+                    plugins, BrowserKind.ChromeForTesting, restoreLastSession: true, managedInstanceId: instanceId,
+                    instanceBadge: "A", isNewProfile: false, deferExtensionStartup: true);
+                Assert.IsTrue(restored.Contains("--restore-last-session"));
+                Assert.IsFalse(restored.Contains("about:blank"));
+                Assert.IsFalse(restored.Any(arg => arg.StartsWith("chrome-extension://", StringComparison.Ordinal)));
+                Assert.IsTrue(Arguments(LaunchMode.Quick).Contains("about:blank"));
 
                 var args = Arguments(LaunchMode.Quick);
                 Assert.AreEqual("--enable-features=ExistingFeature<Trial,CDPScreenshotNewSurface",

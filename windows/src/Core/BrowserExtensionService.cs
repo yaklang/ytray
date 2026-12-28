@@ -16,7 +16,13 @@ namespace YTray.Core
 {
     internal sealed class ExtensionLoadingException : Exception
     {
-        internal ExtensionLoadingException(string message, Exception? inner = null) : base(message, inner) { }
+        internal bool Disabled { get; }
+        internal bool RequiresReload { get; }
+        internal ExtensionLoadingException(string message, Exception? inner = null, bool disabled = false, bool requiresReload = false) : base(message, inner)
+        {
+            Disabled = disabled;
+            RequiresReload = requiresReload;
+        }
     }
 
     internal sealed class DevToolsCommandException : Exception
@@ -205,11 +211,15 @@ namespace YTray.Core
                         if (!enabled)
                         {
                             DiagnosticLog.Info("extension.verify", "id=" + id + "; observed=" + verified?.ToString(Formatting.None));
+                            if (verified?.OfType<JObject>().Any(item => item["id"]?.Value<string>() == id
+                                && Matches(item, path) && item["enabled"]?.Value<bool>() == false) == true)
+                                throw new ExtensionLoadingException("浏览器已停用插件 " + Path.GetFileName(path), disabled: true);
                             throw new IOException("浏览器未确认插件已启用");
                         }
                     }
                     DiagnosticLog.Info("extension.load", $"CDP loaded extension={id}");
                 }
+                catch (ExtensionLoadingException) { throw; }
                 catch (DevToolsCommandException ex) when (ex.IsUnavailable && installed == null && legacyLoadingExpected)
                 {
                     // Older browsers lack this experimental domain; retain their existing CLI support.

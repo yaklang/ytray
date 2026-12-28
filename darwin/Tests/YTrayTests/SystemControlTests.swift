@@ -259,8 +259,10 @@ final class SystemControlTests: XCTestCase {
         let action = Task { try await controller.perform("list_apps") }
         try await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertTrue(controller.busy)
-        let approved = await controller.confirmFileAccess { XCTFail("Prompt interrupted a desktop operation"); return true }
-        XCTAssertFalse(approved)
+        do {
+            _ = try await controller.confirmFileAccess { XCTFail("Prompt interrupted a desktop operation"); return true }
+            XCTFail("Busy controller accepted a file request")
+        } catch MCPFileApproval.Failure.unavailable { }
         do { _ = try await controller.perform("list_windows"); XCTFail("Concurrent call admitted") } catch { }
         controller.stop()
         await controller.start()

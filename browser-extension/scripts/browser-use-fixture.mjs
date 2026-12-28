@@ -89,6 +89,11 @@ export async function startBrowserUseFixture() {
   let writes = 0;
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, 'http://127.0.0.1').pathname.slice(1);
+    if (path === 'source-editor') {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8')
+      response.end('<!doctype html><button>Use rich text editor</button><pre contenteditable="true" aria-label="Source"><br></pre>')
+      return
+    }
     if (path === 'draft') {
       response.setHeader('Content-Type', 'text/html; charset=utf-8');
       response.end(`<!doctype html><label>Body<textarea id="body"></textarea></label>

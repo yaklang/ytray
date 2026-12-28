@@ -248,6 +248,23 @@ namespace YTray.Core
             return values;
         }
 
+        // A restored worker can report the new version while the managed
+        // instance is still binding. Only return a boolean, never the launch URL.
+        internal static bool IsBrowserUseBootstrap(string? url, Guid instance)
+        {
+            if (url == null || !url.StartsWith(BrowserUse.BrowserUseNativeHost.AllowedOrigin + "ytray-bootstrap.html?", StringComparison.Ordinal)
+                || !Uri.TryCreate(url, UriKind.Absolute, out var page)) return false;
+            var query = System.Web.HttpUtility.ParseQueryString(page.Query);
+            return query["manager"] == "ytray" && query["connectionOnly"] == null
+                && Guid.TryParse(query["instanceId"], out var id) && id == instance;
+        }
+
+        internal static async Task<bool> HasBrowserUseBootstrapAsync(int port, Guid instance)
+        {
+            var targets = await PageTargetsAsync(port);
+            return targets?.Any(t => t.type == "page" && IsBrowserUseBootstrap(t.url, instance)) == true;
+        }
+
         private static async Task<List<CdpTarget>?> PageTargetsAsync(int debugPort)
         {
             if (debugPort < 1 || debugPort > 65535) return null;

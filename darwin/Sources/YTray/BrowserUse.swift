@@ -8,10 +8,43 @@ import Darwin
 final class BrowserUse {
     typealias Object = [String: Any]
 
+    static func automaticGroup(_ url: String) -> (site: String, title: String) {
+        let host = URL(string: url)?.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        let title = host.isEmpty ? "YTray" : "YTray · " + host
+        return (host, title.count > 80 ? String(title.prefix(79)) + "…" : title)
+    }
+
     final class Client {
+        private let persistent: Bool
+        private(set) var newDraft = false
+
+        init(persistent: Bool = true) { self.persistent = persistent }
+
+        func protectDraft(_ method: String, _ params: inout Object, supported: Bool) throws {
+            if method == "open" {
+                if let flag = params.removeValue(forKey: "new_draft") {
+                    guard let enable = flag as? Bool else { throw MCPToolError.invalidArguments("new_draft 必须为布尔值") }
+                    if enable {
+                        guard persistent else { throw MCPToolError.unavailable("请初始化并复用 MCP 会话") }
+                        newDraft = true
+                    }
+                }
+                return
+            }
+            guard newDraft else { return }
+            if method == "fill" { throw MCPToolError.invalidArguments("新建草稿请用 detail=editor 观察后逐项输入") }
+            guard ["click", "type", "set_files", "observe", "request_files"].contains(method) else { return }
+            guard supported || method == "observe" else { throw MCPToolError.unavailable("请更新插件后再新建草稿") }
+            if method == "click" { params["draft_only"] = true }
+            if method == "type" || method == "set_files" || (method == "observe" && params["detail"] as? String == "editor") {
+                params["draft_scope"] = editorScope
+            }
+        }
+
+        fileprivate let editorScope = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         fileprivate var waits: [AnyHashable: () -> Void] = [:]
         func cancelWait(_ id: AnyHashable) { waits[id]?() }
-        var groups: [(task: String, instance: UUID, group: UUID)] = []
+        var groups: [(task: String, site: String, instance: UUID, group: UUID)] = []
         private var views: [(view: Object, scope: String, document: String?)] = []
 
         func project(_ view: Object, detail: String, since: String?, scope: String = "") -> Object {
@@ -77,6 +110,7 @@ final class BrowserUse {
         let source: DispatchSourceRead?
         let channel: String?
         let channelTicket: String?
+        let supportsEditorSwitch: Bool
         var pages: [String: Peer] = [:]
         var openingOrigin: String?
         var buffer = Data()
@@ -87,12 +121,16 @@ final class BrowserUse {
         let openerActionID: String?
         let groupID: UUID?
         let groupName: String
+        let extensionVersion: String
         let supportsFiles: Bool
         let supportsAppend: Bool
+        let supportsNewDraft: Bool
+        let supportsMarkdownPaste: Bool
         let supportsFill: Bool
         let supportsTargetedObservation: Bool
         var document = 0
         var capture: String?
+        var draftFilesScope: String?
         var captureFrame = 0
         var touched = false
         var stopped = false
@@ -103,6 +141,7 @@ final class BrowserUse {
         init(instance: UUID, id: String, hello: Object, socket: FileHandle, channel: String? = nil) {
             self.channel = channel
             // NativeControlServer has verified this instance and ticket.
+            self.supportsEditorSwitch = hello["editor_switch"] as? Bool == true
             self.channelTicket = hello["type"] as? String == "instance" && hello["page_channels"] as? Bool == true
                 ? hello["managed_ticket"] as? String : nil
             self.instance = instance
@@ -112,9 +151,12 @@ final class BrowserUse {
             self.openerActionID = hello["opener_action_id"] as? String
             self.groupID = UUID(uuidString: hello["group_id"] as? String ?? "")
             self.groupName = String((hello["group_name"] as? String ?? "").prefix(80))
+            self.extensionVersion = String((hello["extension_version"] as? String ?? "").prefix(32))
             self.supportsFiles = hello["file_transfer"] as? Bool == true
             self.supportsTargetedObservation = hello["targeted_observation"] as? Bool == true
             self.supportsFill = hello["form_fill"] as? Bool == true
+            self.supportsNewDraft = hello["new_draft"] as? Bool == true && hello["action_evidence"] as? Bool == true
+            self.supportsMarkdownPaste = hello["markdown_paste"] as? Bool == true
             self.supportsAppend = hello["append_input"] as? Bool == true
             self.title = String((hello["title"] as? String ?? "").prefix(160))
             self.url = hello["url"] as? String ?? ""
@@ -146,6 +188,7 @@ final class BrowserUse {
         var summary: Object {
             var item: Object = ["instance_id": instance.uuidString, "page_id": id, "title": title, "state": state]
             item["query_supported"] = supportsTargetedObservation
+            if !extensionVersion.isEmpty { item["extension_version"] = extensionVersion }
             if let groupID {
                 item["group_id"] = groupID.uuidString.lowercased()
                 item["group_name"] = groupName
@@ -190,7 +233,7 @@ final class BrowserUse {
     private var finished: [Object] = []
     private var sequence = 0
     private var sharingFiles = false
-    typealias FileConfirmation = @MainActor (String, [String]) async -> Bool
+    typealias FileConfirmation = @MainActor (String, [String]) async throws -> Bool
 
     private let prefix = "p" + UUID().uuidString.prefix(8).lowercased() + "-"
 
@@ -502,8 +545,8 @@ final class BrowserUse {
         let document = page.document
         sharingFiles = true
         defer { sharingFiles = false }
-        guard await confirmFiles(origin, paths) else {
-            throw MCPToolError.unavailable("未授权文件共享，请勿自动重试")
+        guard try await confirmFiles(origin, paths) else {
+            throw MCPFileApproval.Failure.denied
         }
         func check() throws {
             try Task.checkCancellation()
@@ -536,7 +579,7 @@ final class BrowserUse {
         return ["files": files, "status": "prepared", "page_id": page.id]
     }
 
-    func call(_ name: String, arguments: Object, client: Client = Client(), request: AnyHashable? = nil, confirmFiles: FileConfirmation = { _, _ in false }) async throws -> Object {
+    func call(_ name: String, arguments: Object, client: Client = Client(persistent: false), request: AnyHashable? = nil, confirmFiles: FileConfirmation = { _, _ in false }) async throws -> Object {
         if let value = arguments["wait_for"] {
             guard let text = value as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   text.utf16.count <= 160, arguments["observe_after"] as? Bool != false else {
@@ -544,7 +587,14 @@ final class BrowserUse {
             }
         }
         var input = arguments
-        if name == "browser_observe" {
+        input.removeValue(forKey: "probe_toolbar")
+        if name == "browser_probe_toolbar" {
+            guard input["query"] != nil, Set(input.keys) == Set(["page_id", "query"]) else {
+                throw MCPToolError.invalidArguments("请提供 page_id 和 query")
+            }
+            input["probe_toolbar"] = true
+        }
+        if name == "browser_observe" || name == "browser_probe_toolbar" {
             if let value = input["query"] {
                 guard let query = value as? String, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       query.utf16.count <= 160, input["wait_for"] == nil else {
@@ -552,16 +602,17 @@ final class BrowserUse {
                 }
             }
             let since = input.removeValue(forKey: "since_capture") as? String
-            let detail = input.removeValue(forKey: "detail") as? String ?? (since == nil ? "full" : "changes")
-            guard ["full", "summary", "interactive", "changes", "delta"].contains(detail) else {
+            let fallback = client.newDraft && input["query"] == nil ? "editor" : "full"
+            let detail = input.removeValue(forKey: "detail") as? String ?? (since == nil ? fallback : "changes")
+            guard ["full", "summary", "interactive", "editor", "changes", "delta"].contains(detail) else {
                 throw MCPToolError.invalidArguments("请使用有效的 detail")
             }
             input["document_scope"] = true
-            if detail == "summary" { input["detail"] = detail }
+            if detail == "summary" || detail == "editor" { input["detail"] = detail }
             let scope = (input["query"] as? String).map { "query:" + $0 }
                 ?? (input["wait_for"] as? String).map { "wait:" + $0 } ?? ""
             do {
-                let view = try await perform(name, arguments: input, client: client, confirmFiles: confirmFiles, request: request)
+                let view = try await perform("browser_observe", arguments: input, client: client, confirmFiles: confirmFiles, request: request)
                 let generation = peers[input["page_id"] as? String ?? ""]?.handoffGeneration ?? 0
                 return client.project(view, detail: detail, since: since, scope: "\(generation)/" + scope)
             } catch is WaitCancelled {
@@ -580,6 +631,11 @@ final class BrowserUse {
         guard let action = result["action_id"] as? String, result["handoff_id"] == nil,
               result["status"] as? String != "unverified",
               let id = result["page_id"] as? String, let source = peers[id] else { return result }
+        if result["switch_to"] != nil && result["new_tab"] as? String == "observed" { return result }
+        if result["switch_to"] != nil || input["switch_action_id"] != nil ||
+            (client.newDraft && (name == "browser_type" || name == "browser_set_files")) {
+            read["detail"] = "editor"
+        }
         var page = source
         if let target = result["opened_page_id"] as? String {
             guard let opened = peers[target], target != id, opened.instance == source.instance,
@@ -620,14 +676,14 @@ final class BrowserUse {
     private func perform(_ name: String, arguments: Object, client: Client, confirmFiles: FileConfirmation, request: AnyHashable? = nil) async throws -> Object {
         let method = String(name.dropFirst("browser_".count))
         let instance = arguments["instance_id"] as? String
-        if let instance, UUID(uuidString: instance) == nil { throw MCPToolError.invalidArguments("无效的 instance_id") }
+        if let instance, UUID(uuidString: instance) == nil { throw MCPToolError.invalidArguments("请从 browser_list_instances 复制完整 UUID，首次 browser_list_pages 请传 {}") }
         let matching = peers.values.filter { instance == nil || $0.instance == UUID(uuidString: instance ?? "") }
         switch method {
         case "list_pages":
             let group = UUID(uuidString: arguments["group_id"] as? String ?? "")
             if arguments["group_id"] != nil && group == nil { throw MCPToolError.invalidArguments("无效的 group_id") }
             let pages = matching.filter { $0.id.hasPrefix("p") && (group == nil || $0.groupID == group) }
-            return ["pages": pages.map { page -> Object in
+            let shared = pages.map { page -> Object in
                 var info = page.summary
                 info["url"] = page.url
                 if group != nil {
@@ -638,7 +694,12 @@ final class BrowserUse {
                     }
                 }
                 return info
-            }]
+            }
+            var listing: Object = ["pages": shared]
+            if group == nil && !shared.isEmpty {
+                listing["hint"] = "Only shared tabs are listed. Restored background tabs may be absent. For a missing site, use browser_open with a confirmed URL in the same instance."
+            }
+            return listing
         case "open":
             if let group = arguments["group_id"] as? String {
                 guard instance != nil, arguments["group_name"] == nil, UUID(uuidString: group) != nil else {
@@ -646,24 +707,48 @@ final class BrowserUse {
                 }
             }
             var params = arguments
+            try client.protectDraft(method, &params, supported: true)
+            params.removeValue(forKey: "automatic_groups")
             let task = params.removeValue(forKey: "task_id") as? String ?? ""
             if arguments["task_id"] != nil && (task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || task.count > 96) {
                 throw MCPToolError.invalidArguments("无效的 task_id")
             }
-            let automatic = params["group_name"] == nil && params["group_id"] == nil
+            let switching = arguments["switch_action_id"] != nil
+            if switching {
+                guard instance != nil, arguments["group_name"] == nil, arguments["task_id"] == nil,
+                      let action = arguments["switch_action_id"] as? String,
+                      action.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
+                    throw MCPToolError.invalidArguments("请使用点击返回的 switch_target")
+                }
+                if params["group_id"] == nil {
+                    guard let click = receipts.last(where: { $0.id == action }), click.method == "click",
+                          peers[click.page.id] === click.page, click.page.instance == instance.flatMap(UUID.init(uuidString:)),
+                          click.page.document == click.document, !click.page.stopped, click.page.handoff == nil else {
+                        throw MCPToolError.unavailable("编辑器切换的来源页已不可用")
+                    }
+                    params["group_id"] = click.page.groupID?.uuidString.lowercased()
+                }
+            }
+            let automatic = !switching && params["group_name"] == nil && params["group_id"] == nil
+            let (site, title) = Self.automaticGroup(arguments["url"] as? String ?? "")
             if automatic {
-                let preferred = instance.flatMap(UUID.init(uuidString:))
-                if let previous = client.groups.first(where: { $0.task == task && (preferred == nil || $0.instance == preferred) }) {
+                let preferred = instance.flatMap(UUID.init(uuidString:)) ?? client.groups.first(where: { $0.task == task })?.instance
+                if let preferred { params["instance_id"] = preferred.uuidString.lowercased() }
+                if let previous = client.groups.first(where: { $0.task == task && $0.site == site && $0.instance == preferred }) {
                     params["group_id"] = previous.group.uuidString.lowercased()
-                    params["instance_id"] = previous.instance.uuidString.lowercased()
                 } else {
-                    params["group_name"] = "YTray · " + UUID().uuidString.lowercased().prefix(6)
+                    params["group_name"] = title
+                    params["automatic_groups"] = client.groups.filter { $0.task == task && $0.instance == preferred }
+                        .map { $0.group.uuidString.lowercased() }
                 }
             }
             let target = (params["instance_id"] as? String).flatMap(UUID.init(uuidString:))
             let browsers = matching.filter { $0.id == $0.instance.uuidString && (target == nil || $0.instance == target) }
             guard browsers.count == 1, let browser = browsers.first else {
                 throw MCPToolError.unavailable("请从 YTray 启动带新版插件的浏览器，有多个实例时指定 instance_id")
+            }
+            if switching && !browser.supportsEditorSwitch {
+                throw MCPToolError.unavailable("请更新浏览器插件后再接入编辑器标签页")
             }
             let action = reference()
             let started = DispatchTime.now().uptimeNanoseconds
@@ -680,13 +765,14 @@ final class BrowserUse {
                 throw MCPToolError.unavailable("无法确认打开的标签页，请先列出页面")
             }
             if automatic, let group = page.groupID {
-                client.groups.removeAll { $0.task == task && $0.instance == browser.instance }
-                client.groups.insert((task, browser.instance, group), at: 0)
+                client.groups.removeAll { $0.task == task && $0.site == site && $0.instance == browser.instance }
+                client.groups.insert((task, site, browser.instance, group), at: 0)
                 if client.groups.count > 64 { client.groups.removeLast() }
             }
             page.touched = true
             remember(Receipt(id: action, page: page, method: method, started: started))
             var result = page.summary
+            if client.newDraft { result["new_draft"] = true }
             result["url"] = page.url
             result["action_id"] = action
             return result
@@ -711,6 +797,13 @@ final class BrowserUse {
             return pause(page, reason: arguments["reason"] as? String ?? "manual")
         }
         guard page.pending == nil else { throw MCPToolError.unavailable("页面正在操作") }
+        try client.protectDraft(method, &params, supported: page.supportsNewDraft)
+        if method == "type", let format = arguments["format"] {
+            guard format as? String == "markdown", arguments["input_method"] == nil, arguments["mode"] as? String != "insert" else {
+                throw MCPToolError.invalidArguments("格式粘贴只支持空白正文和追加")
+            }
+            guard page.supportsMarkdownPaste else { throw MCPToolError.unavailable("请更新插件后再粘贴富文本") }
+        }
         if ["request_files", "set_files"].contains(method) && !page.supportsFiles
             || (method == "type" && arguments["mode"] as? String == "append" && !page.supportsAppend) {
             throw MCPToolError.unavailable("请更新插件后再使用此操作")
@@ -727,6 +820,9 @@ final class BrowserUse {
             }
         }
         if method == "request_files" {
+            if client.newDraft && page.draftFilesScope != client.editorScope {
+                throw MCPToolError.invalidArguments("未申请文件。用 detail=editor 核对标题、正文及可编辑框架，确认 blank_body 或 body_present 后再申请。")
+            }
             let result = try await shareFiles(page, arguments: arguments, confirmFiles: confirmFiles)
             page.fileOwner = client
             page.approvedFileIDs = Set((result["files"] as? [Object] ?? []).compactMap { $0["file_id"] as? String })
@@ -737,6 +833,10 @@ final class BrowserUse {
                   page.fileOwner === client, Set(ids).isSubset(of: page.approvedFileIDs),
                   Set(ids).count == ids.count, ids.allSatisfy({ $0.utf8.count == 32 && $0.allSatisfy({ $0.isHexDigit }) })
             else { throw MCPToolError.invalidArguments("请使用本页已授权的文件 ID") }
+        }
+        if (method == "observe" && params["detail"] as? String == "editor")
+            || (method == "click" && params["draft_only"] as? Bool == true) {
+            params["editor_scope"] = client.editorScope
         }
         let mutation = ["click", "type", "fill", "scroll", "set_files"].contains(method)
         var receipt: Receipt?
@@ -795,6 +895,8 @@ final class BrowserUse {
             guard document == page.document, (result["capture_id"] as? String) == (params["capture_id"] as? String)
                 else { throw MCPToolError.unavailable("页面已变化，请重新观察") }
             page.capture = result["capture_id"] as? String
+            page.draftFilesScope = ["blank_body", "body_present"].contains(result["draft_state"] as? String ?? "")
+                ? params["draft_scope"] as? String : nil
             page.captureFrame = result["frame_id"] as? Int ?? 0
         }
         result["page_id"] = pageID

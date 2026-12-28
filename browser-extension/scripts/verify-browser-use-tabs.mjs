@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
-import { verifyBrowserFiles } from './verify-browser-files.mjs';
+import { verifyBrowserFiles, verifyDraftPaste } from './verify-browser-files.mjs';
 import { verifyLiveTargets } from './verify-live-targets.mjs';
 import { startBrowserUseFixture } from './browser-use-fixture.mjs';
 import { resolveChromiumPath } from './resolve-chromium.mjs';
@@ -21,6 +21,7 @@ try {
     headless: false,
     ignoreDefaultArgs: ['--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'],
     args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
+      '--no-proxy-server', '--host-resolver-rules=MAP *.sample.co.uk 127.0.0.1,MAP *.independent.test 127.0.0.1',
       '--headless=new', '--window-size=1040,780'],
   });
   context.setDefaultTimeout(8_000);
@@ -129,6 +130,7 @@ try {
   ]);
   assert.equal((await hello('instance')).open_options, true);
   const { group_id } = await hello(first.page_id);
+  assert.equal((await hello(first.page_id)).extension_version, await worker.evaluate(() => chrome.runtime.getManifest().version));
   assert.match(group_id, /^[0-9a-f-]{36}$/);
   const [secondTab, second] = await Promise.all([
     context.waitForEvent('page'),
@@ -150,6 +152,38 @@ try {
   const group = await worker.evaluate((id) => chrome.tabGroups.get(id), firstTabInfo.groupId);
   assert.equal(group.title, 'Test task');
   assert.equal(await active(), foregroundId);
+
+  // Resolve these fixture hostnames to our local HTTP server, including the
+  // initial navigation of tabs created by the service worker.
+  const site = (host) => origin.replace('127.0.0.1', host);
+  const openFixture = (url) => worker.evaluate((url) => chrome.tabs.create({ url, active: false }), url);
+  const homeTab = await openFixture(site('www.sample.co.uk') + '/');
+  const userTab = await openFixture(site('www.sample.co.uk') + '/?user');
+  const other = await openFixture(site('blog.independent.test') + '/');
+  const mine = await worker.evaluate((tabId) => chrome.tabs.group({ tabIds: [tabId] }), userTab.id);
+  const editorUrl = site('editor.sample.co.uk') + '/md';
+  const openedSite = await call('instance', 'open', { url: editorUrl, group_name: 'fallback', automatic_groups: [] })
+  const siteGroup = await hello(openedSite.page_id)
+  assert.equal(siteGroup.group_name, 'sample.co.uk')
+  const same = await call('instance', 'open', {
+    url: site('console.sample.co.uk') + '/new', group_name: 'fallback', automatic_groups: [siteGroup.group_id]
+  })
+  assert.equal((await hello(same.page_id)).group_id, siteGroup.group_id)
+  const separate = await call('instance', 'open', {
+    url: site('console.sample.co.uk') + '/other', group_name: 'sample.co.uk', automatic_groups: []
+  })
+  assert.notEqual((await hello(separate.page_id)).group_id, siteGroup.group_id)
+  // The page hello and open response may precede the cosmetic tab update.
+  for (let i = 0; i < 40 && (await tabs()).find((tab) => tab.id === homeTab.id).groupId === -1; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const byId = new Map((await tabs()).map((tab) => [tab.id, tab]));
+  const editorTab = [...byId.values()].find((tab) => tab.url === editorUrl);
+  assert.notEqual(editorTab.groupId, -1);
+  assert.equal(byId.get(homeTab.id).groupId, editorTab.groupId);
+  assert.equal(byId.get(userTab.id).groupId, mine);
+  assert.equal(byId.get(other.id).groupId, -1);
+  await worker.evaluate((ids) => chrome.tabs.remove(ids), [homeTab.id, userTab.id, other.id, editorTab.id, ...[...byId.values()].filter((t) => t.url?.startsWith(site('console.sample.co.uk'))).map((t) => t.id)]);
 
   const capture = await call(first.page_id, 'observe', { capture_id: randomUUID() });
   assert.equal(await active(), foregroundId);
@@ -338,7 +372,7 @@ try {
     };
     document.body.append(form);
   });
-  const fields = await longRead({});
+  let fields = await longRead({});
   const set = (label, text, error) => call(second.page_id, 'type', {
     capture_id: fields.capture_id, node_id: fields.nodes.find((node) => node.label === label).node_id, text,
   }, error);
@@ -368,6 +402,45 @@ try {
   assert.equal(partial.automatic_replay_allowed, false);
   assert.equal(partial.checked_nodes.length, 1);
   assert.deepEqual(await secondTab.locator('#dynamic div p').allInnerTexts(), ['第一行', '第二行']);
+  const richBody = secondTab.locator('#dynamic > div');
+  await richBody.evaluate((el) => {
+    el.innerHTML = '<p>第一段</p><div contenteditable="false"><img alt="封面"><span>上传中</span></div><p><br></p>';
+    el.oninput = () => {
+      el.querySelector('span').textContent = '编辑';
+      // A rich editor may restore an obsolete cursor when it rebuilds the last paragraph.
+      document.getSelection().collapse(el.lastElementChild.firstChild, 1);
+    };
+  });
+  const appended = await call(second.page_id, 'type', {
+    capture_id: fields.capture_id, node_id: fields.nodes.find((node) => node.label === 'Body').node_id,
+    text: '第二段\n\n第三段', mode: 'append',
+  });
+  assert.equal(appended.value_checked, true);
+  assert.equal(await richBody.locator('img').count(), 1);
+  assert.deepEqual(await richBody.locator('p').allTextContents(), ['第一段', '第二段', '', '第三段']);
+  assert.equal(await richBody.evaluate((el) => {
+    const cursor = document.getSelection().getRangeAt(0).cloneRange();
+    cursor.setEndAfter(el.lastElementChild);
+    return cursor.toString();
+  }), '');
+  const beforePartial = await richBody.evaluate((el) => {
+    const text = el.lastElementChild.firstChild;
+    document.getSelection().setBaseAndExtent(text, 0, text, 1);
+    return el.innerHTML;
+  });
+  await set('Body', '局部更正', 'partial_selection');
+  assert.equal(await richBody.innerHTML(), beforePartial);
+  const readEditor = (pageId, frameId = 0) => call(pageId, 'observe', {
+    capture_id: randomUUID(), detail: 'editor', frame_id: frameId,
+  });
+  const articleView = await readEditor(second.page_id);
+  const article = articleView.editors.find((item) => item.kind === 'body');
+  assert.equal(article.empty, false);
+  assert.equal(article.images, 1);
+  assert.equal(article.truncated, false);
+  assert.equal(article.text.trim(), '第一段\n[图片1]\n第二段\n\n第三段');
+  fields = articleView;
+  await richBody.evaluate((el) => { el.innerHTML = '<p>第一行</p><p>第二行</p>'; });
   await secondTab.locator('#dynamic div').evaluate((el) => {
     el.oninput = () => { el.textContent = el.textContent.replace(/[\r\n]/g, ''); };
   });
@@ -487,7 +560,197 @@ try {
     });
   }
   await secondTab.locator('#pending-remount').evaluate((el) => el.parentElement.remove());
-  await verifyLiveTargets(secondTab, second.page_id, call);
+  const secondTabId = (await tabs()).find(tab => tab.url === secondTab.url()).id
+  await verifyLiveTargets(secondTab, second.page_id, call, worker, secondTabId)
+  // Switching editors may require trusted activation and change only a child tab.
+  await secondTab.bringToFront()
+  await secondTab.evaluate(() => {
+    const panel = document.createElement('section')
+    panel.id = 'switch-editor'
+    panel.innerHTML = '<a role="button" style="cursor:pointer">使用 MD 编辑器</a><div contenteditable="true"><p><br></p></div>'
+    panel.firstChild.onclick = event => {
+      if (!event.isTrusted || !navigator.userActivation.isActive) return
+      const modeTab = window.open('about:blank', '_blank')
+      setTimeout(() => { modeTab.location.href = '/source-editor?private=never-forward' }, 100)
+    }
+    document.body.prepend(panel)
+  })
+  // A cold tab can pass DOM hit testing before its first paint. Hold only
+  // the extension's paint timing signal so this also runs on fast machines.
+  const holdPaint = hold => worker.evaluate(({ tabId, hold }) => chrome.scripting.executeScript({
+    target: { tabId }, world: 'ISOLATED', args: [hold],
+    func: hold => {
+      if (!hold) return delete performance.getEntriesByType
+      const read = performance.getEntriesByType.bind(performance)
+      performance.getEntriesByType = type => {
+        if (type !== 'paint') return read(type)
+        const link = document.querySelector('#switch-editor a')
+        if (link.dataset.change) queueMicrotask(() => { link.textContent = 'Other operation' })
+        return []
+      }
+    },
+  }), { tabId: secondTabId, hold })
+  const switchLink = secondTab.locator('#switch-editor a')
+  await switchLink.evaluate(link => {
+    link.addEventListener('pointerdown', () => { link.dataset.presses = (link.dataset.presses || '') + '1' })
+  })
+  await holdPaint(true)
+  try {
+    for (const error of ['node_not_actionable', 'stale_node']) {
+      const cold = await call(second.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
+      if (error === 'stale_node') await switchLink.evaluate(link => { link.dataset.change = '1' })
+      await call(second.page_id, 'click', { capture_id: cold.capture_id, draft_only: true,
+        node_id: cold.nodes.find(n => n.label === '使用 MD 编辑器').node_id,
+        action_id: randomUUID().replaceAll('-', '') }, error)
+      assert.equal(await switchLink.getAttribute('data-presses'), null)
+    }
+    await switchLink.evaluate(link => { link.textContent = '使用 MD 编辑器' })
+  } finally {
+    await holdPaint(false)
+  }
+  const editView = await call(second.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
+  const modeNode = editView.nodes.find(n => n.label === '使用 MD 编辑器')
+  assert(modeNode)
+  const switchAction = randomUUID().replaceAll('-', '')
+  const switched = await call(second.page_id, 'click', { capture_id: editView.capture_id, node_id: modeNode.node_id,
+    action_id: switchAction, draft_only: true })
+  assert.equal(switched.new_tab, 'observed')
+  assert.equal(editView.editor_mode, 'rich_text')
+  assert.equal(switched.switch_to, 'markdown')
+  assert.equal(switched.switch_target.switch_action_id, switchAction)
+  assert.equal(switched.switch_target.url, origin + '/')
+  assert(!JSON.stringify(switched).includes('never-forward'))
+  assert.equal(await switchLink.textContent(), '使用 MD 编辑器')
+  assert.equal(await switchLink.getAttribute('data-presses'), '1')
+  const modeTab = context.pages().find(p => p.url().includes('/source-editor?'))
+  assert(modeTab)
+  const count = context.pages().length
+  assert.equal(switched.next_tool, 'browser_open')
+  await call('instance', 'open', { ...switched.switch_target, url: origin + '/other' }, 'target_unavailable')
+  assert.equal(context.pages().length, count)
+  const followed = await call('instance', 'open', switched.switch_target)
+  assert.equal(context.pages().length, count)
+  assert.equal((await hello(followed.page_id)).group_id, group_id)
+  assert.notEqual(followed.page_id, second.page_id)
+  const sourceEditor = await call(followed.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
+  assert.equal(sourceEditor.editor_mode, 'markdown')
+  assert.equal(sourceEditor.editors[0].kind, 'source')
+  // A source editor can mirror its single visible break into a hidden
+  // line feed and leave an empty block to carry the caret.
+  for (const [html, blank] of [
+    ['<br>', true],
+    ['<div><span><br><span hidden>\n</span></span></div><div></div>', true],
+    ['<div><span><br><span style="display:none">\n</span></span></div><div></div>', true],
+    ['<div><br><span hidden>existing text</span></div><div></div>', false],
+    ['<div><br></div><div>second line</div>', false],
+    ['<div><span><br><span hidden>\n</span></span></div><div><img></div>', false],
+  ]) {
+    await modeTab.locator('pre[contenteditable]').evaluate((el, value) => { el.innerHTML = value }, html)
+    const snapshot = await call(followed.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
+    const field = snapshot.editors[0]
+    assert.equal(field.empty && field.value_matches_view && field.images === 0, blank, html)
+  }
+  await call('instance', 'open', switched.switch_target, 'target_unavailable')
+  assert.equal(context.pages().length, count)
+  await modeTab.close()
+  await secondTab.bringToFront()
+  const prior = await call(second.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
+  const staleSwitch = await call(second.page_id, 'click', { capture_id: prior.capture_id, draft_only: true,
+    node_id: prior.nodes.find(n => n.label === '使用 MD 编辑器').node_id, action_id: randomUUID().replaceAll('-', '') })
+  const changedTab = context.pages().find(p => p.url().includes('/source-editor?'))
+  await changedTab.reload()
+  await call('instance', 'open', staleSwitch.switch_target, 'target_unavailable')
+  assert.equal(context.pages().length, count)
+  await changedTab.close()
+  await secondTab.locator('#switch-editor').evaluate(el => el.remove())
+  // A draft list opens an editor in a new tab. Resolve only the exact
+  // same-origin editor route previously observed in this group.
+  const author = 'https://author.example.test'
+  await context.route(author + '/**', route => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: route.request().url() === author + '/library'
+      ? '<a style="cursor:pointer" onclick="window.open(\'/compose?id=123\')">编辑草稿</a>'
+      : '<div contenteditable="true" aria-label="Article body"><p>Draft body</p></div>'
+  }))
+  const compose = await call('instance', 'open', { url: author + '/compose', group_id })
+  const known = await call(compose.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
+  assert(known.editors.some(e => e.kind === 'body'))
+  const library = await call('instance', 'open', { url: author + '/library', group_id })
+  const listTab = context.pages().find(tab => tab.url() === author + '/library')
+  await listTab.bringToFront()
+  const list = await call(library.page_id, 'observe', { capture_id: randomUUID(), query: '编辑草稿' })
+  const editAction = randomUUID().replaceAll('-', '')
+  const editResult = await call(library.page_id, 'click', {
+    capture_id: list.capture_id, node_id: list.nodes.find(n => n.label === '编辑草稿').node_id,
+    draft_only: true, action_id: editAction
+  })
+  assert.equal(editResult.draft_editor_url, author + '/compose?id=123')
+  assert.equal(editResult.switch_target?.switch_action_id, editAction)
+  assert.equal(editResult.switch_target.url, editResult.draft_editor_url)
+  const openCount = context.pages().length
+  await call('instance', 'open', { ...editResult.switch_target, url: author + '/compose?id=124' }, 'target_unavailable')
+  const reopened = await call('instance', 'open', editResult.switch_target)
+  assert.equal((await hello(reopened.page_id)).group_id, group_id)
+  await call('instance', 'open', editResult.switch_target, 'target_unavailable')
+  assert.equal(context.pages().length, openCount)
+  // A script-only drafts link needs a trusted click. The return ticket
+  // identifies the exact new tab without disclosing its query string.
+  await listTab.bringToFront()
+  await listTab.evaluate(() => {
+    document.body.innerHTML = '<a style="cursor:pointer">More drafts</a>'
+    document.querySelector('a').onclick = event => {
+      if (event.isTrusted) window.open('/records?view=all')
+    }
+  })
+  const clickLibrary = async error => {
+    const view = await call(library.page_id, 'observe', { capture_id: randomUUID(), query: 'More drafts' })
+    return call(library.page_id, 'click', {
+      capture_id: view.capture_id, node_id: view.nodes[0].node_id, draft_only: true,
+      editor_scope: editAction, action_id: randomUUID().replaceAll('-', '')
+    }, error)
+  }
+  const libraryResult = await clickLibrary()
+  assert.equal(libraryResult.switch_target?.url, author + '/')
+  assert.equal(libraryResult.draft_editor_url, undefined)
+  const newList = await call('instance', 'open', libraryResult.switch_target)
+  assert.equal((await hello(newList.page_id)).group_id, group_id)
+  await listTab.bringToFront()
+  await listTab.evaluate(() => { document.querySelector('a').onclick = () => {} })
+  assert.equal((await clickLibrary()).new_tab, 'unconfirmed')
+  await clickLibrary('draft_check_required')
+  for (const tab of context.pages().filter(tab => tab.url().startsWith(author + '/'))) await tab.close()
+  // A restored editor has no group. Only the client that actually observed
+  // that editor can use it as evidence for a draft-list popup.
+  const restored = await call('instance', 'open', { url: author + '/compose' })
+  const scope = randomUUID().replaceAll('-', '')
+  await call(restored.page_id, 'observe', { detail: 'editor', capture_id: randomUUID(), editor_scope: scope })
+  const grouped = await call('instance', 'open', { url: author + '/library', group_id })
+  const restoredList = context.pages().find(tab => tab.url() === author + '/library')
+  for (const editor_scope of [undefined, randomUUID().replaceAll('-', ''), scope]) {
+    await restoredList.bringToFront()
+    const view = await call(grouped.page_id, 'observe', { capture_id: randomUUID(), query: '编辑草稿' })
+    const openedDraft = context.waitForEvent('page')
+    const receipt = await call(grouped.page_id, 'click', {
+      capture_id: view.capture_id, node_id: view.nodes.find(n => n.label === '编辑草稿').node_id,
+      draft_only: true, action_id: randomUUID().replaceAll('-', ''), editor_scope
+    })
+    assert.equal(receipt.new_tab, 'observed')
+    if (editor_scope === scope) {
+      assert.equal(receipt.switch_target?.url, author + '/compose?id=123')
+      const attached = await call('instance', 'open', receipt.switch_target)
+      assert.equal((await hello(attached.page_id)).group_id, group_id)
+      await call('instance', 'open', receipt.switch_target, 'target_unavailable')
+    } else {
+      assert.equal(receipt.switch_target, undefined)
+      assert.equal(receipt.draft_editor_url, undefined)
+    }
+    const draftTab = await openedDraft
+    await draftTab.waitForURL(author + '/compose?id=123')
+    await draftTab.close()
+  }
+  for (const tab of context.pages().filter(tab => tab.url().startsWith(author + '/'))) await tab.close()
+  await context.unroute(author + '/**')
+  await foreground.bringToFront()
   const timeout = await call(second.page_id, 'observe', { capture_id: randomUUID(), wait_for: 'Never created' });
   assert.equal(timeout.wait_status, 'timeout');
   assert(timeout.nodes.some((node) => node.label === 'Apply'));
@@ -784,7 +1047,7 @@ try {
   assert.equal(newUrl.status, 'verified');
   assert.equal(newUrl.url_changed, true);
 
-  await verifyBrowserFiles({ origin, context, call, hello, observe, nodeAction, group_id });
+  const draftPage = await verifyBrowserFiles({ origin, context, call, hello, observe, nodeAction, group_id });
   const embeddedUrl = origin + '/embedded';
   const embedded = await call('instance', 'open', { url: embeddedUrl, group_id });
   const embeddedPage = context.pages().find((entry) => entry.url() === embeddedUrl);
@@ -797,6 +1060,52 @@ try {
   const otherFrame = await worker.evaluate(async (tabId) =>
     (await chrome.webNavigation.getAllFrames({ tabId })).find((frame) => frame.url.startsWith('http://localhost:'))?.frameId, tab.id);
   assert(otherFrame);
+  await embeddedPage.evaluate(() => {
+    const blank = document.createElement('iframe');
+    blank.id = 'inline-editor';
+    document.body.appendChild(blank);
+    blank.contentDocument.body.contentEditable = 'true';
+    blank.contentDocument.body.setAttribute('aria-label', '正文');
+    blank.contentDocument.body.style.minHeight = '60px';
+    const hidden = document.createElement('iframe');
+    hidden.id = 'hidden-editor';
+    hidden.hidden = true;
+    document.body.appendChild(hidden);
+    hidden.contentDocument.body.contentEditable = 'true';
+    const sandbox = document.createElement('iframe');
+    sandbox.sandbox = 'allow-same-origin';
+    sandbox.id = 'sandbox-editor';
+    document.body.appendChild(sandbox);
+    sandbox.contentDocument.body.contentEditable = 'true';
+  });
+  const inline = (await readEditor(embedded.page_id)).frames.filter((frame) => frame.editable_body);
+  assert.equal(inline.length, 1);
+  const blankState = await readEditor(embedded.page_id, inline[0].frame_id);
+  assert.equal(blankState.editors[0].empty, true);
+  await nodeAction(embedded.page_id, 'type', blankState, '正文', { text: '新段落' });
+  const reread = await readEditor(embedded.page_id, inline[0].frame_id);
+  assert.equal(reread.editors[0].text.trim(), '新段落');
+  // Rich text editors can build a fresh document inside the same empty iframe.
+  await embeddedPage.evaluate(() => {
+    const doc = document.getElementById('inline-editor').contentDocument;
+    doc.open();
+    doc.write('<!doctype html><body aria-label="富文本正文" contenteditable="true" style="min-height:60px"><p><br></p></body>');
+    doc.close();
+  });
+  const built = await readEditor(embedded.page_id);
+  assert.ok(built.editor_frames.includes('inherited_editor'))
+  assert.ok(built.editor_frames.includes('hidden'))
+  assert.ok(built.editor_frames.includes('sandboxed'))
+  assert.ok(built.editor_frames.includes('unavailable'))
+  const builtEditors = built.frames.filter((frame) => frame.editable_body);
+  assert.equal(builtEditors.length, 1, JSON.stringify(built.frames));
+  const written = await readEditor(embedded.page_id, builtEditors[0].frame_id);
+  assert.equal(written.editors[0].empty, true);
+  await nodeAction(embedded.page_id, 'type', written, '富文本正文', { text: '完整正文' });
+  const savedEditorBody = await readEditor(embedded.page_id, builtEditors[0].frame_id);
+  assert.equal(savedEditorBody.editors[0].text.trim(), '完整正文');
+  await embeddedPage.evaluate(() => ['inline-editor', 'hidden-editor', 'sandbox-editor'].forEach((id) => document.getElementById(id).remove()));
+  await call(embedded.page_id, 'observe', { frame_id: inline[0].frame_id, capture_id: randomUUID() }, 'frame_unavailable');
   await call(embedded.page_id, 'observe', { frame_id: otherFrame, capture_id: randomUUID() }, 'frame_unavailable');
   const observeForm = () => call(embedded.page_id, 'observe', { frame_id: outer.frames[0].frame_id, capture_id: randomUUID() });
   const formState = await observeForm();
@@ -881,6 +1190,7 @@ try {
   assert.equal(await active(), foregroundId);
   assert.equal(await foreground.evaluate(() => document.activeElement?.id), 'marker');
   assert.deepEqual(await worker.evaluate(() => globalThis.browserUseFixture.focusChanges), []);
+  await verifyDraftPaste(call, draftPage);
   await target.bringToFront();
   await target.locator('#apply').evaluate((button) => {
     const filled = document.createElement('div');

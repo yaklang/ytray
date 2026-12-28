@@ -32,6 +32,10 @@ namespace YTray.Tests
             RunScenarioAsync(useEnvironment: false, preview: false, automatic: true);
 
         [TestMethod]
+        public Task EditorSwitchUsesThePopupOnceWithoutReopeningIt() =>
+            RunScenarioAsync(useEnvironment: false, preview: false, targeted: true, editorSwitch: true);
+
+        [TestMethod]
         public Task OrdinaryMcpClientCanFindAndEditALateControlOnce() =>
             RunScenarioAsync(useEnvironment: false, preview: false, targeted: true);
 
@@ -44,7 +48,7 @@ namespace YTray.Tests
         [TestMethod]
         public Task EmbeddedSubmissionVerifiesAndRecoversWithoutReplaying() => RunScenarioAsync(useEnvironment: false, preview: false, embedded: true);
 
-        private static async Task RunScenarioAsync(bool useEnvironment, bool preview, bool embedded = false, bool automatic = false, bool targeted = false)
+        private static async Task RunScenarioAsync(bool useEnvironment, bool preview, bool embedded = false, bool automatic = false, bool targeted = false, bool editorSwitch = false)
         {
             var chrome = Environment.GetEnvironmentVariable("YTRAY_BROWSER_FOCUS_CHROME");
             var extension = Environment.GetEnvironmentVariable("YTRAY_BROWSER_FOCUS_EXTENSION");
@@ -64,7 +68,7 @@ namespace YTray.Tests
                 {
                     try
                     {
-                        await VerifyAsync(chrome, extension, port, useEnvironment, preview, embedded, automatic, targeted);
+                        await VerifyAsync(chrome, extension, port, useEnvironment, preview, embedded, automatic, targeted, editorSwitch);
                         finished.SetResult(true);
                     }
                     catch (Exception error) { finished.SetException(error); }
@@ -79,7 +83,7 @@ namespace YTray.Tests
             Assert.IsTrue(thread.Join(3000));
         }
 
-        private static async Task VerifyAsync(string chrome, string extension, int port, bool useEnvironment, bool checkPreview, bool embedded, bool automatic, bool targeted)
+        private static async Task VerifyAsync(string chrome, string extension, int port, bool useEnvironment, bool checkPreview, bool embedded, bool automatic, bool targeted, bool editorSwitch)
         {
             var root = Path.Combine(Path.GetTempPath(), "ytray-browser-focus-" + Guid.NewGuid().ToString("N"));
             var installed = Path.Combine(ExtensionInstaller.PluginsRoot(root), "focus-test");
@@ -140,6 +144,38 @@ namespace YTray.Tests
                             <a href="/verify/long" target="_blank">Open tab</a>
                             <button onclick="document.title='Changed'">Apply</button>
                             """);
+                    if (targeted && request.StartsWith("GET /verify/switch ", StringComparison.Ordinal))
+                        return ExtensionTestServer.HtmlResponse("200 OK", """
+                            <!doctype html><title>First editor</title>
+                            <a role="button" style="cursor:pointer" onclick="if (event.isTrusted) window.open('/verify/next?private=redacted')">使用 MD 编辑器</a>
+                            <div contenteditable="true" aria-label="Body"><p><br></p></div>
+                            """);
+                    if (targeted && request.StartsWith("GET /verify/next?", StringComparison.Ordinal))
+                        return ExtensionTestServer.HtmlResponse("200 OK", """
+                            <!doctype html><title>New editor</title>
+                            <button>使用富文本编辑器</button><pre contenteditable="true" aria-label="Source"><br></pre>
+                            """);
+                    if (targeted && request.StartsWith("GET /verify/article ", StringComparison.Ordinal))
+                        return ExtensionTestServer.HtmlResponse("200 OK", """
+                            <!doctype html><title>Article</title>
+                            <div contenteditable="true" aria-label="Body"><p><br></p></div>
+                            <button>Restore different text</button>
+                            <input type="file" aria-label="Attachment"><output>Received 0</output>
+                            <script>
+                              const editor = document.querySelector('div')
+                              editor.onpaste = event => {
+                                event.preventDefault()
+                                editor.innerHTML = event.clipboardData.getData('text/html')
+                              }
+                              document.querySelector('button').onclick = () => { editor.textContent = 'changed' }
+                              let count = 0
+                              document.querySelector('input').onchange = event => {
+                                count += event.target.files.length
+                                event.target.value = ''
+                                document.querySelector('output').textContent = 'Received ' + count
+                              }
+                            </script>
+                            """);
                     if (targeted && request.StartsWith("GET /verify/long ", StringComparison.Ordinal))
                         return ExtensionTestServer.HtmlResponse("200 OK", """
                             <!doctype html><title>Long form</title><main></main>
@@ -182,11 +218,13 @@ namespace YTray.Tests
 
             // Check foreground transitions, including brief activation followed by a restore.
             var foregroundProcesses = new HashSet<int>();
+            var activations = 0;
             ForegroundEvent callback = (_, __, window, objectId, ___, ____, _____) =>
             {
                 if (objectId != 0 || window == IntPtr.Zero) return;
                 YTray.Native.Win32.GetWindowThreadProcessId(window, out var process);
                 foregroundProcesses.Add(process);
+                if (editorSwitch && store.RunningInstances.Any(instance => instance.ProcessID == process)) activations++;
             };
             const uint foregroundEvent = 3;
             var hook = SetWinEventHook(foregroundEvent, foregroundEvent, IntPtr.Zero, callback, 0, 0, 0);
@@ -198,7 +236,7 @@ namespace YTray.Tests
                     async Task InitializeAsync()
                     {
                         using var init = new StringContent("""
-                            {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}}
+                            {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"fixture","version":"1"},"capabilities":{"elicitation":{"form":{}}}}}
                             """, Encoding.UTF8, "application/json");
                         using var response = await client.PostAsync(server.Endpoint, init);
                         client.DefaultRequestHeaders.Add("Mcp-Session-Id", response.Headers.GetValues("Mcp-Session-Id").Single());
@@ -207,6 +245,43 @@ namespace YTray.Tests
                         acknowledged.EnsureSuccessStatusCode();
                     }
                     await InitializeAsync();
+                    if (editorSwitch)
+                    {
+                        var start = await Call("browser_open", new JObject {
+                            ["url"] = origin.DirectURL + "/switch", ["background"] = false, ["wait_for"] = "使用 MD 编辑器",
+                        });
+                        Assert.AreEqual(0, activations);
+                        var switched = await Call("browser_click", new JObject {
+                            ["page_id"] = start.Value<string>("page_id"), ["draft_only"] = true,
+                            ["capture_id"] = (string?)start["observation"]!["capture_id"],
+                            ["node_id"] = (string?)start["observation"]!["nodes"]!.Single(n => (string?)n["label"] == "使用 MD 编辑器")["node_id"],
+                        });
+                        Assert.AreEqual("observed", switched.Value<string>("new_tab"));
+                        Assert.IsNull(switched["observation"]);
+                        Assert.IsFalse(switched.ToString().Contains("private=redacted"));
+                        var follow = (JObject)switched["switch_target"]!;
+                        Assert.AreEqual(switched.Value<string>("action_id"), follow.Value<string>("switch_action_id"));
+                        Assert.IsNotNull(follow["group_id"]);
+                        var wrongGroup = new JObject(follow) { ["group_id"] = Guid.NewGuid().ToString("D") };
+                        await Call("browser_open", wrongGroup, "target_unavailable");
+                        // Clients that delegate grouping to YTray omit group_id.
+                        var withoutGroup = new JObject(follow) { ["background"] = false };
+                        withoutGroup.Remove("group_id");
+                        // A native window.open can activate Chrome. Following the
+                        // resulting tab must not open or activate another window.
+                        await Task.Delay(200);
+                        var afterPopup = activations;
+                        var next = await Call("browser_open", withoutGroup);
+                        Assert.AreNotEqual(start.Value<string>("page_id"), next.Value<string>("page_id"));
+                        Assert.AreEqual(start.Value<string>("group_id"), next.Value<string>("group_id"));
+                        Assert.AreEqual("markdown", (string?)next["observation"]!["editor_mode"]);
+                        Assert.AreEqual("source", (string?)next["observation"]!["editors"]![0]!["kind"]);
+                        await Call("browser_open", follow, "target_unavailable");
+                        await Task.Delay(200);
+                        Assert.AreEqual(afterPopup, activations);
+                        Assert.AreEqual(2, (await Call("browser_list_pages", new JObject()))["pages"]!.Count());
+                        return;
+                    }
                     var opened = await Call("browser_open", new JObject { ["url"] = origin.DirectURL + "/long", ["wait_for"] = "Last field" });
                     var targetPage = opened.Value<string>("page_id");
                     Assert.IsTrue(opened.Value<bool>("query_supported"));
@@ -222,6 +297,12 @@ namespace YTray.Tests
                     Assert.AreEqual(1, match.Value<int>("matched_controls"));
                     var delta = await Call("browser_observe", new JObject(query) {
                         ["since_capture"] = match["capture_id"]!.DeepClone(),
+                    });
+                    // The interactive projection deliberately omits text. Only the
+                    // next full snapshot may serve as a baseline for changes.
+                    Assert.IsTrue(delta.Value<bool>("baseline_reset"));
+                    delta = await Call("browser_observe", new JObject(query) {
+                        ["since_capture"] = delta["capture_id"]!.DeepClone(),
                     });
                     Assert.IsTrue(delta["unchanged"]!.Values<string>().Contains("nodes"));
                     var applied = await Call("browser_type", new JObject {
@@ -281,6 +362,8 @@ namespace YTray.Tests
                     var checkedResult = await Call("browser_verify_action", verify);
                     Assert.AreEqual("verified", checkedResult.Value<string>("status"));
                     Assert.AreEqual(linked.Value<string>("opened_page_id"), checkedResult.Value<string>("readback_page_id"));
+                    await VerifyDraftAsync(server, Call, root, origin.DirectURL + "/article",
+                        client.DefaultRequestHeaders.GetValues("Mcp-Session-Id").Single());
                     Assert.IsFalse(foregroundProcesses.Contains(store.RunningInstances.Single().ProcessID));
                     return;
                 }
@@ -493,6 +576,66 @@ namespace YTray.Tests
                 GC.KeepAlive(callback);
                 foreach (var instance in store.RunningInstances.ToArray()) await store.StopAsync(instance);
                 try { Directory.Delete(root, true); } catch (IOException) { }
+            }
+        }
+
+        private static async Task VerifyDraftAsync(BrowserUseServer server, InvokeBrowserTool call, string root, string url, string session)
+        {
+            using var mcp = new BrowserUseTests.McpClient(server);
+            var path = Path.Combine(root, "fixture.txt");
+            File.WriteAllText(path, "local fixture");
+            foreach (var changed in new[] { true, false })
+            {
+                var opened = await call("browser_open", new JObject { ["url"] = url, ["wait_for"] = "Attachment" });
+                var scope = new JObject { ["page_id"] = opened.Value<string>("page_id") };
+                var view = await call("browser_observe", new JObject(scope) { ["detail"] = "editor" });
+                JObject Target(string label) => new JObject(scope) {
+                    ["capture_id"] = view.Value<string>("capture_id"),
+                    ["node_id"] = view["nodes"]!.Single(n => n.Value<string>("label") == label).Value<string>("node_id"),
+                };
+                var request = mcp.Call(81, "browser_request_files", new JObject(scope) {
+                    ["capture_id"] = view.Value<string>("capture_id"), ["paths"] = new JArray(path),
+                });
+                using var stream = await mcp.Post(request, session, true);
+                Assert.AreEqual("text/event-stream", stream.Content.Headers.ContentType.MediaType);
+                using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync(), Encoding.UTF8);
+                var prompt = await mcp.ReadEvent(reader);
+                Assert.AreEqual("elicitation/create", prompt.Value<string>("method"));
+                var description = prompt["params"]!["requestedSchema"]!.Value<string>("description")!;
+                StringAssert.StartsWith(description, new Uri(url).GetLeftPart(UriPartial.Authority) + "\n" + path + "\n");
+                using var answer = await mcp.Post(new JObject {
+                    ["jsonrpc"] = "2.0", ["id"] = prompt["id"]!.DeepClone(),
+                    ["result"] = new JObject { ["action"] = "accept", ["content"] = new JObject { ["file_access"] = "允许本次共享" } },
+                }, session);
+                answer.EnsureSuccessStatusCode();
+                var prepared = (await mcp.ReadEvent(reader))["result"]!["structuredContent"]!;
+                Assert.AreEqual("prepared", prepared.Value<string>("status"));
+                var write = Target("Body");
+                write["empty_only"] = true;
+                write["text"] = "## Section\n\n**First paragraph**";
+                write["format"] = "markdown";
+                var paste = await call("browser_type", write);
+                Assert.AreEqual("dispatched", paste.Value<string>("status"));
+                view = await call("browser_observe", new JObject(scope) { ["detail"] = "editor" });
+                var formatting = view["editors"]!.Single()["formatting"]!;
+                Assert.AreEqual(1, formatting.Value<int>("h2"));
+                Assert.AreEqual(1, formatting.Value<int>("strong"));
+                if (changed)
+                {
+                    await call("browser_click", Target("Restore different text"));
+                    view = await call("browser_observe", new JObject(scope) { ["detail"] = "editor" });
+                    Assert.IsTrue(view["editors"]!.Single().Value<bool>("changed_since_input"));
+                }
+                var upload = Target("Attachment");
+                upload["file_ids"] = new JArray(prepared["files"]!.Single()["file_id"]!.DeepClone());
+                var result = await call("browser_set_files", upload, changed ? "editor_changed" : null);
+                if (!changed)
+                {
+                    Assert.AreEqual("cleared", result.Value<string>("input_state"));
+                    Assert.AreEqual(false, result.Value<bool?>("automatic_replay_allowed"));
+                }
+                var final = await call("browser_observe", scope);
+                StringAssert.Contains(final.Value<string>("text"), changed ? "Received 0" : "Received 1");
             }
         }
 

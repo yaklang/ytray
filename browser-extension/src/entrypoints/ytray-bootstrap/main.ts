@@ -13,7 +13,10 @@ async function bootstrap(): Promise<void> {
   const manager = query.get('manager');
   const instanceId = query.get('instanceId') || '';
   const badge = query.get('badge') || '';
-  const target = query.get('target') || 'chrome://newtab/';
+  const restore = query.get('restore') === '1'
+  const requested = query.get('target')
+  // A deferred launch may have saved its staging tab as the last page.
+  const target = !requested || (restore && requested === 'about:blank') ? 'chrome://newtab/' : requested
   const browserUseTicket = query.get('browserUseTicket') || undefined;
   const engineTargetV2 = query.get('engineTargetV2');
   const engineTarget = query.get('engineTarget');
@@ -58,10 +61,12 @@ async function bootstrap(): Promise<void> {
     location.replace(target);
     return;
   }
-  if (query.get('restore') === '1') {
+  if (restore) {
     await new Promise((resolve) => globalThis.setTimeout(resolve, 400));
-    const tabs = await browser.tabs.query({ currentWindow: true });
-    if (tabs.some((tab) => tab.id !== current.id)) {
+    // A normal window can be restored separately from the launcher's
+    // transient tab. Don't open a second copy of its last document.
+    const tabs = await browser.tabs.query({ windowType: 'normal' })
+    if (tabs.some(tab => tab.id !== current.id && tab.incognito === current.incognito)) {
       await browser.tabs.remove(current.id);
       return;
     }

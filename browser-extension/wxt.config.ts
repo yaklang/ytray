@@ -17,6 +17,7 @@ export default defineConfig({
     },
     define: {
       __YTRAY_BROWSER_PORT__: Number(process.env.YTRAY_BROWSER_TEST_PORT || 51374),
+      __YTRAY_EXTENSION_VERSION__: JSON.stringify(version),
     },
   }),
   manifest: ({ mode, browser }) => ({

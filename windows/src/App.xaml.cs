@@ -153,6 +153,9 @@ namespace YTray
             catch (Exception error) { DiagnosticLog.Error("browser-engine.host.register", error); }
             _controlElevation = new Core.SystemControl.ControlElevation(Dispatcher, () => Shutdown());
             _store.ConfirmLaunchWithoutPlugins = Views.ExtensionLaunchDialog.Confirm;
+            _store.ConfirmExtensionEnabled = reason => MessageBox.Show(
+                reason + "\n\n处理完成后点“确定”重新验证，点“取消”返回原有的启动选项。YTray 不会更改浏览器权限。",
+                "恢复会话时需要检查扩展", MessageBoxButton.OKCancel, MessageBoxImage.Information, MessageBoxResult.Cancel) == MessageBoxResult.OK;
             _nativeControl = new NativeControlServer(_store);
             _nativeControl.Start();
             var initialTheme = _store.Settings.ThemePreference;
