@@ -50,11 +50,11 @@ namespace YTray.Core.SystemControl
                 properties["task_id"] = new JObject { ["type"] = "string", ["maxLength"] = 96, ["description"] = "Use one globally unique ID for all calls in the same agent task, including across MCP reconnects." };
                 properties["resume_from"] = new JObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 9007199254740991L,
                     ["description"] = "After checking which effects occurred, use the failed operation ID from task.checkpoint.id with the next necessary call." };
-                return new JObject {
+                return McpToolTitles.AddTo(new JObject {
                     ["name"] = name, ["description"] = description,
                     ["inputSchema"] = new JObject { ["type"] = "object", ["properties"] = properties, ["required"] = new JArray(required), ["additionalProperties"] = false },
                     ["annotations"] = new JObject { ["readOnlyHint"] = !HasOperationFeedback(name) }
-                };
+                });
             }
             JObject DeliveryMode() => new JObject { ["type"] = "string", ["enum"] = new JArray("background", "foreground"),
                 ["default"] = "background", ["description"] = "Background is the default. Explicit foreground also requires local foreground authorization." };

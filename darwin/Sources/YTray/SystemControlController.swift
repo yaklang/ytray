@@ -379,10 +379,11 @@ final class SystemControlController: ObservableObject {
     }
 
     var mcpToolDefinitions: [[String: Any]] {
-        tools.map(DesktopNativeTools.publicTool) + [
+        let definitions: [[String: Any]] = tools.map(DesktopNativeTools.publicTool) + [
                 ["name": "system_status", "description": "Current desktop session and native macOS permission state", "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false]],
                 ["name": "end_session", "description": "Pause desktop control immediately. The saved MCP configuration can be used when control is enabled again.", "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false]]
             ]
+        return definitions.map(MCPToolTitles.localized)
     }
 
     func configurationJSON(port: Int, prettyPrinted: Bool = true) -> String? {
