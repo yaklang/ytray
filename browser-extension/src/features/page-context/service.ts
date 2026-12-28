@@ -1963,6 +1963,11 @@ async function operateRegisteredNode(input: {
         if (input.draftOnly && document.hidden) {
           return { ok: false as const, code: 'page_hidden', message: '目标标签在后台，未点击。先选中此页并重新观察目标控件' }
         }
+        // Hit testing can succeed before Chromium delivers pointer events to
+        // a new tab. Reuse the bounded preflight retry, never replay a press.
+        if (!document.hidden && !performance.getEntriesByType('paint').length) {
+          return { ok: false as const, code: 'node_not_actionable', message: '页面尚未完成首次绘制，未点击。请重新观察' }
+        }
         return { ok: true as const, node, feedbackVisible, draftList, nativePoint: { x, y } };
       }
       if (input.inputPhase === 'prepare') return { ok: false as const, code: 'stale_node', message: '编辑链接已变化' };

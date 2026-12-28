@@ -29,6 +29,8 @@ Windows 和 macOS 的新版宿主与扩展在实例握手时协商 `page_channel
 
 ## 标签分组和操作结果
 
+从插件 0.2.90 起，在可见标签页执行需要原生鼠标事件的点击前，插件会检查页面是否已首次绘制。等待期间会重新核对页面和目标控件。若返回 `node_not_actionable` 并提示尚未绘制，说明没有发出点击。已发出点击但返回 `new_tab=unconfirmed` 时，先核对页面和已共享的标签，避免重复点击。
+
 从插件 0.2.49 起，托管页用 `browser_click(draft_only=true)` 操作明确的 Markdown 或富文本模式切换控件时，`switch_to` 表示本次请求的模式。若新标签打开，旧页可能一直保留原控件。网页调用 `window.open` 可能让 Chrome 进入前台，切换期间注意输入焦点。
 
 - 收到 `new_tab=observed` 后核对 `switch_target.url` 的来源。它只标明来源，不能当作新文档的完整地址。目标符合本次任务时，将整个 `switch_target` 原样传给 `browser_open`。这一次调用接入原标签，不会另开页面。不要省略 `switch_action_id`。

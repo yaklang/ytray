@@ -560,7 +560,8 @@ try {
     });
   }
   await secondTab.locator('#pending-remount').evaluate((el) => el.parentElement.remove());
-  await verifyLiveTargets(secondTab, second.page_id, call, worker, (await tabs()).find(tab => tab.url === secondTab.url()).id)
+  const secondTabId = (await tabs()).find(tab => tab.url === secondTab.url()).id
+  await verifyLiveTargets(secondTab, second.page_id, call, worker, secondTabId)
   // Switching editors may require trusted activation and change only a child tab.
   await secondTab.bringToFront()
   await secondTab.evaluate(() => {
@@ -574,6 +575,39 @@ try {
     }
     document.body.prepend(panel)
   })
+  // A cold tab can pass DOM hit testing before its first paint. Hold only
+  // the extension's paint timing signal so this also runs on fast machines.
+  const holdPaint = hold => worker.evaluate(({ tabId, hold }) => chrome.scripting.executeScript({
+    target: { tabId }, world: 'ISOLATED', args: [hold],
+    func: hold => {
+      if (!hold) return delete performance.getEntriesByType
+      const read = performance.getEntriesByType.bind(performance)
+      performance.getEntriesByType = type => {
+        if (type !== 'paint') return read(type)
+        const link = document.querySelector('#switch-editor a')
+        if (link.dataset.change) queueMicrotask(() => { link.textContent = 'Other operation' })
+        return []
+      }
+    },
+  }), { tabId: secondTabId, hold })
+  const switchLink = secondTab.locator('#switch-editor a')
+  await switchLink.evaluate(link => {
+    link.addEventListener('pointerdown', () => { link.dataset.presses = (link.dataset.presses || '') + '1' })
+  })
+  await holdPaint(true)
+  try {
+    for (const error of ['node_not_actionable', 'stale_node']) {
+      const cold = await call(second.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
+      if (error === 'stale_node') await switchLink.evaluate(link => { link.dataset.change = '1' })
+      await call(second.page_id, 'click', { capture_id: cold.capture_id, draft_only: true,
+        node_id: cold.nodes.find(n => n.label === '使用 MD 编辑器').node_id,
+        action_id: randomUUID().replaceAll('-', '') }, error)
+      assert.equal(await switchLink.getAttribute('data-presses'), null)
+    }
+    await switchLink.evaluate(link => { link.textContent = '使用 MD 编辑器' })
+  } finally {
+    await holdPaint(false)
+  }
   const editView = await call(second.page_id, 'observe', { capture_id: randomUUID(), detail: 'editor' })
   const modeNode = editView.nodes.find(n => n.label === '使用 MD 编辑器')
   assert(modeNode)
@@ -586,7 +620,8 @@ try {
   assert.equal(switched.switch_target.switch_action_id, switchAction)
   assert.equal(switched.switch_target.url, origin + '/')
   assert(!JSON.stringify(switched).includes('never-forward'))
-  assert.equal(await secondTab.locator('#switch-editor a').textContent(), '使用 MD 编辑器')
+  assert.equal(await switchLink.textContent(), '使用 MD 编辑器')
+  assert.equal(await switchLink.getAttribute('data-presses'), '1')
   const modeTab = context.pages().find(p => p.url().includes('/source-editor?'))
   assert(modeTab)
   const count = context.pages().length
