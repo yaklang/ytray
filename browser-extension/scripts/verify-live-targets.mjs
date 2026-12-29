@@ -216,6 +216,42 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
   await action(latest, 'Review row');
   assert.equal(await region.getAttribute('data-reviewed'), 'yes');
 
+  // Distinguish duplicate row headings even when the grid recycles every control.
+  await region.evaluate(section => {
+    section.innerHTML = '<table><tbody>' + ['North', 'South'].map(area =>
+      '<tr><th scope="row">Service</th><td>' + area + '</td><td>12</td>' +
+      '<td><textarea>private</textarea></td><td><button>Allocate</button></td></tr>'
+    ).join('') + '</tbody></table>';
+    section.onclick = e => { section.dataset.allocated = e.target.closest('tr').cells[1].textContent; };
+  });
+  const allocation = await observe({ query: 'Allocate' });
+  assert.deepEqual(allocation.nodes.map(n => n.context), ['Service · North · 12', 'Service · South · 12']);
+  const tableRows = region.locator('tr');
+  await tableRows.evaluateAll(([a, b]) => { a.cells[1].textContent = 'South'; b.cells[1].textContent = 'North'; });
+  await action(allocation, 'Allocate', 'stale_node');
+  assert.equal(await region.getAttribute('data-allocated'), null);
+  const fresh = await observe({ query: 'Allocate' });
+  await tableRows.last().evaluate(row => { row.cells[2].textContent = '0'; });
+  await action(fresh, 'Allocate');
+  assert.equal(await region.getAttribute('data-allocated'), 'South');
+  const beforeChange = await observe({ query: 'Allocate' });
+  await tableRows.first().evaluate(row => { row.cells[2].textContent = '0'; });
+  await action(beforeChange, 'Allocate', 'stale_node');
+  await tableRows.first().evaluate(row => {
+    row.querySelector('button').onpointerdown = () => { row.cells[1].textContent = 'West'; };
+  });
+  await action(await observe(), 'Allocate', 'action_unconfirmed');
+  assert.equal(await region.getAttribute('data-allocated'), 'South');
+  await region.evaluate(section => {
+    section.onclick = null;
+    section.innerHTML = '<ul><li><strong>' + 'Long name'.repeat(15) +
+      '</strong><span>Original</span><span>Available</span><button>Inspect entry</button></li></ul>';
+  });
+  // The short context sent to the model is not the comparison key.
+  const entry = await observe();
+  await region.locator('li span').first().evaluate(cell => { cell.textContent = 'Replacement'; });
+  await action(entry, 'Inspect entry', 'stale_node');
+
   await region.evaluate(section => {
     section.innerHTML = '<button disabled>Late choice</button>'.repeat(375) +
       '<form>' + '<button disabled>Late choice</button>'.repeat(50) +
@@ -826,6 +862,51 @@ export async function verifyLiveTargets(page, id, call, worker, tabId) {
   await setFreshTitle(await observe({ detail: 'editor' }))
   assert.equal(await region.locator('input').inputValue(), '新稿示例')
   await setFreshTitle(await observe({ detail: 'editor' }), 'editor_not_empty')
+  // In draft mode a submit needs explicit draft intent, including implicit
+  // form buttons and submitters associated through the form attribute.
+  await region.evaluate(section => {
+    section.innerHTML = '<form id="action-form">' +
+      '<button>Continue</button><button type="submit">确认提交</button>' +
+      '<button type="submit" aria-label="Save draft">Continue anyway</button>' +
+      '<input type="image" alt="Next" width="40" height="20">' +
+      '<button type="reset">Clear fields</button><button type="button">Format text</button>' +
+      '<button type="submit">存入草稿</button></form>' +
+      '<button form="action-form">Proceed</button>' +
+      '<input form="action-form" type="submit" aria-label="Save as draft" value="Save as draft">';
+    section.querySelector('form').onsubmit = event => {
+      event.preventDefault();
+      section.dataset.submits = (section.dataset.submits || '') + '1';
+    };
+    section.onclick = () => { section.dataset.clicks = (section.dataset.clicks || '') + '1'; };
+  });
+  const draftClick = async (label, error) => {
+    const view = await observe({ query: label });
+    await call(id, 'click', {
+      capture_id: view.capture_id, node_id: node(view, label).node_id,
+      action_id: randomUUID().replaceAll('-', ''), draft_only: true,
+    }, error);
+  };
+  for (const label of ['Continue', '确认提交', 'Save draft', 'Next', 'Clear fields', 'Proceed']) {
+    await draftClick(label, 'draft_only');
+  }
+  assert.equal(await region.getAttribute('data-clicks'), null);
+  await draftClick('Format text');
+  assert.equal(await region.getAttribute('data-submits'), null);
+  await draftClick('存入草稿');
+  await draftClick('Save as draft');
+  assert.equal(await region.getAttribute('data-submits'), '11');
+  await action(await observe(), 'Continue');
+  assert.equal(await region.getAttribute('data-submits'), '111');
+  await region.evaluate(section => {
+    section.innerHTML = '<form><button aria-label="Save draft">Save draft</button></form>';
+    const button = section.querySelector('button');
+    button.onpointerdown = () => { button.textContent = 'Confirm'; };
+    section.querySelector('form').onsubmit = e => { e.preventDefault(); section.dataset.submits += '1'; };
+  });
+  await draftClick('Save draft', 'action_unconfirmed');
+  assert.equal(await region.getAttribute('data-submits'), '111');
+  await region.evaluate(section => { section.onclick = null; });
+
   await region.evaluate(section => {
     section.innerHTML = '<button>预览并发布</button><input aria-label="草稿标题" value="保留旧标题">';
     section.querySelector('button').onclick = () => { section.dataset.didPublish = 'yes'; };
