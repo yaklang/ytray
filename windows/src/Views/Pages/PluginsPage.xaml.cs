@@ -26,6 +26,7 @@ namespace YTray.Views.Pages
         private readonly InstanceStore _store;
         private bool _subscribed;
         private bool _refreshScheduled;
+        private bool _suppressRefresh;
         private BrowserPlugin? _selected;
 
         public PluginsPage(InstanceStore store)
@@ -52,7 +53,7 @@ namespace YTray.Views.Pages
 
         private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (!IsLoaded || _refreshScheduled) return;
+            if (!IsLoaded || _refreshScheduled || _suppressRefresh) return;
             _refreshScheduled = true;
             Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -112,12 +113,20 @@ namespace YTray.Views.Pages
 
         private void Enabled_Click(object sender, RoutedEventArgs e)
         {
-            if (((FrameworkElement)sender).Tag is BrowserPlugin plugin) _store.UpdatePlugin(plugin);
+            if (((FrameworkElement)sender).Tag is BrowserPlugin plugin) UpdatePlugin(plugin);
         }
 
         private void PinToToolbar_Click(object sender, RoutedEventArgs e)
         {
-            if (((FrameworkElement)sender).Tag is BrowserPlugin plugin) _store.UpdatePlugin(plugin);
+            if (((FrameworkElement)sender).Tag is BrowserPlugin plugin) UpdatePlugin(plugin);
+        }
+
+        private void UpdatePlugin(BrowserPlugin plugin)
+        {
+            _suppressRefresh = true;
+            try { _store.UpdatePlugin(plugin); }
+            finally { _suppressRefresh = false; }
+            RefreshDetails();
         }
 
         private void PluginSelection_Changed(object sender, SelectionChangedEventArgs e)
