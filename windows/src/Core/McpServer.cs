@@ -49,7 +49,7 @@ namespace YTray.Core
               'type':'object','additionalProperties':false,
               'properties':{
                 'instance_id':{'type':'string','description':'Optional stopped history instance id to restore.'},
-                'url':{'type':'string','description':'Optional http, https, chrome, or about URL to open.'},
+                'url':{'type':'string','description':'Optional http(s) URL, chrome://newtab, or about:blank to open.'},
                 'runtime_id':{'type':'string','description':'Optional runtime id from list_browser_runtimes.'},
                 'use_proxy':{'type':'boolean','default':false,'description':'Use the proxy preset currently configured in YTray.'}
               }
@@ -329,7 +329,7 @@ namespace YTray.Core
 
             var url = OptionalString(arguments, "url")?.Trim();
             if (!string.IsNullOrEmpty(url) && !IsAllowedStartUrl(url!))
-                return ToolError("url must use http, https, chrome, or about");
+                return ToolError("url must be a well-formed http(s) URL, chrome://newtab, or about:blank");
             var useProxy = OptionalBool(arguments, "use_proxy") ?? false;
             var runtimeID = OptionalString(arguments, "runtime_id");
             Guid? parsedRuntimeID = null;
@@ -405,14 +405,7 @@ namespace YTray.Core
             ["started_at"] = instance.StartedAt.ToUniversalTime().ToString("O")
         };
 
-        internal static bool IsAllowedStartUrl(string value)
-        {
-            if (value.Length > 2048 || !Uri.TryCreate(value, UriKind.Absolute, out var uri)) return false;
-            if (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-                return !string.IsNullOrEmpty(uri.Host);
-            return uri.Scheme.Equals("chrome", StringComparison.OrdinalIgnoreCase)
-                || uri.Scheme.Equals("about", StringComparison.OrdinalIgnoreCase);
-        }
+        internal static bool IsAllowedStartUrl(string value) => BrowserLauncher.IsAllowedStartUrl(value);
 
         private static JObject ToolResult(JObject value) => new JObject
         {

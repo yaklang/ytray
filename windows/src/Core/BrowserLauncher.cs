@@ -231,7 +231,7 @@ namespace YTray.Core
             }
 
             var target = (settings.HomeURL ?? "").Trim();
-            if (string.IsNullOrEmpty(target) || (!target.StartsWith("chrome://") && !Uri.IsWellFormedUriString(target, UriKind.Absolute)))
+            if (!IsSafeLaunchTarget(target))
                 throw new YTrayException(YTrayError.InvalidURL, target);
             var managedExtensionId = plugins
                 .Where(plugin => plugin.Enabled && plugin.Name == ExtensionInstaller.ExtensionName)
@@ -262,6 +262,65 @@ namespace YTray.Core
                 ? ManagedBrowserBootstrapURL(managedExtensionId!, managedInstanceId!.Value, instanceBadge!, target, false, settings.ProxyServer, runtimeKind, runtimeVersion, settings.EngineTarget)
                 : target);
             return arguments;
+        }
+
+        internal static bool IsSafeLaunchTarget(string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return false;
+            if (value!.Any(ch => char.IsControl(ch) || char.IsWhiteSpace(ch) || ch == '"' || ch == '\\'))
+                return false;
+            return Uri.IsWellFormedUriString(value, UriKind.Absolute);
+        }
+
+        internal static bool IsAllowedStartUrl(string? value, int maxLength = 2048)
+        {
+            if (string.IsNullOrEmpty(value) || value!.Length > maxLength) return false;
+            if (value.Any(ch => char.IsControl(ch) || char.IsWhiteSpace(ch) || ch == '"' || ch == '\\'))
+                return false;
+            if (!Uri.IsWellFormedUriString(value, UriKind.Absolute)) return false;
+            if (string.Equals(value, "about:blank", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "chrome://newtab", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "chrome://newtab/", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)) return false;
+            return (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+                && !string.IsNullOrEmpty(uri.Host);
+        }
+
+        internal static string BuildCommandLine(IEnumerable<string> arguments) =>
+            string.Join(" ", arguments.Select(QuoteArgument));
+
+        internal static string QuoteArgument(string argument)
+        {
+            if (argument.Length == 0) return "\"\"";
+            if (!argument.Any(ch => char.IsWhiteSpace(ch) || ch == '"')) return argument;
+            var builder = new StringBuilder(argument.Length + 8);
+            builder.Append('"');
+            var backslashes = 0;
+            foreach (var ch in argument)
+            {
+                if (ch == '\\')
+                {
+                    backslashes++;
+                    continue;
+                }
+                if (ch == '"')
+                {
+                    builder.Append('\\', backslashes * 2 + 1);
+                    builder.Append('"');
+                    backslashes = 0;
+                    continue;
+                }
+                if (backslashes > 0)
+                {
+                    builder.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                builder.Append(ch);
+            }
+            if (backslashes > 0) builder.Append('\\', backslashes * 2);
+            builder.Append('"');
+            return builder.ToString();
         }
 
         internal static string ManagedBrowserBootstrapURL(string extensionId, Guid instanceId, string badge, string target,
@@ -429,8 +488,9 @@ namespace YTray.Core
                 RedirectStandardError = true,
                 CreateNoWindow = true,
             };
-            // .NET Framework 4.8 has no ProcessStartInfo.ArgumentList; build the raw argument string.
-            psi.Arguments = string.Join(" ", arguments.Select(a => a.Contains(" ") ? "\"" + a + "\"" : a));
+            // .NET Framework 4.8 has no ProcessStartInfo.ArgumentList; build the raw argument string
+            // with CommandLineToArgvW-compatible quoting so argument boundaries cannot be escaped.
+            psi.Arguments = BuildCommandLine(arguments);
 
             // Both the shortcut and the live HWND must use the same stable, application-defined
             // identity. Create the shortcut before launch so Explorer never has to reconcile a

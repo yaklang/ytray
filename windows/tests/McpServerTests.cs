@@ -14,6 +14,30 @@ namespace YTray.Tests
     public class McpServerTests
     {
         [TestMethod]
+        public void StartUrlValidationRejectsArgumentInjectionAndUnlistedSchemes()
+        {
+            Assert.IsTrue(McpServer.IsAllowedStartUrl("https://example.com/path?q=%22x%22"));
+            Assert.IsTrue(McpServer.IsAllowedStartUrl("chrome://newtab"));
+            Assert.IsTrue(McpServer.IsAllowedStartUrl("chrome://newtab/"));
+            Assert.IsTrue(McpServer.IsAllowedStartUrl("about:blank"));
+            foreach (var value in new[]
+            {
+                "chrome://x/\" --remote-allow-origins=* \"",
+                "chrome://newtab/\" --no-sandbox",
+                "about:blank\" --disable-web-security",
+                "chrome://settings",
+                "about:version",
+                "https://example.com/a b",
+                "https://example.com/?q=\"x\"",
+                "https://example.com\\path",
+                "javascript:alert(1)",
+                "file:///C:/Users/test/secret.txt",
+                "chrome://newtab\t--no-sandbox",
+            })
+                Assert.IsFalse(McpServer.IsAllowedStartUrl(value), "不应接受启动地址：" + value);
+        }
+
+        [TestMethod]
         public async Task McpContractExposesBrowserToolsAndRejectsLocalFiles()
         {
             CollectionAssert.AreEqual(new[]
@@ -65,6 +89,15 @@ namespace YTray.Tests
                 var names = JObject.Parse(await listed.Content.ReadAsStringAsync())["result"]?["tools"]?
                     .Select(tool => (string)tool["name"]!).ToArray();
                 CollectionAssert.AreEqual(McpServer.ToolNames.ToArray(), names);
+
+                var rejected = await client.PostAsync(McpServer.Endpoint, Json(@"{
+                  'jsonrpc':'2.0','id':3,'method':'tools/call',
+                  'params':{'name':'open_browser_instance','arguments':{'url':'chrome://x/\"" --remote-allow-origins=* \""'}}
+                }"));
+                var rejectedBody = JObject.Parse(await rejected.Content.ReadAsStringAsync());
+                var rejectedResult = (JObject)rejectedBody["result"]!;
+                Assert.IsTrue(rejectedResult.Value<bool>("isError"));
+                StringAssert.Contains((string)rejectedResult["content"]![0]!["text"]!, "well-formed");
 
                 server.Stop();
                 Assert.IsFalse(store.IsMcpAvailable);

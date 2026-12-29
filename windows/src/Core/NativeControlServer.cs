@@ -248,11 +248,7 @@ namespace YTray.Core
                 throw new InvalidOperationException("请使用环境模板指定的浏览器");
 
             var startUrl = request.Value<string>("startUrl")?.Trim();
-            if (startUrl != null && (startUrl.Length > 8192 || startUrl.Any(char.IsControl) ||
-                (startUrl != "about:blank" && startUrl != "chrome://newtab" &&
-                    (!Uri.TryCreate(startUrl, UriKind.Absolute, out var targetUrl) ||
-                        (targetUrl.Scheme != Uri.UriSchemeHttp && targetUrl.Scheme != Uri.UriSchemeHttps) ||
-                        string.IsNullOrEmpty(targetUrl.Host)))))
+            if (startUrl != null && !BrowserLauncher.IsAllowedStartUrl(startUrl, 8192))
                 throw new InvalidOperationException("起始地址无效");
 
             var proxySelection = request.Value<string>("proxy");

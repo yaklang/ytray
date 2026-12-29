@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Net;
 using System.Net.Sockets;
 using System.Windows;
@@ -470,6 +471,82 @@ namespace YTray.Tests
             var fail = ProxyConnectivityChecker.InterpretResponse(System.Text.Encoding.UTF8.GetBytes("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"), true);
             Assert.IsFalse(fail.IsSuccess);
             Assert.IsTrue(fail.Message.Contains("认证失败"));
+        }
+
+        [TestMethod]
+        public void StartUrlsCannotInjectBrowserArguments()
+        {
+            foreach (var url in new[]
+            {
+                "chrome://x/\" --remote-allow-origins=* \"",
+                "chrome://newtab/\" --no-sandbox",
+                "about:blank\" --disable-web-security",
+                "https://example.com/a b",
+                "https://example.com/?q=\"x\"",
+                "https://example.com\\path",
+            })
+            {
+                var settings = new LaunchSettings { HomeURL = url };
+                Assert.ThrowsExactly<YTrayException>(() =>
+                    BrowserLauncher.BuildArguments(LaunchMode.Quick, settings, "/tmp/profile", 9333, new List<BrowserPlugin>()),
+                    "不应接受启动地址：" + url);
+            }
+
+            var retry = new LaunchSettings
+            {
+                HomeURL = "chrome://x/\" --remote-allow-origins=* \"",
+                AdditionalFlags = "--disable-extensions",
+            };
+            Assert.ThrowsExactly<YTrayException>(() =>
+                BrowserLauncher.BuildArguments(LaunchMode.Quick, retry, "/tmp/profile", 9333, new List<BrowserPlugin>()));
+
+            var safe = new LaunchSettings { HomeURL = "chrome://newtab/" };
+            Assert.AreEqual("chrome://newtab/", BrowserLauncher.BuildArguments(
+                LaunchMode.Quick, safe, "/tmp/profile", 9333, new List<BrowserPlugin>()).Last());
+
+            var internalPage = new LaunchSettings { HomeURL = "data:text/html,%3Ctitle%3EYTray%3C/title%3E" };
+            Assert.AreEqual(internalPage.HomeURL, BrowserLauncher.BuildArguments(
+                LaunchMode.Isolated, internalPage, "/tmp/profile", 9333, new List<BrowserPlugin>()).Last());
+        }
+
+        [TestMethod]
+        public void CommandLineArgumentsCannotEscapeTheirBoundary()
+        {
+            var arguments = new List<string>
+            {
+                @"--user-data-dir=C:\Users\Test User\profile",
+                "chrome://x/\" --remote-allow-origins=* --no-sandbox \"",
+                @"C:\trailing\",
+                @"C:\trailing space\",
+                "quote\"inside",
+                "backslash-before-quote\\\"tail",
+                "two-backslashes\\\\\"quote",
+                "",
+                "--flag=value with spaces",
+                "--lang=zh-CN",
+            };
+
+            var parsed = SplitWindowsCommandLine("chrome.exe " + BrowserLauncher.BuildCommandLine(arguments));
+            CollectionAssert.AreEqual(arguments, parsed.Skip(1).ToArray());
+        }
+
+        [DllImport("shell32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CommandLineToArgvW(string commandLine, out int argumentCount);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        private static string[] SplitWindowsCommandLine(string commandLine)
+        {
+            var argv = CommandLineToArgvW(commandLine, out var count);
+            try
+            {
+                var arguments = new string[count];
+                for (var index = 0; index < count; index++)
+                    arguments[index] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, index * IntPtr.Size))!;
+                return arguments;
+            }
+            finally { LocalFree(argv); }
         }
 
         [TestMethod]

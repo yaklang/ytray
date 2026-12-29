@@ -100,6 +100,12 @@ namespace YTray.Tests
                 var address = JObject.Parse(await server.HandleAsync(
                     "{\"action\":\"launch_browser\",\"startUrl\":\"file:///test\"}"));
                 Assert.AreEqual("起始地址无效", address.Value<string>("error"));
+                var injected = JObject.Parse(await server.HandleAsync(
+                    "{\"action\":\"launch_browser\",\"startUrl\":\"chrome://x/\\\" --remote-allow-origins=* \\\"\"}"));
+                Assert.AreEqual("起始地址无效", injected.Value<string>("error"));
+                var unlisted = JObject.Parse(await server.HandleAsync(
+                    "{\"action\":\"launch_browser\",\"startUrl\":\"about:version\"}"));
+                Assert.AreEqual("起始地址无效", unlisted.Value<string>("error"));
                 var conflict = JObject.Parse(await server.HandleAsync(
                     $"{{\"action\":\"launch_browser\",\"environmentId\":\"{template.Id}\",\"proxy\":\"current\"}}"));
                 Assert.AreEqual("所选环境模板已指定网络", conflict.Value<string>("error"));
