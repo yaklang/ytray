@@ -15,9 +15,20 @@ final class MCPServerTests: XCTestCase {
         XCTAssertFalse(server.start(), "A server cannot start after its store is released")
     }
 
+    func testActivityAssociatesNewAndExistingIdentities() {
+        let id = UUID()
+        let other = UUID().uuidString
+        XCTAssertEqual(MCPServer.activityInstanceID(arguments: [:], content: ["id": id.uuidString]), id)
+        XCTAssertEqual(MCPServer.activityInstanceID(arguments: nil, content: ["instance_id": id.uuidString]), id)
+        XCTAssertEqual(MCPServer.activityInstanceID(arguments: ["instance_id": id.uuidString], content: ["id": other]), id)
+        XCTAssertNil(MCPServer.activityInstanceID(arguments: [:], content: ["id": "invalid"]))
+        XCTAssertNil(MCPServer.activityInstanceID(arguments: nil, content: nil))
+    }
+
     func testMCPContractExposesBrowserToolsAndRejectsLocalFiles() {
         XCTAssertEqual(MCPServer.toolNames, [
             "list_browser_runtimes",
+            "list_browser_environments",
             "list_browser_instances",
             "open_browser_instance",
             "focus_browser_instance",

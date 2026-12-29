@@ -43,7 +43,6 @@ struct WidgetView: View {
     @ObservedObject var presentation: WidgetPresentationState
     @ObservedObject var launchAtLogin: LaunchAtLoginManager
     @ObservedObject var mcp: YTrayMCPController
-    let openMCP: () -> Void
     let openManager: (ManagerSection) -> Void
     let closeWidget: () -> Void
     @State private var newInstanceHovered = false
@@ -57,7 +56,7 @@ struct WidgetView: View {
             VStack(spacing: 9) {
                 header
                 ComputerControlBar(controller: store.systemControl) { openManager(.system) }
-                ProxyPresetControl(store: store)
+                ProxyPresetControl(presentation: presentation, store: store)
                 groupTitle("运行中", count: store.runningInstances.count)
                 runningSection
 
@@ -87,7 +86,7 @@ struct WidgetView: View {
                 }
 
                 HStack(spacing: 7) {
-                    Button { openManager(.quick) } label: {
+                    Button { openManager(.instances) } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "gearshape")
                             Text("全部管理").fontWeight(.medium)
@@ -148,7 +147,7 @@ struct WidgetView: View {
         WidgetMetrics.height(
             runningCount: store.runningInstances.count,
             historyCount: store.historyInstances.count,
-            proxyAdvancedExpanded: store.isProxyAdvancedExpanded
+            proxyAdvancedExpanded: presentation.isProxyAdvancedExpanded
         )
     }
 
@@ -158,8 +157,8 @@ struct WidgetView: View {
                 Text("浏览器与电脑控制").font(.system(size: 18, weight: .bold))
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 2)
-                Button(action: openMCP) {
-                    Label("MCP 复制", systemImage: "doc.on.doc")
+                Button { openManager(.mcp) } label: {
+                    Label("MCP 接入", systemImage: "server.rack")
                         .font(.system(size: 10.5, weight: .semibold))
                         .padding(.horizontal, 7).frame(height: 26)
                 }
@@ -369,6 +368,7 @@ struct WidgetView: View {
 }
 
 struct ProxyPresetControl: View {
+    @ObservedObject var presentation: WidgetPresentationState
     @ObservedObject var store: InstanceStore
     @State private var showProxyCheckDetails = false
 
@@ -385,7 +385,7 @@ struct ProxyPresetControl: View {
                     if store.settings.recentProxyPresets.isEmpty {
                         Text("暂无历史")
                     } else {
-                        ForEach(store.settings.recentProxyPresets) { preset in
+                        ForEach(store.settings.recentProxyPresets.prefix(5)) { preset in
                             Button { store.selectProxyPreset(preset) } label: {
                                 Text(proxyPresetTitle(preset))
                             }
@@ -428,7 +428,7 @@ struct ProxyPresetControl: View {
                 TextField("可选，例如 Yak MITM", text: proxyRemarkBinding)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
-                Text("最近 \(store.settings.recentProxyPresets.count)/5")
+                Text("最近 \(min(5, store.settings.recentProxyPresets.count))/5")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.tertiary)
                     .frame(width: 46, alignment: .trailing)
@@ -437,12 +437,12 @@ struct ProxyPresetControl: View {
             HStack(spacing: 7) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        store.isProxyAdvancedExpanded.toggle()
+                        presentation.isProxyAdvancedExpanded.toggle()
                     }
                 } label: {
                     Label(
                         "高级",
-                        systemImage: store.isProxyAdvancedExpanded ? "chevron.up" : "chevron.down"
+                        systemImage: presentation.isProxyAdvancedExpanded ? "chevron.up" : "chevron.down"
                     )
                 }
                 .buttonStyle(SmallSecondaryButtonStyle())
@@ -466,7 +466,7 @@ struct ProxyPresetControl: View {
                 .buttonStyle(SmallOrangeButtonStyle())
             }
 
-            if store.isProxyAdvancedExpanded {
+            if presentation.isProxyAdvancedExpanded {
                 Divider()
                     .transition(.opacity)
                 HStack(spacing: 6) {
@@ -498,7 +498,7 @@ struct ProxyPresetControl: View {
             }
         }
         .padding(10)
-        .frame(height: store.isProxyAdvancedExpanded
+        .frame(height: presentation.isProxyAdvancedExpanded
                ? WidgetMetrics.expandedProxyHeight
                : WidgetMetrics.collapsedProxyHeight)
         .background(Color(nsColor: .controlBackgroundColor))
@@ -774,10 +774,8 @@ struct InstanceThumbnail: View {
 
     var body: some View {
         ZStack {
-            if let image = thumbnailImage {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
+            if let path = previewPath {
+                CachedThumbnail(path: path, updated: instance.thumbnailUpdatedAt, contentMode: .fill)
                     .frame(width: width, height: height)
                     .clipped()
                 LinearGradient(
@@ -813,7 +811,7 @@ struct InstanceThumbnail: View {
         .overlay {
             if let path = previewPath {
                 ThumbnailHoverAnchor(
-                    imagePath: path,
+                    thumbnail: CachedThumbnail(path: path, updated: instance.thumbnailUpdatedAt),
                     title: instance.lastPageTitle ?? instance.name
                 )
             }
@@ -823,36 +821,29 @@ struct InstanceThumbnail: View {
     }
 
     private var previewPath: String? {
-        let path = instance.thumbnailPath ?? instance.lastScreenshotPath
-        guard let path, FileManager.default.fileExists(atPath: path) else { return nil }
-        return path
-    }
-
-    private var thumbnailImage: NSImage? {
-        guard let path = previewPath else { return nil }
-        return NSImage(contentsOfFile: path)
+        instance.thumbnailPath ?? instance.lastScreenshotPath
     }
 }
 
 private struct ThumbnailHoverAnchor: NSViewRepresentable {
-    let imagePath: String
+    let thumbnail: CachedThumbnail
     let title: String
 
     func makeNSView(context: Context) -> ThumbnailHoverTrackingView {
         let view = ThumbnailHoverTrackingView()
-        view.imagePath = imagePath
+        view.thumbnail = thumbnail
         view.previewTitle = title
         return view
     }
 
     func updateNSView(_ nsView: ThumbnailHoverTrackingView, context: Context) {
-        nsView.imagePath = imagePath
+        nsView.thumbnail = thumbnail
         nsView.previewTitle = title
     }
 }
 
 private final class ThumbnailHoverTrackingView: NSView {
-    var imagePath = ""
+    var thumbnail: CachedThumbnail?
     var previewTitle = ""
     private var tracking: NSTrackingArea?
     private var pendingPreview: DispatchWorkItem?
@@ -873,9 +864,9 @@ private final class ThumbnailHoverTrackingView: NSView {
     override func mouseEntered(with event: NSEvent) {
         pendingPreview?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.window != nil else { return }
+            guard let self, self.window != nil, let thumbnail = self.thumbnail else { return }
             ThumbnailPreviewPresenter.shared.show(
-                imagePath: self.imagePath,
+                thumbnail: thumbnail,
                 title: self.previewTitle,
                 relativeTo: self
             )
@@ -904,14 +895,12 @@ private final class ThumbnailPreviewPresenter {
     static let shared = ThumbnailPreviewPresenter()
     private let previewSize = NSSize(width: 320, height: 220)
     private var panel: NSPanel?
-    private var imageView: NSImageView?
+    private var imageView: NSHostingView<CachedThumbnail>?
     private var titleField: NSTextField?
 
-    func show(imagePath: String, title: String, relativeTo anchorView: NSView) {
-        guard let image = NSImage(contentsOfFile: imagePath),
-              let anchorWindow = anchorView.window else { return }
-        let panel = previewPanel()
-        imageView?.image = image
+    func show(thumbnail: CachedThumbnail, title: String, relativeTo anchorView: NSView) {
+        guard let anchorWindow = anchorView.window else { return }
+        let panel = previewPanel(thumbnail: thumbnail)
         titleField?.stringValue = title.isEmpty ? "浏览器页面预览" : title
 
         let anchorInWindow = anchorView.convert(anchorView.bounds, to: nil)
@@ -940,8 +929,11 @@ private final class ThumbnailPreviewPresenter {
         }
     }
 
-    private func previewPanel() -> NSPanel {
-        if let panel { return panel }
+    private func previewPanel(thumbnail: CachedThumbnail) -> NSPanel {
+        if let panel {
+            imageView?.rootView = thumbnail
+            return panel
+        }
         let panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: previewSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -963,8 +955,8 @@ private final class ThumbnailPreviewPresenter {
         effect.layer?.cornerRadius = 11
         effect.layer?.masksToBounds = true
 
-        let imageView = NSImageView(frame: NSRect(x: 8, y: 31, width: 304, height: 181))
-        imageView.imageScaling = .scaleProportionallyUpOrDown
+        let imageView = NSHostingView(rootView: thumbnail)
+        imageView.frame = NSRect(x: 8, y: 31, width: 304, height: 181)
         imageView.wantsLayer = true
         imageView.layer?.backgroundColor = NSColor.black.cgColor
         imageView.layer?.cornerRadius = 7
@@ -1073,13 +1065,6 @@ struct SmallSecondaryButtonStyle: ButtonStyle {
     }
 }
 
-struct SmallDangerButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        CompactHoverButton(configuration: configuration, palette: .danger,
-                           horizontalPadding: 8, width: nil, height: 28, cornerRadius: 7)
-    }
-}
-
 struct IconButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         CompactHoverButton(configuration: configuration, palette: .icon,
@@ -1105,7 +1090,6 @@ struct PlainHoverButtonStyle: ButtonStyle {
 private enum CompactButtonPalette {
     case primary
     case secondary
-    case danger
     case icon
     case dangerIcon
 }
@@ -1144,7 +1128,7 @@ private struct CompactHoverButton: View {
     private var foregroundColor: Color {
         switch palette {
         case .primary: return .white
-        case .danger, .dangerIcon: return .red
+        case .dangerIcon: return .red
         case .secondary: return .primary
         case .icon: return isHovered ? Brand.orange : .secondary
         }
@@ -1156,7 +1140,7 @@ private struct CompactHoverButton: View {
             return Brand.orange.opacity(configuration.isPressed ? 0.70 : (isHovered ? 0.86 : 1))
         case .secondary, .icon:
             return Color.primary.opacity(configuration.isPressed ? 0.17 : (isHovered ? 0.12 : 0.065))
-        case .danger, .dangerIcon:
+        case .dangerIcon:
             return Color.red.opacity(configuration.isPressed ? 0.21 : (isHovered ? 0.15 : 0.075))
         }
     }
@@ -1165,14 +1149,14 @@ private struct CompactHoverButton: View {
         switch palette {
         case .primary: return Color.white.opacity(isHovered ? 0.42 : 0.16)
         case .secondary, .icon: return Color.primary.opacity(isHovered ? 0.2 : 0.08)
-        case .danger, .dangerIcon: return Color.red.opacity(isHovered ? 0.4 : 0.15)
+        case .dangerIcon: return Color.red.opacity(isHovered ? 0.4 : 0.15)
         }
     }
 
     private var shadowColor: Color {
         switch palette {
         case .primary: return Brand.orange.opacity(0.35)
-        case .danger, .dangerIcon: return Color.red.opacity(0.18)
+        case .dangerIcon: return Color.red.opacity(0.18)
         case .secondary, .icon: return Color.black.opacity(0.12)
         }
     }

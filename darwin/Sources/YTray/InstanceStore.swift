@@ -7,8 +7,13 @@ import Darwin
 final class InstanceStore: NSObject, ObservableObject {
     @Published var runtimes: [BrowserRuntime] = []
     @Published var plugins: [BrowserPlugin] = []
+    @Published private(set) var pluginUndo: [UUID: BrowserPlugin] = [:]
     @Published var instances: [BrowserInstance] = []
+    @Published var activities: [IdentityActivity] = []
+    var sessions: [BrowserActivitySession.Key: BrowserActivitySession] = [:]
     @Published var settings = LaunchSettings()
+    @Published private(set) var templates: [IdentityTemplate] = []
+
     @Published var availableVersions: [MirrorVersion] = []
     @Published var isInstalling = false
     @Published var activityMessage = ""
@@ -22,10 +27,10 @@ final class InstanceStore: NSObject, ObservableObject {
     @Published private(set) var launchingMode: LaunchMode?
     @Published private(set) var launchingUsesProxy: Bool?
     @Published private(set) var restoringInstanceID: UUID?
-    @Published private(set) var proxyCheckPhase: ProxyCheckPhase = .idle
-    @Published private(set) var proxyCheckMessage = ""
-    @Published private(set) var proxyCheckReport: ProxyCheckReport?
-    @Published var isProxyAdvancedExpanded = false
+    @Published var proxyCheckPhase: ProxyCheckPhase = .idle
+    @Published var proxyCheckMessage = ""
+    @Published var proxyCheckReport: ProxyCheckReport?
+    @Published var proxyReports: [UUID: ProxyCheckReport] = [:]
     @Published private(set) var isMCPAvailable = false
     @Published private(set) var mcpStatusMessage = "等待 MCP 服务启动"
 
@@ -37,13 +42,15 @@ final class InstanceStore: NSObject, ObservableObject {
     private var discardingLaunchID: UUID?
     private let stateURL: URL
     private var processes: [UUID: Process] = [:]
+    private var environmentSessions: [UUID: BrowserEnvironmentSession] = [:]
+    private let stateWriter = StateWriter()
     private var timer: Timer?
     private var titleRefreshInFlight = false
     private var thumbnailCapturesInFlight: Set<UUID> = []
     private var lastThumbnailAttempt: [UUID: Date] = [:]
     private var launchToken: UUID?
     private(set) var launchingInstanceID: UUID?
-    private var proxyCheckToken: UUID?
+    var proxyCheckToken: UUID?
     private var yakitLaunchApprovals: [UUID: YakitLaunchApproval] = [:]
     private var mcpServer: MCPServer?
 
@@ -134,7 +141,8 @@ final class InstanceStore: NSObject, ObservableObject {
         self.browserProcessLauncher = browserProcessLauncher
         self.stateURL = base.appendingPathComponent("state.json")
         super.init()
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        do { try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true) }
+        catch { report(error) }
         load()
         if let legacyBase {
             rewriteManagedPaths(from: legacyBase, to: base)
@@ -147,6 +155,12 @@ final class InstanceStore: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(self, selector: #selector(processDidTerminate(_:)),
                                                name: .ytrayProcessDidTerminate, object: nil)
         if monitorProcesses {
+            for instance in runningInstances where instance.settingsSnapshot?.environment?.needsSession == true {
+                Task { [weak self] in
+                    do { try await self?.connectEnvironment(instance) }
+                    catch { DiagnosticLog.error("browser.environment.restore", error) }
+                }
+            }
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.refreshTimerFired() }
             }
@@ -158,7 +172,9 @@ final class InstanceStore: NSObject, ObservableObject {
     }
 
     deinit {
+        stateWriter.flush()
         timer?.invalidate()
+        for session in environmentSessions.values { session.stop() }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -207,7 +223,7 @@ final class InstanceStore: NSObject, ObservableObject {
                 instances[index].lastScreenshotPath = migratedPath(path)
             }
         }
-        if changed { save() }
+        if changed { save(deferred: true) }
     }
 
     var runningInstances: [BrowserInstance] { instances.filter { $0.status == .running } }
@@ -418,8 +434,9 @@ final class InstanceStore: NSObject, ObservableObject {
                 try FileManager.default.removeItem(at: installation)
             }
             let versionDirectory = installation.deletingLastPathComponent()
-            if (try? FileManager.default.contentsOfDirectory(atPath: versionDirectory.path).isEmpty) == true {
-                try? FileManager.default.removeItem(at: versionDirectory)
+            if FileManager.default.fileExists(atPath: versionDirectory.path),
+               try FileManager.default.contentsOfDirectory(atPath: versionDirectory.path).isEmpty {
+                try FileManager.default.removeItem(at: versionDirectory)
             }
             removeRuntime(runtime)
             DiagnosticLog.info("runtime.uninstall", "uninstalled Chrome for Testing \(runtime.version)")
@@ -485,19 +502,20 @@ final class InstanceStore: NSObject, ObservableObject {
             if FileManager.default.fileExists(atPath: directory.appendingPathComponent("manifest.json").path) {
                 found.append(directory); continue
             }
-            guard depth < 5, let children = try? FileManager.default.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for child in children {
-                guard let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                      values.isDirectory == true, values.isSymbolicLink != true else { continue }
-                pending.append((child.standardizedFileURL, depth + 1))
-            }
+            guard depth < 5 else { continue }
+            do {
+                let children = try FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]
+                )
+                for child in children {
+                    do {
+                        let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
+                        pending.append((child.standardizedFileURL, depth + 1))
+                    } catch { DiagnosticLog.error("plugins.scan.item", error) }
+                }
+            } catch { DiagnosticLog.error("plugins.scan.directory", error) }
         }
-        // ponytail: 4,096 directories / five levels / 256 extensions covers browser profile roots and prevents
-        // an accidental whole-disk scan; raise only if a real profile exceeds the ceiling.
         return found
     }
 
@@ -538,6 +556,32 @@ final class InstanceStore: NSObject, ObservableObject {
         }
     }
 
+    func setPluginOption(_ plugin: BrowserPlugin, pin: Bool, enabled: Bool) {
+        guard var updated = plugins.first(where: { $0.id == plugin.id }) else { return }
+        let original = pluginUndo[plugin.id] ?? updated
+        if pin {
+            updated.pinToToolbar = enabled
+            if enabled { updated.enabled = true }
+        } else {
+            updated.enabled = enabled
+            if !enabled { updated.pinToToolbar = false }
+        }
+        let restored = original.enabled == updated.enabled && (original.pinToToolbar == true) == (updated.pinToToolbar == true)
+        pluginUndo[plugin.id] = restored ? nil : original
+        updatePlugin(updated)
+    }
+
+    func undoPluginOptions() {
+        for index in plugins.indices {
+            guard let previous = pluginUndo[plugins[index].id] else { continue }
+            plugins[index].enabled = previous.enabled
+            plugins[index].pinToToolbar = previous.pinToToolbar
+        }
+        pluginUndo.removeAll()
+        synchronizeDefaultPluginIDs()
+        save()
+    }
+
     func updatePlugin(_ plugin: BrowserPlugin) {
         guard let index = plugins.firstIndex(where: { $0.id == plugin.id }) else { return }
         plugins[index] = plugin
@@ -548,6 +592,7 @@ final class InstanceStore: NSObject, ObservableObject {
     func removePlugin(_ plugin: BrowserPlugin) {
         // The bundled Yakit Browser Agent may be disabled, but remains managed by YTray.
         guard managedExtension?.id != plugin.id else { return }
+        pluginUndo.removeValue(forKey: plugin.id)
         plugins.removeAll { $0.id == plugin.id }
         synchronizeDefaultPluginIDs()
         save()
@@ -562,7 +607,7 @@ final class InstanceStore: NSObject, ObservableObject {
 
     func launch(mode: LaunchMode, customSettings: LaunchSettings? = nil,
                 customPluginIDs: [UUID]? = nil, restoring history: BrowserInstance? = nil,
-                launchUsesProxy: Bool? = nil) {
+                launchUsesProxy: Bool? = nil, identityName: String? = nil, tags: [String] = []) {
         guard !isLaunching else { return }
         let token = UUID()
         launchToken = token
@@ -598,9 +643,17 @@ final class InstanceStore: NSObject, ObservableObject {
         do {
             let requestedBadge = (history?.dockBadge ?? configuration.dockBadge)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let badge = requestedBadge.isEmpty ? nextAvailableDockBadge() : try DockBadgeLabel.normalize(requestedBadge)
-            if runningInstances.contains(where: { $0.dockBadge == badge }) {
-                throw YTrayError.launchFailed("Dock 角标 \(badge) 已被运行中的实例使用")
+            let badge: String
+            if requestedBadge.isEmpty {
+                guard let available = nextAvailableDockBadge() else {
+                    throw YTrayError.launchFailed("所有身份角标均已分配，请先移除不再使用的身份记录。")
+                }
+                badge = available
+            } else {
+                badge = try DockBadgeLabel.normalize(requestedBadge)
+            }
+            if instances.contains(where: { $0.dockBadge == badge && (history == nil || $0.status == .running) }) {
+                throw YTrayError.launchFailed("角标 \(badge) 已被其他身份使用")
             }
             let result = try BrowserLauncher.launch(
                 runtime: runtime,
@@ -625,7 +678,12 @@ final class InstanceStore: NSObject, ObservableObject {
             if let history {
                 instances.removeAll { $0.id == history.id }
             }
-            instances.insert(result.instance, at: 0)
+            var identity = result.instance
+            identity.tags = history?.tags ?? tags
+            if history == nil, let name = identityName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                identity.name = name
+            }
+            instances.insert(identity, at: 0)
             rememberYakitLaunch(result.instance.id)
             save()
             launchingInstanceID = result.instance.id
@@ -663,148 +721,6 @@ final class InstanceStore: NSObject, ObservableObject {
         )
     }
 
-    func updatePresetProxyServer(_ value: String) {
-        settings.presetProxyServer = value
-        if let endpoint = try? HTTPProxyAddress.split(value) {
-            settings.presetProxyScheme = endpoint.scheme
-            settings.presetProxyHost = endpoint.host
-            settings.presetProxyPort = endpoint.port
-        }
-        resetProxyCheck()
-        save()
-    }
-
-    func updatePresetProxyScheme(_ value: ProxyScheme) {
-        settings.presetProxyScheme = value
-        syncPresetProxyServer()
-    }
-
-    func updatePresetProxyHost(_ value: String) {
-        settings.presetProxyHost = value
-        syncPresetProxyServer()
-    }
-
-    func updatePresetProxyPort(_ value: Int) {
-        settings.presetProxyPort = value
-        syncPresetProxyServer()
-    }
-
-    func updatePresetProxyUsername(_ value: String) {
-        settings.presetProxyUsername = value
-        resetProxyCheck()
-        save()
-    }
-
-    func updatePresetProxyPassword(_ value: String) {
-        settings.presetProxyPassword = value
-        resetProxyCheck()
-        save()
-    }
-
-    func updatePresetProxyRemark(_ value: String) {
-        settings.presetProxyRemark = value
-        save()
-    }
-
-    func updatePresetProxyCheckTarget(_ value: String) {
-        settings.presetProxyCheckTarget = value
-        resetProxyCheck()
-        save()
-    }
-
-    func selectProxyPreset(_ preset: ProxyPreset) {
-        guard let endpoint = try? HTTPProxyAddress.split(preset.server) else { return }
-        settings.presetProxyServer = endpoint.server
-        settings.presetProxyScheme = endpoint.scheme
-        settings.presetProxyHost = endpoint.host
-        settings.presetProxyPort = endpoint.port
-        settings.presetProxyUsername = preset.username
-        settings.presetProxyPassword = preset.password
-        settings.presetProxyRemark = preset.remark
-        resetProxyCheck()
-        save()
-    }
-
-    @discardableResult
-    func rememberPresetProxy() -> String? {
-        do {
-            let normalized = try HTTPProxyAddress.build(
-                scheme: settings.presetProxyScheme,
-                host: settings.presetProxyHost,
-                port: settings.presetProxyPort
-            )
-            let remark = settings.presetProxyRemark.trimmingCharacters(in: .whitespacesAndNewlines)
-            let username = settings.presetProxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-            let password = settings.presetProxyPassword
-            settings.presetProxyServer = normalized
-            settings.presetProxyHost = try HTTPProxyAddress.split(normalized).host
-            settings.presetProxyUsername = username
-            settings.presetProxyRemark = remark
-            settings.recentProxyPresets.removeAll {
-                $0.server.caseInsensitiveCompare(normalized) == .orderedSame
-                    && $0.username == username
-            }
-            settings.recentProxyPresets.insert(
-                ProxyPreset(
-                    server: normalized,
-                    remark: remark,
-                    username: username,
-                    password: password
-                ),
-                at: 0
-            )
-            settings.recentProxyPresets = Array(settings.recentProxyPresets.prefix(5))
-            save()
-            return normalized
-        } catch {
-            report(error)
-            return nil
-        }
-    }
-
-    func checkPresetProxy() {
-        guard proxyCheckPhase != .checking else { return }
-        let endpoint: ProxyEndpoint
-        do {
-            let server = try HTTPProxyAddress.build(
-                scheme: settings.presetProxyScheme,
-                host: settings.presetProxyHost,
-                port: settings.presetProxyPort
-            )
-            endpoint = try HTTPProxyAddress.split(server)
-        } catch {
-            proxyCheckPhase = .failure
-            proxyCheckMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            return
-        }
-        let token = UUID()
-        proxyCheckToken = token
-        proxyCheckPhase = .checking
-        proxyCheckMessage = "检测中 · 最多 10 秒"
-        proxyCheckReport = nil
-        let username = settings.presetProxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        let password = settings.presetProxyPassword
-        let customTarget = settings.presetProxyCheckTarget
-        if let normalized = try? ProxyConnectivityChecker.normalizeTarget(customTarget),
-           !customTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            settings.presetProxyCheckTarget = normalized.absoluteString
-            save()
-        }
-        Task { [weak self] in
-            let report = await ProxyConnectivityChecker.checkDefaultTargets(
-                endpoint: endpoint,
-                username: username,
-                password: password,
-                customTarget: customTarget,
-                timeout: ProxyConnectivityChecker.defaultTimeout
-            )
-            guard let self, self.proxyCheckToken == token else { return }
-            self.proxyCheckReport = report
-            self.proxyCheckPhase = report.isSuccess ? .success : .failure
-            self.proxyCheckMessage = report.message
-        }
-    }
-
     func launchConfigured(usePresetProxy: Bool) {
         guard let configuration = quickLaunchConfiguration(usePresetProxy: usePresetProxy) else { return }
         launch(
@@ -817,14 +733,10 @@ final class InstanceStore: NSObject, ObservableObject {
     func quickLaunchConfiguration(usePresetProxy: Bool) -> LaunchSettings? {
         var configuration = settings
         if usePresetProxy {
-            guard let proxy = rememberPresetProxy() else { return nil }
-            configuration.proxyServer = proxy
-            configuration.proxyUsername = settings.presetProxyUsername
-            configuration.proxyPassword = settings.presetProxyPassword
+            guard rememberPresetProxy() != nil, let preset = currentProxyPreset else { return nil }
+            configuration.applyProxy(preset)
         } else {
-            configuration.proxyServer = ""
-            configuration.proxyUsername = ""
-            configuration.proxyPassword = ""
+            configuration.applyProxy(nil)
         }
         return configuration
     }
@@ -835,12 +747,21 @@ final class InstanceStore: NSObject, ObservableObject {
         configuration.defaultRuntimeID = instance.runtimeID
         configuration.homeURL = instance.startURL
         configuration.dockBadge = instance.dockBadge ?? ""
-        if !configuration.proxyServer.isEmpty,
-           configuration.proxyUsername == settings.presetProxyUsername,
-           configuration.proxyPassword.isEmpty {
-            configuration.proxyPassword = settings.presetProxyPassword
+        switch instance.nextNetwork {
+        case .direct:
+            configuration.applyProxy(nil)
+        case .proxy(let id):
+            guard let preset = settings.recentProxyPresets.first(where: { $0.id == id }) else {
+                errorMessage = "所选代理已移除，请重新选择网络"
+                return
+            }
+            configuration.applyProxy(preset)
+        case nil:
+            do { try configuration.restoreProxyCredentials(from: settings.recentProxyPresets) }
+            catch { report(error); return }
         }
-        let restoredPluginIDs = instance.pluginIDs ?? configuration.defaultPluginIDs
+        if let flags = instance.nextFlags { configuration.additionalFlags = flags }
+        let restoredPluginIDs = instance.nextPluginIDs ?? instance.pluginIDs ?? configuration.defaultPluginIDs
         launch(
             mode: instance.mode,
             customSettings: configuration,
@@ -881,20 +802,31 @@ final class InstanceStore: NSObject, ObservableObject {
               let index = instances.firstIndex(where: { $0.id == instance.id }) else { return }
         let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
+        guard instances[index].name != value, instances[index].status != .running else { return }
         instances[index].name = value
+        record("修改名称", for: instance)
         save()
     }
 
-    func capture(_ instance: BrowserInstance) async {
+    func activate(_ instance: BrowserInstance, targetID: String) async {
+        guard runningInstances.contains(where: { $0.id == instance.id && $0.processID == instance.processID }) else { return }
+        do {
+            try await BrowserDevTools.activate(debugPort: instance.debugPort, targetID: targetID)
+            if runningInstances.contains(where: { $0.id == instance.id && $0.processID == instance.processID }) { focus(instance) }
+        } catch { report(error) }
+    }
+
+    func capture(_ instance: BrowserInstance, targetID: String? = nil) async {
         guard instance.status == .running else { return }
         do {
             let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("YTray", isDirectory: true)
             let output = try await ScreenshotService.capture(debugPort: instance.debugPort,
                                                              instanceID: instance.id,
-                                                             outputDirectory: pictures)
+                                                             outputDirectory: pictures, targetID: targetID)
             if let index = instances.firstIndex(where: { $0.id == instance.id }) {
                 instances[index].lastScreenshotPath = output.path
+                record("保存截图", for: instance, category: .screenshot)
             }
             save()
             DiagnosticLog.info(
@@ -911,6 +843,71 @@ final class InstanceStore: NSObject, ObservableObject {
 
     func focus(_ instance: BrowserInstance) {
         NSRunningApplication(processIdentifier: instance.processID)?.activate(options: [.activateAllWindows])
+    }
+
+    func toggleTag(_ label: String, for instance: BrowserInstance) {
+        guard let index = instances.firstIndex(where: { $0.id == instance.id }) else { return }
+        var tags = instances[index].tags ?? []
+        if tags.contains(label) { tags.removeAll { $0 == label } }
+        else { tags.append(label) }
+        instances[index].tags = tags
+        record("更新标签", for: instance)
+        save()
+    }
+
+    func setNextPlugin(_ plugin: BrowserPlugin, enabled: Bool, for instance: BrowserInstance) {
+        guard instance.mode != .isolated, plugin.enabled,
+              let index = instances.firstIndex(where: { $0.id == instance.id }) else { return }
+        let old = instance.pluginIDs ?? instance.settingsSnapshot?.defaultPluginIDs ?? []
+        var ids = instances[index].nextPluginIDs ?? old
+        ids.removeAll { $0 == plugin.id }
+        if enabled { ids.append(plugin.id) }
+        instances[index].nextPluginIDs = Set(ids) == Set(old) ? nil : ids
+        record("更改插件配置", for: instance)
+        save()
+    }
+
+    func setNextFlags(_ flags: String, for instance: BrowserInstance) {
+        guard instance.mode != .isolated, LaunchSettings.validFlags(flags),
+              let index = instances.firstIndex(where: { $0.id == instance.id }) else { return }
+        instances[index].nextFlags = flags == (instance.settingsSnapshot?.additionalFlags ?? "") ? nil : flags
+        record("更新附加参数", for: instance)
+        save()
+    }
+
+    func setNextNetwork(proxy: Bool, presetID: UUID? = nil, for instance: BrowserInstance) {
+        guard let index = instances.firstIndex(where: { $0.id == instance.id }), instance.mode != .isolated else { return }
+        var next: BrowserInstance.PendingNetwork?
+        let snapshot = instance.settingsSnapshot
+        let usesProxy = snapshot?.proxyServer.isEmpty == false
+        if proxy && (!usesProxy || presetID != nil) {
+            let id = presetID ?? currentProxyPreset?.id
+            guard let preset = settings.recentProxyPresets.first(where: { $0.id == id }) else {
+                errorMessage = "请先选择有效的代理预设。"
+                return
+            }
+            if snapshot?.proxyPresetID != id || snapshot?.proxyServer != preset.server || snapshot?.proxyUsername != preset.username {
+                next = .proxy(preset.id)
+            }
+        } else if !proxy && usesProxy { next = .direct }
+        guard instances[index].nextNetwork != next else { return }
+        instances[index].nextNetwork = next
+        record(next == nil ? "取消网络变更" : proxy ? "下次启动 · HTTP 代理" : "下次启动 · 直连", for: instance, category: .network)
+        save()
+    }
+
+    func saveTemplate(_ template: IdentityTemplate) {
+        if let index = templates.firstIndex(where: { $0.id == template.id }) {
+            templates[index] = template
+        } else {
+            templates.append(template)
+        }
+        save()
+    }
+
+    func removeTemplate(_ template: IdentityTemplate) {
+        templates.removeAll { $0.id == template.id }
+        save()
     }
 
     func saveSettings() {
@@ -938,7 +935,9 @@ final class InstanceStore: NSObject, ObservableObject {
             try FileManager.default.removeItem(at: probe)
             return root == defaultProfileRoot ? "" : root.path
         } catch {
-            try? FileManager.default.removeItem(at: probe)
+            if FileManager.default.fileExists(atPath: probe.path) {
+                do { try FileManager.default.removeItem(at: probe) } catch { DiagnosticLog.error("profile.cleanup", error) }
+            }
             report(NSError(domain: "YTray.ProfileRoot", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "无法使用该数据目录：\(error.localizedDescription)"
             ]))
@@ -970,25 +969,6 @@ final class InstanceStore: NSObject, ObservableObject {
         }
     }
 
-    private func syncPresetProxyServer() {
-        if let server = try? HTTPProxyAddress.build(
-            scheme: settings.presetProxyScheme,
-            host: settings.presetProxyHost,
-            port: settings.presetProxyPort
-        ) {
-            settings.presetProxyServer = server
-        }
-        resetProxyCheck()
-        save()
-    }
-
-    private func resetProxyCheck() {
-        proxyCheckToken = nil
-        proxyCheckPhase = .idle
-        proxyCheckMessage = ""
-        proxyCheckReport = nil
-    }
-
     @discardableResult
     private func upsert(_ runtime: BrowserRuntime, persist: Bool = true) -> BrowserRuntime {
         var stored = runtime
@@ -1015,34 +995,26 @@ final class InstanceStore: NSObject, ObservableObject {
             plugins = state.plugins
             instances = state.instances
             settings = state.settings
+            templates = state.templates ?? []
+            activities = Array((state.activities ?? []).prefix(500))
             let managedID = managedExtension?.id
             for index in plugins.indices where plugins[index].pinToToolbar == nil {
                 plugins[index].pinToToolbar = plugins[index].id == managedID
             }
             synchronizeDefaultPluginIDs()
-            consolidateHistoryBadges()
             save()
         } catch {
             DiagnosticLog.error("state.load", error)
         }
     }
 
-    private func save() {
-        let state = PersistedState(runtimes: runtimes, plugins: plugins, instances: instances, settings: settings)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        do {
-            let data = try encoder.encode(state)
-            try data.write(to: stateURL, options: .atomic)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: Int16(0o600))],
-                ofItemAtPath: stateURL.path
-            )
-        } catch {
-            DiagnosticLog.error("state.save", error)
-        }
+    func save(deferred: Bool = false) {
+        let state = PersistedState(activities: activities, runtimes: runtimes, plugins: plugins,
+                                   instances: instances, settings: settings, templates: templates)
+        stateWriter.submit(state, to: stateURL, deferred: deferred)
     }
+
+    func flushState() { stateWriter.flush() }
 
     private func refreshProcessStates() {
         var changed = false
@@ -1054,6 +1026,8 @@ final class InstanceStore: NSObject, ObservableObject {
                     "browser process is no longer running; instance=\(instances[index].id.uuidString); pid=\(pid)"
                 )
                 instances[index].status = .stopped
+                environmentSessions.removeValue(forKey: instances[index].id)?.stop()
+                record("进入休眠", for: instances[index], category: .sleep, source: .system)
                 yakitLaunchApprovals[instances[index].id] = nil
                 BrowserProcessIcon.remove(
                     instanceID: instances[index].id,
@@ -1067,7 +1041,6 @@ final class InstanceStore: NSObject, ObservableObject {
             }
         }
         if changed {
-            consolidateHistoryBadges()
             save()
         }
     }
@@ -1085,6 +1058,7 @@ final class InstanceStore: NSObject, ObservableObject {
     }
 
     private func markStopped(_ id: UUID) {
+        environmentSessions.removeValue(forKey: id)?.stop()
         yakitLaunchApprovals[id] = nil
         processes[id] = nil
         BrowserProcessIcon.remove(instanceID: id, applicationDirectory: applicationDirectory)
@@ -1095,40 +1069,13 @@ final class InstanceStore: NSObject, ObservableObject {
         let wasRunning = instances[index].status == .running
         let processID = instances[index].processID
         instances[index].status = .stopped
-        consolidateHistoryBadges()
+        if wasRunning { record("进入休眠", for: instances[index], category: .sleep, source: .system) }
         save()
         if wasRunning {
             DiagnosticLog.info(
                 "instance.exit",
                 "browser exited; instance=\(id.uuidString); pid=\(processID)"
             )
-        }
-    }
-
-    private func consolidateHistoryBadges() {
-        let history = instances.filter {
-            $0.status != .running && $0.id != discardingLaunchID && $0.id != launchingInstanceID
-        }
-        var newestByBadge: [String: BrowserInstance] = [:]
-        for instance in history {
-            guard let badge = instance.dockBadge, !badge.isEmpty else { continue }
-            if let current = newestByBadge[badge], current.startedAt >= instance.startedAt { continue }
-            newestByBadge[badge] = instance
-        }
-
-        let removed = instances.filter { instance in
-            guard instance.status != .running,
-                  instance.id != discardingLaunchID, instance.id != launchingInstanceID,
-                  let badge = instance.dockBadge,
-                  let newest = newestByBadge[badge] else { return false }
-            return instance.id != newest.id
-        }
-        guard !removed.isEmpty else { return }
-        let removedIDs = Set(removed.map(\.id))
-        instances.removeAll { removedIDs.contains($0.id) }
-        for instance in removed {
-            BrowserProcessIcon.remove(instanceID: instance.id, applicationDirectory: applicationDirectory)
-            InstanceThumbnailStorage.removeThumbnail(for: instance, applicationDirectory: applicationDirectory)
         }
     }
 
@@ -1154,11 +1101,11 @@ final class InstanceStore: NSObject, ObservableObject {
         titleRefreshInFlight = true
         defer { titleRefreshInFlight = false }
 
-        var updates: [(UUID, Int32, ScreenshotService.PageState)] = []
-        await withTaskGroup(of: (UUID, Int32, ScreenshotService.PageState?).self) { group in
+        var updates: [(UUID, Int32, BrowserDevTools.PageState)] = []
+        await withTaskGroup(of: (UUID, Int32, BrowserDevTools.PageState?).self) { group in
             for (id, port, pid) in targets {
                 group.addTask {
-                    (id, pid, await ScreenshotService.currentPageState(debugPort: port))
+                    (id, pid, await BrowserDevTools.currentPageState(debugPort: port))
                 }
             }
             for await (id, pid, state) in group {
@@ -1179,11 +1126,11 @@ final class InstanceStore: NSObject, ObservableObject {
                 changed = true
             }
         }
-        if changed { save() }
+        if changed { save(deferred: true) }
     }
 
     private func refreshPageTitle(for instance: BrowserInstance) async {
-        guard let state = await ScreenshotService.currentPageState(debugPort: instance.debugPort, attempts: 5),
+        guard let state = await BrowserDevTools.currentPageState(debugPort: instance.debugPort, attempts: 5),
               let index = instances.firstIndex(where: { $0.id == instance.id }) else { return }
         var changed = false
         if !state.title.isEmpty, instances[index].lastPageTitle != state.title {
@@ -1194,7 +1141,7 @@ final class InstanceStore: NSObject, ObservableObject {
             instances[index].lastPageURL = state.url
             changed = true
         }
-        if changed { save() }
+        if changed { save(deferred: true) }
     }
 
     private func scheduleAutomaticThumbnailRefresh(force instanceID: UUID? = nil) {
@@ -1213,11 +1160,11 @@ final class InstanceStore: NSObject, ObservableObject {
             lastThumbnailAttempt[instance.id] = now
             Task { [weak self] in
                 guard let self else { return }
+                defer { self.thumbnailCapturesInFlight.remove(instance.id) }
                 if instance.thumbnailPath == nil {
-                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    do { try await Task.sleep(nanoseconds: 450_000_000) } catch { return }
                 }
                 await self.captureAndStoreThumbnail(instance)
-                self.thumbnailCapturesInFlight.remove(instance.id)
             }
         }
     }
@@ -1228,27 +1175,60 @@ final class InstanceStore: NSObject, ObservableObject {
             for: instance.id,
             applicationDirectory: applicationDirectory
         )
-        guard let captured = try? await ScreenshotService.captureThumbnail(
-            debugPort: instance.debugPort,
-            instanceID: instance.id,
-            outputURL: output
-        ), let index = instances.firstIndex(where: { $0.id == instance.id && $0.processID == instance.processID }),
+        let captured: URL
+        do {
+            captured = try await ScreenshotService.captureThumbnail(
+                debugPort: instance.debugPort, instanceID: instance.id, outputURL: output
+            )
+        } catch {
+            if !Task.isCancelled { DiagnosticLog.error("preview.capture", error) }
+            return
+        }
+        guard let index = instances.firstIndex(where: { $0.id == instance.id && $0.processID == instance.processID }),
               instance.id != discardingLaunchID else { return }
+        let changedPath = instances[index].thumbnailPath != captured.path
         instances[index].thumbnailPath = captured.path
         instances[index].thumbnailUpdatedAt = Date()
-        save()
+        if changedPath { save(deferred: true) }
     }
 
-    private func report(_ error: Error) {
+    func report(_ error: Error) {
         DiagnosticLog.error("store.error", error)
         errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+
+    func environmentConnected(_ instance: BrowserInstance) -> Bool {
+        instance.settingsSnapshot?.environment?.needsSession != true || environmentSessions[instance.id] != nil
+    }
+
+    private func connectEnvironment(_ instance: BrowserInstance) async throws {
+        guard let value = instance.settingsSnapshot?.environment, value.needsSession else { return }
+        let id = instance.id
+        guard runningInstances.contains(where: { $0.id == id && $0.processID == instance.processID }) else {
+            throw YTrayError.launchFailed("浏览器在应用环境模板前已退出")
+        }
+        let session = BrowserEnvironmentSession()
+        environmentSessions.updateValue(session, forKey: id)?.stop()
+        do {
+            try await session.start(port: instance.debugPort, environment: value) { [weak self, weak session] in
+                DispatchQueue.main.async {
+                    guard let self, let session, self.environmentSessions[id] === session else { return }
+                    self.environmentSessions[id] = nil
+                }
+            }
+            guard environmentSessions[id] === session else { throw CancellationError() }
+        } catch {
+            if environmentSessions[id] === session { environmentSessions[id] = nil }
+            session.stop()
+            throw error
+        }
     }
 
     private func waitForBrowser(launch: BrowserLauncher.LaunchResult, token: UUID,
                                 runtime: BrowserRuntime, configuration: LaunchSettings,
                                 selectedPlugins: [BrowserPlugin], history: BrowserInstance?) async {
         let instance = launch.instance
-        let ready = await ScreenshotService.waitUntilReady(debugPort: instance.debugPort)
+        let ready = await BrowserDevTools.waitUntilReady(debugPort: instance.debugPort)
         guard launchToken == token else { return }
         guard ready else {
             let stillRunning = instance.processID > 0 && Darwin.kill(instance.processID, 0) == 0
@@ -1278,6 +1258,15 @@ final class InstanceStore: NSObject, ObservableObject {
             finishLaunchFailure(YTrayError.launchFailed("浏览器进程在完成启动前退出"), token: token)
             return
         }
+        if configuration.environment?.needsSession == true {
+            launchMessage = "正在应用环境模板…"
+            do { try await connectEnvironment(instance) }
+            catch {
+                _ = await discardFailedLaunch(launch, configuration: configuration, history: history)
+                finishLaunchFailure(error, token: token)
+                return
+            }
+        }
         let usesProxyAuthentication = !(instance.settingsSnapshot?.proxyUsername ?? "").isEmpty
             || !(instance.settingsSnapshot?.proxyPassword ?? "").isEmpty
         let restoreURL = instance.lastPageURL?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1287,9 +1276,9 @@ final class InstanceStore: NSObject, ObservableObject {
         if let navigationTarget, !navigationTarget.isEmpty {
             do {
                 if usesProxyAuthentication {
-                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    try await Task.sleep(nanoseconds: 900_000_000)
                 }
-                try await ScreenshotService.navigate(debugPort: instance.debugPort, to: navigationTarget)
+                try await BrowserDevTools.navigate(debugPort: instance.debugPort, to: navigationTarget)
             } catch {
                 _ = await discardFailedLaunch(launch, configuration: configuration, history: history)
                 finishLaunchFailure(error, token: token)
@@ -1299,6 +1288,8 @@ final class InstanceStore: NSObject, ObservableObject {
         guard launchToken == token else { return }
         launchMessage = "\(instance.runtimeName) 已启动"
         launchPhase = .succeeded
+        record(restoringInstanceID == nil ? "启动身份" : "恢复身份", for: instance, category: .launch)
+        save()
         DiagnosticLog.info(
             "instance.ready",
             "instance ready; instance=\(instance.id.uuidString); pid=\(instance.processID); debugPort=\(instance.debugPort)"
@@ -1308,7 +1299,7 @@ final class InstanceStore: NSObject, ObservableObject {
         launchingInstanceID = nil
         restoringInstanceID = nil
         scheduleAutomaticThumbnailRefresh(force: instance.id)
-        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        do { try await Task.sleep(nanoseconds: 1_200_000_000) } catch { DiagnosticLog.error("launch.feedback", error) }
         guard launchToken == token, launchPhase == .succeeded else { return }
         launchMessage = ""
         launchPhase = .idle
@@ -1323,6 +1314,7 @@ final class InstanceStore: NSObject, ObservableObject {
         guard launchToken == token else { return }
         DiagnosticLog.error("extension.load", failure)
         let usesProxy = launchingUsesProxy
+        let name = instances.first { $0.id == launch.instance.id }?.name
         guard await discardFailedLaunch(launch, configuration: configuration, history: history) else {
             finishLaunchFailure(YTrayError.launchFailed("插件加载失败，且未能关闭未完成的浏览器实例"), token: token)
             return
@@ -1341,7 +1333,7 @@ final class InstanceStore: NSObject, ObservableObject {
         guard proceed, var retry = prompt.retrySettings(from: configuration) else { return }
         retry.dockBadge = launch.instance.dockBadge ?? configuration.dockBadge
         self.launch(mode: launch.instance.mode, customSettings: retry, customPluginIDs: [],
-                    restoring: history, launchUsesProxy: usesProxy)
+                    restoring: history, launchUsesProxy: usesProxy, identityName: name)
     }
 
     @discardableResult
@@ -1349,19 +1341,20 @@ final class InstanceStore: NSObject, ObservableObject {
                                      configuration: LaunchSettings,
                                      history: BrowserInstance?) async -> Bool {
         let instance = launch.instance
+        environmentSessions.removeValue(forKey: instance.id)?.stop()
         discardingLaunchID = instance.id
         launchingInstanceID = nil
         defer { discardingLaunchID = nil }
         if launch.process.isRunning { launch.process.terminate() }
         for _ in 0..<50 {
             if !launch.process.isRunning { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
         }
         if launch.process.isRunning {
             Darwin.kill(launch.process.processIdentifier, SIGKILL)
             for _ in 0..<20 {
                 if !launch.process.isRunning { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
             }
         }
         guard !launch.process.isRunning else { return false }
@@ -1399,13 +1392,13 @@ final class InstanceStore: NSObject, ObservableObject {
         report(error)
     }
 
-    private func nextAvailableDockBadge() -> String {
-        let used = Set(runningInstances.compactMap(\.dockBadge))
+    func nextAvailableDockBadge() -> String? {
+        let used = Set(instances.compactMap(\.dockBadge))
         for ordinal in 1...702 {
             let candidate = DockBadgeLabel.defaultLabel(for: ordinal)
             if !used.contains(candidate) { return candidate }
         }
-        return "ZZ"
+        return nil
     }
 }
 
@@ -1418,7 +1411,8 @@ enum InstanceThumbnailStorage {
 
     static func removeThumbnail(for instance: BrowserInstance, applicationDirectory: URL) {
         let managedURL = thumbnailURL(for: instance.id, applicationDirectory: applicationDirectory)
-        try? FileManager.default.removeItem(at: managedURL)
+        guard FileManager.default.fileExists(atPath: managedURL.path) else { return }
+        do { try FileManager.default.removeItem(at: managedURL) } catch { DiagnosticLog.error("preview.cleanup", error) }
     }
 }
 

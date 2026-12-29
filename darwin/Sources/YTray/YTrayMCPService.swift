@@ -21,7 +21,6 @@ final class YTrayMCPController: ObservableObject {
     @Published var draftPort: String
     @Published private(set) var configuredPort: Int
     @Published private(set) var phase: MCPServerPhase = .stopped
-    @Published private(set) var didCopyConfiguration = false
     @Published private(set) var validationMessage: String?
 
     private let store: InstanceStore
@@ -113,39 +112,24 @@ final class YTrayMCPController: ObservableObject {
         phase = .stopped
     }
 
-    func copyConfiguration() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(configurationText, forType: .string)
-        didCopyConfiguration = true
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            self?.didCopyConfiguration = false
-        }
-    }
-
     var toolDefinitions: [[String: Any]] { router.toolDefinitions }
 
-    var configurationJSON: String {
-        let object: [String: Any] = ["mcpServers": ["ytray": [
-            "type": "http", "url": endpoint, "headers": ["Authorization": "Bearer " + token]
-        ]]]
-        let data = try! JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self)
+    var browserService: MCPClientConfig.Service {
+        .init(.browser, url: endpoint, token: token)
     }
 
-    var configurationText: String {
-        """
-        请在你当前的 AI 客户端中添加下面的 YTray MCP 服务。它使用 Streamable HTTP，仅在本机可访问。
+    func runningServices(computer: SystemControlController) -> [MCPClientConfig.Service] {
+        var result: [MCPClientConfig.Service] = []
+        if store.isMCPAvailable { result.append(.init(.identity, url: MCPServer.endpoint)) }
+        if phase == .running {
+            if isEnabled { result.append(browserService) }
+            if let service = computer.mcpService(port: configuredPort) { result.append(service) }
+        }
+        return result
+    }
 
-        URL: \(endpoint)
-        Authorization: Bearer \(token)
-
-        通用配置示例：
-        \(configurationJSON)
-
-        这个令牌可以读取并操作 YTray 打开的浏览器页面，请像密码一样保管。
-        """
+    var configurationJSON: String {
+        get throws { try MCPClientConfig.render([browserService], client: .cursor, preview: false) }
     }
 
     private func start() {
@@ -310,6 +294,10 @@ final class YTrayMCPRouter {
             ])
             let capabilities = params["capabilities"] as? [String: Any] ?? [:]
             guard let sessionID = fileApproval.open(version: version, capabilities: capabilities) else { return response }
+            if let info = params["clientInfo"] as? [String: Any], let name = info["name"] as? String {
+                let label = String(name.filter { !$0.isNewline }.prefix(40)).trimmingCharacters(in: .whitespaces)
+                if !label.isEmpty { fileApproval.client(sessionID)?.displayName = label }
+            }
             var responseHeaders = response.headers
             responseHeaders["Mcp-Session-Id"] = sessionID
             return MCPHTTPResponse(status: response.status, headers: responseHeaders, body: response.body)
@@ -342,8 +330,9 @@ final class YTrayMCPRouter {
             return objectSchema(properties: fields, required: required)
         }
         return [
-            tool(name: "browser_open", description: "Open HTTP(S) in a connected instance. For a visible new tab pass background=false and check observation.visibility. The default leaves the current tab selected.",
-                 schema: actionSchema(properties: instanceIDProperty.merging(["url": string, "background": ["type": "boolean", "default": true,
+            tool(name: "browser_list_environments", description: "List saved templates for browser_open.", schema: objectSchema()),
+            tool(name: "browser_open", description: "Open HTTP(S) in a connected instance. Pass environment_id to launch a new identity from a saved template. For a visible new tab pass background=false and check observation.visibility. The default leaves the current tab selected.",
+                 schema: actionSchema(properties: instanceIDProperty.merging(["url": string, "environment_id": string, "background": ["type": "boolean", "default": true,
                     "description": "false selects the new tab in its window. Use browser_focus only if the user requests foreground activation."],
                     "new_draft": ["type": "boolean", "description": "Protect all subsequent browser actions in this MCP session for new drafts. Requires a persistent session. End the session to reset."],
                     "switch_action_id": ["type": "string", "description": "Use only the switch_target returned by browser_click to attach the exact new editor tab once. Requires instance_id and the exact URL in switch_target."],
@@ -479,11 +468,20 @@ final class YTrayMCPRouter {
         guard let name = params["name"] as? String else {
             return jsonRPCError(id: id, code: -32602, message: "Missing tool name")
         }
+        let arguments = params["arguments"] as? [String: Any] ?? [:]
+        var identity = (arguments["instance_id"] as? String).flatMap(UUID.init(uuidString:))
+        var succeeded = false
+        defer {
+            store.recordBrowserActivity(instanceID: identity, clientID: client.activityID, clientName: client.displayName,
+                                        action: MCPToolTitles.title(name), succeeded: succeeded)
+        }
         do {
             guard params["arguments"] == nil || params["arguments"] is [String: Any] else {
                 throw MCPToolError.invalidArguments("arguments 必须为对象")
             }
-            let arguments = params["arguments"] as? [String: Any] ?? [:]
+            if let pageID = arguments["page_id"] as? String {
+                identity = browserUse.instanceID(forPage: pageID)
+            }
             guard let definition = toolDefinitions.first(where: { $0["name"] as? String == name }),
                   let schema = definition["inputSchema"] as? [String: Any] else {
                 return jsonRPCError(id: id, code: -32602, message: "Unknown tool: \(name)")
@@ -495,6 +493,13 @@ final class YTrayMCPRouter {
             switch name {
             case "list_instances":
                 output = ["instances": store.runningInstances.map(instanceSummary)]
+            case "browser_list_environments":
+                output = ["environments": store.environmentSummaries]
+            case "browser_open" where arguments["environment_id"] != nil:
+                let resolved = try await browserUse.prepareEnvironment(arguments, store: store)
+                identity = (resolved["instance_id"] as? String).flatMap(UUID.init(uuidString:))
+                output = try await browserUse.call(name, arguments: resolved, client: client,
+                                                   request: id as? AnyHashable, confirmFiles: confirmFiles)
             case "browser_list_instances":
                 output = ["instances": store.runningInstances.map { instance in
                     ["instance_id": instance.id.uuidString, "name": instance.name,
@@ -504,8 +509,9 @@ final class YTrayMCPRouter {
                 output = try await browserUse.call(method, arguments: arguments, client: client, request: id as? AnyHashable, confirmFiles: confirmFiles)
             case "get_cdp_info":
                 let instance = try selectedInstance(arguments)
-                let version = try await ScreenshotService.versionInfo(debugPort: instance.debugPort)
-                let targets = try await ScreenshotService.targets(debugPort: instance.debugPort).map { target in
+                identity = instance.id
+                let version = try await BrowserDevTools.versionInfo(debugPort: instance.debugPort)
+                let targets = try await BrowserDevTools.targets(debugPort: instance.debugPort).map { target in
                     [
                         "id": target.id ?? NSNull(),
                         "type": target.type,
@@ -526,11 +532,12 @@ final class YTrayMCPRouter {
                 ]
             case "get_page_content":
                 let instance = try selectedInstance(arguments)
+                identity = instance.id
                 let maximum = arguments["max_chars"] as? Int ?? 50_000
                 guard (1_000...200_000).contains(maximum) else {
                     throw MCPToolError.invalidArguments("max_chars 需为 1000–200000")
                 }
-                let content = try await ScreenshotService.pageContent(
+                let content = try await BrowserDevTools.pageContent(
                     debugPort: instance.debugPort,
                     maximumCharacters: maximum,
                     includeHTML: arguments["include_html"] as? Bool ?? false
@@ -538,11 +545,12 @@ final class YTrayMCPRouter {
                 output = ["instance_id": instance.id.uuidString, "page": content]
             case "evaluate_javascript":
                 let instance = try selectedInstance(arguments)
+                identity = instance.id
                 guard let expression = arguments["expression"] as? String,
                       !expression.isEmpty, expression.count <= 100_000 else {
                     throw MCPToolError.invalidArguments("expression 不能为空且不能超过 100000 字符")
                 }
-                let result = try await ScreenshotService.evaluateJavaScript(
+                let result = try await BrowserDevTools.evaluateJavaScript(
                     debugPort: instance.debugPort,
                     expression: expression
                 )
@@ -550,7 +558,12 @@ final class YTrayMCPRouter {
             default:
                 return jsonRPCError(id: id, code: -32602, message: "Unknown tool: \(name)")
             }
-            return jsonRPCResult(id: id, result: toolResult(output))
+            if let pageID = output["page_id"] as? String {
+                identity = browserUse.instanceID(forPage: pageID) ?? identity
+            }
+            let result = toolResult(output)
+            succeeded = result["isError"] as? Bool != true
+            return jsonRPCResult(id: id, result: result)
         } catch let failure as MCPFileApproval.Failure {
             return jsonRPCResult(id: id, result: toolResult(
                 ["code": failure.rawValue, "error": failure.localizedDescription], isError: true
@@ -608,7 +621,13 @@ final class YTrayMCPRouter {
             output["automatic_replay_allowed"] = false
             output["observation_available"] = output["observation"] != nil
         }
-        let data = (try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let data: Data
+        do {
+            guard JSONSerialization.isValidJSONObject(output) else { throw MCPToolError.unavailable("MCP 工具结果无法编码") }
+            data = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
+        } catch {
+            return ["content": [["type": "text", "text": error.localizedDescription]], "isError": true]
+        }
         return [
             "content": [["type": "text", "text": String(decoding: data, as: UTF8.self)]],
             "structuredContent": output,

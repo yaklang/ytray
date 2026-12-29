@@ -398,6 +398,34 @@ final class BrowserUseTests: XCTestCase {
         XCTAssertEqual(BrowserUse.automaticGroup("https://notcsdn.net/path?draft=1").title, "YTray · notcsdn.net")
     }
 
+    func testUnverifiedClickIsAnErrorInBothTheToolResultAndActivity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false, monitorProcesses: false)
+        let router = YTrayMCPRouter(store: store)
+        defer {
+            router.browserUse.close()
+            store.flushState()
+        }
+        let (peer, page) = try share(router.browserUse)
+        let observe = Task { try await router.browserUse.call("browser_observe", arguments: ["page_id": page]) }
+        try await respond(peer, method: "observe") { $0 }
+        let observation = try await observe.value
+        let capture = try XCTUnwrap(observation["capture_id"] as? String)
+        let args = ["page_id": page, "capture_id": capture, "node_id": "save"]
+        let rpc: Object = ["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": ["name": "browser_click", "arguments": args] as Object]
+        let body = try JSONSerialization.data(withJSONObject: rpc)
+        let click = Task { await router.handle(body: body) }
+        try await respond(peer, method: "click") { _ in ["status": "unverified"] }
+        let response = await click.value
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? Object)
+        let result = try XCTUnwrap(payload["result"] as? Object)
+        XCTAssertEqual((result["structuredContent"] as? Object)?["code"] as? String, "verification_unconfirmed")
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        XCTAssertEqual(store.activities.first?.succeeded, false)
+    }
+
     func testSplitFrameAndUnknownWriteNeedFreshSameSiteReadback() async throws {
         let browser = BrowserUse()
         defer { browser.close() }

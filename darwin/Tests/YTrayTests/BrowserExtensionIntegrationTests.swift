@@ -115,7 +115,7 @@ final class BrowserExtensionIntegrationTests: XCTestCase {
         let loadedPlugin = try XCTUnwrap(loaded.first { $0["enabled"] as? Bool == true && ($0["path"] as? String).map(BrowserExtensionService.normalizedPath) == BrowserExtensionService.normalizedPath(plugin.path) })
         XCTAssertEqual(loadedPlugin["id"] as? String, ExtensionInstaller.chromiumExtensionID(for: plugin),
                        "configured=\(plugin.path); canonical=\(BrowserExtensionService.normalizedPath(plugin.path)); loaded=\(loadedPlugin)")
-        let title = await ScreenshotService.currentPageTitle(debugPort: initial.debugPort, attempts: 20)
+        let title = await BrowserDevTools.currentPageTitle(debugPort: initial.debugPort, attempts: 20)
         XCTAssertEqual(title, "Extension Integration Ready")
         let history = try await stop(store, instance: initial)
         let preferencesURL = URL(fileURLWithPath: history.profilePath).appendingPathComponent("Default/Preferences")
@@ -191,7 +191,7 @@ final class BrowserExtensionIntegrationTests: XCTestCase {
         XCTAssertEqual(store.settings.defaultPluginIDs, defaults)
         let profiles = try FileManager.default.contentsOfDirectory(atPath: store.applicationDirectory.appendingPathComponent("Profiles").path)
         XCTAssertEqual(profiles, [retry.id.uuidString])
-        let title = await ScreenshotService.currentPageTitle(debugPort: retry.debugPort, attempts: 20)
+        let title = await BrowserDevTools.currentPageTitle(debugPort: retry.debugPort, attempts: 20)
         XCTAssertEqual(title, "Extension Integration Ready")
     }
 
@@ -237,7 +237,7 @@ final class BrowserExtensionIntegrationTests: XCTestCase {
         XCTAssertTrue(store.plugins.allSatisfy(\.enabled))
         let extensions = try await inventory(port: retry.debugPort)
         XCTAssertFalse(extensions.contains { $0["enabled"] as? Bool == true })
-        let title = await ScreenshotService.currentPageTitle(debugPort: retry.debugPort, attempts: 20)
+        let title = await BrowserDevTools.currentPageTitle(debugPort: retry.debugPort, attempts: 20)
         XCTAssertEqual(title, "Restored Without Plugins")
         // A queued exit notification from an earlier Process must not stop this replacement.
         NotificationCenter.default.post(name: exitName, object: try XCTUnwrap(retiredProcess))
@@ -284,7 +284,7 @@ final class BrowserExtensionIntegrationTests: XCTestCase {
         XCTAssertTrue(injected)
         XCTAssertGreaterThan(proxy.authorizedRequests, 0)
         XCTAssertGreaterThan(proxy.challenges, 0)
-        let title = await ScreenshotService.currentPageTitle(debugPort: instance.debugPort)
+        let title = await BrowserDevTools.currentPageTitle(debugPort: instance.debugPort)
         XCTAssertEqual(title, "Proxy Extension Ready")
     }
 
@@ -357,7 +357,7 @@ final class BrowserExtensionIntegrationTests: XCTestCase {
         }
         let json = String(decoding: try JSONSerialization.data(withJSONObject: storage), as: UTF8.self)
         XCTAssertTrue(json.lowercased().contains(instance.id.uuidString.lowercased()), json)
-        let title = await ScreenshotService.currentPageTitle(debugPort: instance.debugPort, attempts: 30)
+        let title = await BrowserDevTools.currentPageTitle(debugPort: instance.debugPort, attempts: 30)
         XCTAssertEqual(title, "Proxy Extension Ready")
         let screenshot = try await ScreenshotService.capture(debugPort: instance.debugPort, instanceID: instance.id,
                                                              outputDirectory: store.applicationDirectory)
@@ -369,7 +369,7 @@ final class BrowserExtensionIntegrationTests: XCTestCase {
         XCTAssertEqual(restored.id, history.id)
         var restoredTitle: String?
         for _ in 0..<40 {
-            restoredTitle = await ScreenshotService.currentPageTitle(debugPort: restored.debugPort)
+            restoredTitle = await BrowserDevTools.currentPageTitle(debugPort: restored.debugPort)
             if restoredTitle == "Proxy Extension Ready" { break }
             try await Task.sleep(nanoseconds: 100_000_000)
         }

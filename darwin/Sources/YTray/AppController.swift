@@ -6,7 +6,6 @@ enum Brand {
     static let controlCursorNS = NSColor(srgbRed: 201 / 255, green: 107 / 255, blue: 80 / 255, alpha: 1)
     static let orange = Color(red: 242 / 255, green: 139 / 255, blue: 68 / 255)
     static let orangeNS = NSColor(calibratedRed: 242 / 255, green: 139 / 255, blue: 68 / 255, alpha: 1)
-    static let pale = Color(red: 1, green: 246 / 255, blue: 238 / 255)
 }
 
 @MainActor
@@ -23,7 +22,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var widgetPanel: NSPanel?
     private var managerWindow: NSWindow?
-    private var mcpWindow: NSWindow?
     private var smokeWindow: NSWindow?
     private let managerNavigation = ManagerNavigation()
     private var subscriptions: Set<AnyCancellable> = []
@@ -32,7 +30,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var suppressWidgetDismissalUntil = Date.distantPast
     private let focusSmoke = CommandLine.arguments.contains("--smoke-widget-focus")
     private let transientSmoke = CommandLine.arguments.contains("--smoke-widget-transient")
-    private let mcpWindowSmoke = CommandLine.arguments.contains("--smoke-mcp-window")
+    private let mcpNavigationSmoke = CommandLine.arguments.contains("--smoke-mcp-window")
     private let edgeWidgetSmoke = CommandLine.arguments.contains("--smoke-edge-widget-focus")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -53,16 +51,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UserDefaults.standard.removeObject(forKey: "ytray.widget-position.v1")
         if CommandLine.arguments.contains(ApplicationRelauncher.reopenedFlag) {
             showManager(section: .system)
-        } else if mcpWindowSmoke {
+        } else if mcpNavigationSmoke {
             showWidget()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self else { return }
-                self.showMCPConfiguration()
+                self.showManager(section: .mcp)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    let opened = self.mcpWindow?.isVisible == true && self.mcpWindow?.isKeyWindow == true && self.widgetPanel?.isVisible == false
-                    self.mcpWindow?.close()
+                    let opened = self.managerNavigation.selection == .mcp && self.managerWindow?.isVisible == true && self.managerWindow?.isKeyWindow == true && self.widgetPanel?.isVisible == false
+                    self.managerWindow?.close()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        let closed = self.mcpWindow?.isVisible == false
+                        let closed = self.managerWindow?.isVisible == false
                         print("MCP window smoke \(opened && closed ? "passed" : "FAILED"): opened=\(opened) closed=\(closed)")
                         NSApp.terminate(nil)
                     }
@@ -93,7 +91,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showManager(section: managerNavigation.selection ?? .quick)
+        showManager(section: managerNavigation.selection)
         DiagnosticLog.info("app.reopen", "manager_visible=\(managerWindow?.isVisible == true); minimized=\(managerWindow?.isMiniaturized == true)")
         return false
     }
@@ -136,6 +134,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DiagnosticLog.info("app.exit", "application will terminate")
         store.systemControl.shutDown()
         mcp.stop()
+        store.flushState()
     }
 
     private func configureStatusItem() {
@@ -158,7 +157,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.$runtimes.sink { [weak self] _ in
             Task { @MainActor in self?.updateWidgetSize() }
         }.store(in: &subscriptions)
-        store.$isProxyAdvancedExpanded.sink { [weak self] _ in
+        widgetPresentation.$isProxyAdvancedExpanded.sink { [weak self] _ in
             Task { @MainActor in self?.updateWidgetSize(animated: false) }
         }.store(in: &subscriptions)
         store.systemControl.$phase.sink { [weak self] _ in
@@ -230,13 +229,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func directLaunch() { store.launchConfigured(usePresetProxy: false) }
     @objc private func proxyLaunch() { store.launchConfigured(usePresetProxy: true) }
     @objc private func showWidgetAction() { showWidget() }
-    @objc private func showManagerAction() { showManager(section: .quick) }
+    @objc private func showManagerAction() { showManager(section: .instances) }
     @objc private func openLogsAction() { store.openDiagnosticLog() }
     @objc private func showUpdateAction() {
-        showManager(section: .settings)
-        if !appUpdater.isUpdateAvailable && !appUpdater.isBusy {
-            Task { await appUpdater.checkForUpdates() }
-        }
+        showManager(section: managerNavigation.selection)
+        managerNavigation.updatesRequested = true
     }
     @objc private func toggleEdgeDock() { edgeDock.toggleEnabled() }
     @objc private func quit() { NSApp.terminate(nil) }
@@ -308,7 +305,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             presentation: widgetPresentation,
             launchAtLogin: launchAtLogin,
             mcp: mcp,
-            openMCP: { [weak self] in self?.showMCPConfiguration() },
             openManager: { [weak self] section in self?.showManager(section: section) },
             closeWidget: { [weak self] in self?.hideWidget() }
         ))
@@ -491,39 +487,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.setFrame(frame, display: true, animate: false)
     }
 
-    private func showMCPConfiguration() {
+    func showManager(section: ManagerSection = .instances) {
         hideWidget()
-        let window: NSWindow
-        if let existing = mcpWindow { window = existing }
-        else {
-            window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 680),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-            window.title = "YTray · MCP 接入与函数"
-            window.minSize = NSSize(width: 820, height: 640)
-            window.isReleasedWhenClosed = false
-            window.contentViewController = NSHostingController(rootView: MCPConfigurationView(
-                controller: mcp, computer: store.systemControl,
-                openComputerSettings: { [weak self] in self?.showManager(section: .system) }
-            ))
-            window.delegate = self
-            window.center()
-            mcpWindow = window
-        }
-        NSApp.setActivationPolicy(.regular)
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func showManager(section: ManagerSection = .quick) {
-        managerNavigation.selection = section
-        managerNavigation.columnVisibility = .all
+        managerNavigation.open(section)
         let window: NSWindow
         if let existing = managerWindow { window = existing }
         else {
             window = NSWindow(contentRect: NSRect(origin: .zero, size: ManagerWindowMetrics.preferredSize),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
-            window.title = "YTray"
+            configureManagerWindow(window)
             window.minSize = ManagerWindowMetrics.minimumSize
             window.isReleasedWhenClosed = false
             window.sharingType = .readOnly
@@ -532,7 +505,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 navigation: managerNavigation,
                 launchAtLogin: launchAtLogin,
                 mcp: mcp,
-                quitApplication: { [weak self] in self?.quit() }
+                quitApplication: { [weak self] in self?.quit() },
+                refreshEdgeDock: { [weak self] in self?.edgeDock.update() }
             ))
             window.delegate = self
             if let screen = statusItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first {
@@ -551,7 +525,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         WidgetMetrics.height(
             runningCount: store.runningInstances.count,
             historyCount: store.historyInstances.count,
-            proxyAdvancedExpanded: store.isProxyAdvancedExpanded
+            proxyAdvancedExpanded: widgetPresentation.isProxyAdvancedExpanded
         )
     }
 
@@ -568,9 +542,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
-              window === managerWindow || window === mcpWindow else { return }
+              window === managerWindow else { return }
         DispatchQueue.main.async { [weak self] in
-            guard self?.managerWindow?.isVisible != true, self?.mcpWindow?.isVisible != true else { return }
+            guard self?.managerWindow?.isVisible != true else { return }
             NSApp.setActivationPolicy(.accessory)
         }
     }
@@ -610,25 +584,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let result = launchAtLogin.enableOnFirstLaunchIfNeeded() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self else { return }
-            self.showManager(section: .launchAtLogin)
+            self.showManager(section: self.managerNavigation.selection)
             let alert = NSAlert()
             alert.messageText = "YTray 开机启动"
             switch result {
             case .enabled:
-                alert.informativeText = "已默认开启开机启动。以后登录 macOS 时，YTray 会自动进入菜单栏；不会自动打开浏览器。你可以在“开机启动”页面随时管理。"
+                alert.informativeText = "已默认开启开机启动。以后登录 macOS 时，YTray 会自动进入菜单栏；不会自动打开浏览器。你可以在“设置 → 通用”页面随时管理。"
                 alert.alertStyle = .informational
             case .requiresApproval:
-                alert.informativeText = "YTray 已请求开机启动。请在“系统设置 → 通用 → 登录项”中允许；也可以稍后在 YTray 的“开机启动”页面处理。"
+                alert.informativeText = "YTray 已请求开机启动。请在“系统设置 → 通用 → 登录项”中允许；也可以稍后在 YTray 的“设置 → 通用”页面处理。"
                 alert.alertStyle = .informational
             case .failed(let message):
-                alert.informativeText = "暂时无法自动开启（\(message)）。这不影响其他功能；你可以稍后在 YTray 的“开机启动”页面重试。"
+                alert.informativeText = "暂时无法自动开启（\(message)）。这不影响其他功能；你可以稍后在 YTray 的“设置 → 通用”页面重试。"
                 alert.alertStyle = .warning
             }
             alert.addButton(withTitle: "知道了")
             if let window = self.managerWindow {
-                alert.beginSheetModal(for: window)
+                alert.beginSheetModal(for: window) { [weak self] _ in
+                    self?.managerNavigation.open(.settings)
+                }
             } else {
                 alert.runModal()
+                self.showManager(section: .settings)
             }
         }
     }
@@ -641,6 +618,7 @@ private enum WidgetOrigin {
 
 @MainActor
 final class WidgetPresentationState: ObservableObject {
+    @Published var isProxyAdvancedExpanded = false
     @Published var isPinned = false
 }
 
@@ -723,9 +701,19 @@ enum TrayIconRenderer {
     }
 }
 
+@MainActor
+func configureManagerWindow(_ window: NSWindow) {
+    window.title = "YTray"
+    window.styleMask.insert(.fullSizeContentView)
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.toolbarStyle = .unified
+    window.titlebarSeparatorStyle = .none
+}
+
 enum ManagerWindowMetrics {
     static let minimumSize = NSSize(width: 880, height: 600)
-    static let preferredSize = NSSize(width: 1_180, height: 760)
+    static let preferredSize = NSSize(width: 1_280, height: 804)
     static let screenMargin: CGFloat = 24
 
     static func contentSize(for visibleFrame: NSRect) -> NSSize {

@@ -89,9 +89,10 @@ struct ProxyPreset: Identifiable, Codable, Equatable, Hashable {
     var username: String = ""
     var password: String = ""
     var lastUsedAt = Date()
+    var saved = false
 
     private enum CodingKeys: String, CodingKey {
-        case id, server, remark, username, password, lastUsedAt
+        case id, server, remark, username, password, lastUsedAt, saved
     }
 
     init(
@@ -118,6 +119,7 @@ struct ProxyPreset: Identifiable, Codable, Equatable, Hashable {
         username = try container.decodeIfPresent(String.self, forKey: .username) ?? ""
         password = try container.decodeIfPresent(String.self, forKey: .password) ?? ""
         lastUsedAt = try container.decodeIfPresent(Date.self, forKey: .lastUsedAt) ?? Date()
+        saved = try container.decodeIfPresent(Bool.self, forKey: .saved) ?? false
     }
 }
 
@@ -138,6 +140,14 @@ struct ProxyEndpoint: Equatable, Sendable {
 }
 
 enum HTTPProxyAddress {
+    static func displayAddress(_ server: String) -> String {
+        do {
+            let endpoint = try split(server)
+            let host = endpoint.host.contains(":") ? "[\(endpoint.host)]" : endpoint.host
+            return "\(host):\(endpoint.port)"
+        } catch { return "无效代理地址" }
+    }
+
     static func build(scheme: ProxyScheme, host: String, port: Int) throws -> String {
         var normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if normalizedHost.hasPrefix("[") && normalizedHost.hasSuffix("]") {
@@ -221,8 +231,10 @@ enum LaunchMode: String, Codable, CaseIterable {
     }
 }
 
+enum IdentityNetwork: String, Codable { case direct, proxy, ask }
+
 struct LaunchSettings: Codable, Equatable {
-    static let currentConfigurationVersion = 5
+    static let currentConfigurationVersion = 6
     static let certificateDefaultMigrationVersion = 2
     static let defaultPresetProxyServer = "http://127.0.0.1:8083"
 
@@ -230,6 +242,7 @@ struct LaunchSettings: Codable, Equatable {
     var defaultRuntimeID: UUID?
     var profileRootPath = ""
     var homeURL = "chrome://newtab"
+    var proxyPresetID: UUID?
     var proxyServer = ""
     var proxyUsername = ""
     var proxyPassword = ""
@@ -241,6 +254,7 @@ struct LaunchSettings: Codable, Equatable {
     var presetProxyPassword = ""
     var presetProxyRemark = ""
     var presetProxyCheckTarget = ""
+    var newIdentityNetwork = IdentityNetwork.direct
     var recentProxyPresets: [ProxyPreset] = []
     var debugPort = 9222
     var restrictWebRTC = true
@@ -253,6 +267,14 @@ struct LaunchSettings: Codable, Equatable {
     var defaultPluginIDs: [UUID] = []
     var dockBadge = ""
     var mcpAutoStart = true
+    var environment: BrowserEnvironment?
+
+    static func validFlags(_ flags: String) -> Bool {
+        flags.components(separatedBy: .newlines).allSatisfy { line in
+            let flag = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return flag.isEmpty || (flag.hasPrefix("--") && !blockedCustomPrefixes.contains(where: { flag.hasPrefix($0) }))
+        }
+    }
 
     static let blockedCustomPrefixes = [
         "--user-data-dir", "--remote-debugging-address", "--remote-debugging-port",
@@ -263,13 +285,13 @@ struct LaunchSettings: Codable, Equatable {
     ]
 
     private enum CodingKeys: String, CodingKey {
-        case configurationVersion, defaultRuntimeID, profileRootPath, homeURL, proxyServer, proxyUsername
+        case configurationVersion, defaultRuntimeID, profileRootPath, homeURL, proxyServer, proxyUsername, proxyPresetID
         case presetProxyServer, presetProxyScheme, presetProxyHost, presetProxyPort
         case presetProxyUsername, presetProxyPassword, presetProxyRemark, presetProxyCheckTarget
-        case recentProxyPresets
+        case recentProxyPresets, newIdentityNetwork
         case debugPort, restrictWebRTC
         case disableNotifications, ignoreCertificateErrors, useTestType, colorizeBrowserInstances, autoConnectYakit
-        case additionalFlags
+        case additionalFlags, environment
         case defaultPluginIDs, dockBadge, mcpAutoStart
     }
 }
@@ -282,6 +304,7 @@ extension LaunchSettings {
         defaultRuntimeID = try container.decodeIfPresent(UUID.self, forKey: .defaultRuntimeID)
         profileRootPath = try container.decodeIfPresent(String.self, forKey: .profileRootPath) ?? ""
         homeURL = try container.decodeIfPresent(String.self, forKey: .homeURL) ?? "chrome://newtab"
+        proxyPresetID = try container.decodeIfPresent(UUID.self, forKey: .proxyPresetID)
         proxyServer = try container.decodeIfPresent(String.self, forKey: .proxyServer) ?? ""
         proxyUsername = try container.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
         proxyPassword = ""
@@ -306,6 +329,7 @@ extension LaunchSettings {
         presetProxyPassword = try container.decodeIfPresent(String.self, forKey: .presetProxyPassword) ?? ""
         presetProxyRemark = try container.decodeIfPresent(String.self, forKey: .presetProxyRemark) ?? ""
         presetProxyCheckTarget = try container.decodeIfPresent(String.self, forKey: .presetProxyCheckTarget) ?? ""
+        newIdentityNetwork = IdentityNetwork(rawValue: try container.decodeIfPresent(String.self, forKey: .newIdentityNetwork) ?? "") ?? .direct
         recentProxyPresets = try container.decodeIfPresent([ProxyPreset].self, forKey: .recentProxyPresets) ?? []
         debugPort = try container.decodeIfPresent(Int.self, forKey: .debugPort) ?? 9222
         restrictWebRTC = try container.decodeIfPresent(Bool.self, forKey: .restrictWebRTC) ?? true
@@ -320,6 +344,7 @@ extension LaunchSettings {
         ) ?? true
         autoConnectYakit = try container.decodeIfPresent(Bool.self, forKey: .autoConnectYakit) ?? true
         additionalFlags = try container.decodeIfPresent(String.self, forKey: .additionalFlags) ?? ""
+        environment = try container.decodeIfPresent(BrowserEnvironment.self, forKey: .environment)
         defaultPluginIDs = try container.decodeIfPresent([UUID].self, forKey: .defaultPluginIDs) ?? []
         dockBadge = try container.decodeIfPresent(String.self, forKey: .dockBadge) ?? ""
         mcpAutoStart = try container.decodeIfPresent(Bool.self, forKey: .mcpAutoStart) ?? true
@@ -333,7 +358,7 @@ enum InstanceStatus: String, Codable {
     var title: String {
         switch self {
         case .running: return "运行中"
-        case .stopped: return "已停止"
+        case .stopped: return "休眠"
         case .failed: return "启动失败"
         }
     }
@@ -376,13 +401,204 @@ struct BrowserInstance: Identifiable, Codable, Equatable {
     var dockBadge: String? = nil
     var settingsSnapshot: LaunchSettings? = nil
     var pluginIDs: [UUID]? = nil
+    var tags: [String]? = nil
+    var nextNetwork: PendingNetwork? = nil
+    var nextPluginIDs: [UUID]? = nil
+    var nextFlags: String? = nil
+
+    enum PendingNetwork: Codable, Equatable {
+        case direct
+        case proxy(UUID)
+    }
+
+    var pendingProxyID: UUID? {
+        if case .proxy(let id) = nextNetwork { return id }
+        return nil
+    }
+}
+
+struct IdentityTemplate: Codable, Equatable, Identifiable {
+    enum Network: String, CaseIterable, Codable {
+        case choose = "启动时选择"
+        case direct = "直连"
+        case saved = "已保存代理"
+    }
+
+    var id = UUID()
+    var name = ""
+    var runtimeID: UUID?
+    var network: Network = .choose
+    var proxyID: UUID?
+    var homeURL = ""
+    var additionalFlags = ""
+
+    var randomize: Bool?
+    var blockNotifications: Bool?
+
+    var environment: BrowserEnvironment?
+    var regionPool: [String]?
+    var windowPool: [String]?
+
+    static let languageOptions = Array(Set(BrowserEnvironment.regions.map(\.language))).sorted()
+    static let sizeOptions = BrowserEnvironment.displays.map(\.window)
+    static let zoneOptions = BrowserEnvironment.regions.map(\.zone)
+
+    var fixedValues: BrowserEnvironment { environment ?? BrowserEnvironment() }
+
+    func resolvedEnvironment() -> BrowserEnvironment {
+        var value = fixedValues
+        value.templateID = id
+        value.templateName = name
+        value.sampled = randomize == true
+        if value.sampled {
+            value.sample(regions: regionPool ?? [], windows: windowPool ?? [])
+        }
+        value.window = BrowserEnvironment.normalizedSize(value.window)
+        value.viewport = BrowserEnvironment.normalizedSize(value.viewport)
+        return value
+    }
+
+    func apply(to settings: inout LaunchSettings) {
+        let value = resolvedEnvironment()
+        settings.environment = value
+        if let policy = value.webRTC { settings.restrictWebRTC = policy == .restricted }
+        if let blockNotifications { settings.disableNotifications = blockNotifications }
+        if !additionalFlags.isEmpty { settings.additionalFlags = additionalFlags }
+        var lines = settings.additionalFlags.components(separatedBy: .newlines)
+        func override(_ key: String, _ value: String) {
+            lines.removeAll { $0.trimmingCharacters(in: .whitespaces).hasPrefix(key + "=") }
+            lines.append(key + "=" + value)
+        }
+        if !value.language.isEmpty { override("--lang", value.language) }
+        if let size = BrowserEnvironment.size(value.window) { override("--window-size", "\(size.width),\(size.height)") }
+        settings.additionalFlags = lines.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    var environmentIssue: String? {
+        if randomize == true {
+            guard let regionPool, let windowPool, !regionPool.isEmpty, !windowPool.isEmpty,
+                  regionPool.allSatisfy(Self.zoneOptions.contains), windowPool.allSatisfy(Self.sizeOptions.contains)
+            else { return "请至少选择一个有效地区和一组窗口尺寸。" }
+        }
+        var value = fixedValues
+        if randomize == true {
+            value.language = ""
+            value.timeZone = ""
+            value.window = ""
+            value.viewport = ""
+        }
+        return value.issue
+    }
+
+    func missingReference(runtimes: [BrowserRuntime], proxies: [ProxyPreset]) -> String? {
+        if let environmentIssue { return environmentIssue }
+        if !LaunchSettings.validFlags(additionalFlags) { return "每行一项，以 -- 开头。请移除由 YTray 管理的参数。" }
+        if let runtimeID, !runtimes.contains(where: { $0.id == runtimeID }) {
+            return "原浏览器已移除，请在模板中重新选择。"
+        }
+        if network == .saved && !proxies.contains(where: { $0.id == proxyID }) {
+            return "原代理已移除，请在模板中重新选择。"
+        }
+        return nil
+    }
+}
+
+extension LaunchSettings {
+    mutating func applyProxy(_ preset: ProxyPreset?) {
+        proxyPresetID = preset?.id
+        proxyServer = preset?.server ?? ""
+        proxyUsername = preset?.username ?? ""
+        proxyPassword = preset?.password ?? ""
+    }
+
+    mutating func restoreProxyCredentials(from presets: [ProxyPreset]) throws {
+        guard !proxyServer.isEmpty, !proxyUsername.isEmpty, proxyPassword.isEmpty else { return }
+        guard let id = proxyPresetID, let match = presets.first(where: {
+            $0.id == id && $0.server == proxyServer && $0.username == proxyUsername
+        }) else { throw YTrayError.missingProxyCredentials }
+        proxyPassword = match.password
+    }
+
+    mutating func rememberProxy(_ preset: ProxyPreset, templates: [IdentityTemplate], pending: [UUID] = []) {
+        var updated = preset
+        if let index = recentProxyPresets.firstIndex(where: {
+            $0.server.caseInsensitiveCompare(preset.server) == .orderedSame && $0.username == preset.username
+        }) {
+            let previous = recentProxyPresets.remove(at: index)
+            updated.id = previous.id
+            updated.saved = previous.saved || preset.saved
+        }
+        recentProxyPresets.insert(updated, at: 0)
+        let pinned = Set(templates.filter { $0.network == .saved }.compactMap(\.proxyID)).union(pending)
+        recentProxyPresets = recentProxyPresets.enumerated().compactMap { index, item in
+            index < 5 || item.saved || pinned.contains(item.id) ? item : nil
+        }
+    }
+}
+
+enum ActivitySource: String, Codable, CaseIterable {
+    case user, mcp, system
+
+    var title: String {
+        switch self {
+        case .user: return "我"
+        case .mcp: return "MCP"
+        case .system: return "系统"
+        }
+    }
+}
+
+enum ActivityCategory: String, Codable, CaseIterable {
+    case launch, sleep, network, screenshot, browser, systemControl, other
+
+    var title: String {
+        switch self {
+        case .launch: return "启动 / 恢复"
+        case .sleep: return "休眠"
+        case .network: return "网络"
+        case .screenshot: return "截图"
+        case .browser: return "浏览器控制"
+        case .systemControl: return "电脑控制"
+        case .other: return "身份"
+        }
+    }
+}
+
+struct BrowserActivitySession: Identifiable {
+    struct Key: Hashable {
+        let instanceID: UUID
+        let clientID: UUID
+    }
+    let id: Key
+    let clientName: String
+    let action: String
+    let timestamp: Date
+    let step: Int
+    var instanceID: UUID { id.instanceID }
+    var clientID: UUID { id.clientID }
+}
+
+struct IdentityActivity: Codable, Identifiable {
+    var id = UUID()
+    var instanceID: UUID?
+    var badge: String
+    var action: String
+    var source: ActivitySource = .user
+    var category: ActivityCategory = .other
+    var succeeded = true
+    var timestamp = Date()
+    var clientID: UUID? = nil
+    var clientName: String? = nil
+    var step = 0
 }
 
 struct PersistedState: Codable {
+    var activities: [IdentityActivity]?
     var runtimes: [BrowserRuntime] = []
     var plugins: [BrowserPlugin] = []
     var instances: [BrowserInstance] = []
     var settings = LaunchSettings()
+    var templates: [IdentityTemplate]?
 }
 
 struct MirrorManifest: Decodable {
@@ -460,6 +676,7 @@ enum YTrayError: LocalizedError {
     case invalidPlugin(String)
     case invalidURL(String)
     case invalidProxy(String)
+    case missingProxyCredentials
     case invalidFlag(String)
     case launchFailed(String)
     case downloadFailed(String)
@@ -472,6 +689,7 @@ enum YTrayError: LocalizedError {
         case .invalidExecutable(let value): return "找不到可执行的 Chrome：\(value)"
         case .invalidPlugin(let value): return "插件目录无效：\(value)（所选目录或其子目录中必须包含 manifest.json）"
         case .invalidURL(let value): return "启动地址无效：\(value)"
+        case .missingProxyCredentials: return "找不到对应代理凭据，请重新选择代理预设。"
         case .invalidProxy(let value): return "HTTP 代理地址无效：\(value)（例如 http://127.0.0.1:8083）"
         case .invalidFlag(let value): return "不允许覆盖实例隔离或调试参数：\(value)"
         case .launchFailed(let value): return "浏览器启动失败：\(value)"

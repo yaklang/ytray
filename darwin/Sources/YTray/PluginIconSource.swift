@@ -11,8 +11,14 @@ enum PluginIconSource {
     static func resolveIconPath(pluginDirectory: String) -> String? {
         let root = URL(fileURLWithPath: pluginDirectory, isDirectory: true)
             .standardizedFileURL.resolvingSymlinksInPath()
-        guard let data = try? Data(contentsOf: root.appendingPathComponent("manifest.json")),
-              let manifest = try? JSONDecoder().decode(IconManifest.self, from: data) else { return nil }
+        let manifest: IconManifest
+        do {
+            let data = try Data(contentsOf: root.appendingPathComponent("manifest.json"))
+            manifest = try JSONDecoder().decode(IconManifest.self, from: data)
+        } catch {
+            DiagnosticLog.error("plugins.icon", error)
+            return nil
+        }
 
         let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
         for relativePath in (manifest.icons ?? [:]).sorted(by: { iconSize($0.key) > iconSize($1.key) }).map(\.value) {

@@ -106,7 +106,8 @@ final class NativeControlServer {
             guard count > 0 else { return nil }
             data.append(contentsOf: buffer.prefix(count))
             if let newline = data.firstIndex(of: 10) {
-                return try? JSONSerialization.jsonObject(with: Data(data[..<newline])) as? [String: Any]
+                do { return try JSONSerialization.jsonObject(with: Data(data[..<newline])) as? [String: Any] }
+                catch { DiagnosticLog.error("control.request", error); return nil }
             }
         }
         return nil
@@ -123,6 +124,12 @@ final class NativeControlServer {
                 "protocolVersion": 1,
                 "defaultRuntimeId": store.defaultRuntime.map { $0.id.uuidString as Any } ?? NSNull(),
                 "runtimes": store.runtimes.map { ["id": $0.id.uuidString, "name": $0.displayTitle] },
+                "environments": store.templates.map { template -> [String: Any] in
+                    var item: [String: Any] = ["id": template.id.uuidString, "name": template.name,
+                                               "networkFromTemplate": template.network != .choose]
+                    item["runtimeId"] = template.runtimeID?.uuidString
+                    return item
+                },
                 "services": mcpServices(store),
                 "browserWorkflow": ["tasks": pageMCP?.browserUse.tasks ?? []],
             ])
@@ -140,23 +147,24 @@ final class NativeControlServer {
             }
             return await setMcpEnabled(store, service: service, enabled: enabled)
         case "get_mcp_configuration":
-            guard let service = request["service"] as? String, let config = mcpConfiguration(store, service: service) else {
-                return Self.failure("YTray MCP 服务尚未就绪")
-            }
-            return Self.encode(["ok": true, "configuration": config])
+            do {
+                guard let service = request["service"] as? String, let config = try mcpConfiguration(store, service: service) else {
+                    return Self.failure("YTray MCP 服务尚未就绪")
+                }
+                return Self.encode(["ok": true, "configuration": config])
+            } catch { return Self.failure(error.localizedDescription) }
         case "launch_browser":
             guard !store.isLaunching else { return Self.failure("YTray 正在启动另一个浏览器实例") }
-            let runtime: BrowserRuntime?
-            if let rawID = request["runtimeId"] as? String, !rawID.isEmpty {
-                runtime = UUID(uuidString: rawID).flatMap { id in store.runtimes.first { $0.id == id } }
-            } else {
-                runtime = store.defaultRuntime
+            guard request["runtimeId"] == nil || request["runtimeId"] is String,
+                  request["environmentId"] == nil || request["environmentId"] is String,
+                  request["useProxy"] == nil || request["useProxy"] is Bool else {
+                return Self.failure("启动参数类型错误")
             }
-            guard let runtime, var configuration = store.quickLaunchConfiguration(usePresetProxy: false) else {
-                return Self.failure("没有找到可启动的浏览器")
-            }
-            configuration.defaultRuntimeID = runtime.id
-            store.launch(mode: .quick, customSettings: configuration, launchUsesProxy: false)
+            do {
+                let configuration = try store.automationConfiguration(environmentID: request["environmentId"] as? String,
+                    runtimeID: request["runtimeId"] as? String, useProxy: request["useProxy"] as? Bool ?? false)
+                store.launch(mode: .quick, customSettings: configuration, launchUsesProxy: !configuration.proxyServer.isEmpty)
+            } catch { return Self.failure(error.localizedDescription) }
             guard let instanceId = store.launchingInstanceID else {
                 return Self.failure(store.errorMessage ?? "YTray 无法启动浏览器")
             }
@@ -216,17 +224,16 @@ final class NativeControlServer {
     }
 
     @MainActor
-    private func mcpConfiguration(_ store: InstanceStore, service: String) -> String? {
+    private func mcpConfiguration(_ store: InstanceStore, service: String) throws -> String? {
         switch service {
         case "instances" where store.isMCPAvailable:
-            let data = Self.encode(["mcpServers": ["ytray": ["type": "http", "url": MCPServer.endpoint]]])
-            return String(decoding: data, as: UTF8.self)
+            return try MCPClientConfig.render([.init(.identity, url: MCPServer.endpoint)], client: .cursor, preview: false)
         case "browser":
             guard let pageMCP, pageMCP.isEnabled, pageMCP.phase == .running else { return nil }
-            return pageMCP.configurationJSON
+            return try pageMCP.configurationJSON
         case "computer":
             guard let pageMCP, pageMCP.phase == .running else { return nil }
-            return store.systemControl.configurationJSON(port: pageMCP.configuredPort)
+            return try store.systemControl.configurationJSON(port: pageMCP.configuredPort)
         default:
             return nil
         }
