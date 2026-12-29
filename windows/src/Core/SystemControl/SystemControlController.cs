@@ -44,6 +44,7 @@ namespace YTray.Core.SystemControl
         public string LastError { get; private set; } = "";
         public string Activity { get; private set; } = "尚无电脑控制活动";
         public bool IsEnabled { get; private set; }
+        internal DateTime? EnabledAt { get; private set; }
         public bool IsActive => IsEnabled;
         public bool IsRunning => Phase == "Running" && _connection != null && _lifetime?.IsCancellationRequested == false;
         // UI refreshes every second; full hash verification belongs to startup/install,
@@ -133,6 +134,7 @@ namespace YTray.Core.SystemControl
                     catch (Exception error) { LastError = error.Message; Changed(); throw; }
                     _grant = grant;
                     _tools = tools;
+                    EnabledAt = DateTime.Now;
                     IsEnabled = true;
                     _reconnect = new Timer(_ => { if (IsEnabled) _ = MaintainConnectionAsync(); }, null, 5000, 5000);
                 }
@@ -185,6 +187,7 @@ namespace YTray.Core.SystemControl
         public void Stop()
         {
             lock (_sync) {
+                EnabledAt = null;
                 IsEnabled = false;
                 _token = null;
                 _grant = null;
@@ -215,6 +218,7 @@ namespace YTray.Core.SystemControl
             }
         }
         internal bool AllowedOrigin(string origin) => IsEnabled && _grant?.Origin == origin;
+        internal string? ActiveToken { get { lock (_sync) return IsEnabled ? _token : null; } }
         public string? ConfigurationJSON
         {
             get {

@@ -28,29 +28,59 @@ namespace YTray.Core
             ("澳大利亚 · 悉尼", "en-AU", "Australia/Sydney"),
         };
 
-        internal static readonly (int Width, int Height)[] Windows = { (1024, 768), (1280, 800), (1366, 768), (1440, 900), (1600, 900), (1920, 1080) };
-        internal static readonly (int Width, int Height)[] Viewports = { (960, 640), (1200, 680), (1280, 648), (1360, 780), (1520, 780), (1840, 960) };
+        internal readonly struct DisplayPreset
+        {
+            internal WindowSize Window { get; }
+            internal (int Width, int Height) Viewport { get; }
+            internal DisplayPreset(int width, int height, int innerWidth, int innerHeight)
+                => (Window, Viewport) = (new WindowSize(width, height), (innerWidth, innerHeight));
+        }
+
+        internal static readonly DisplayPreset[] Displays =
+        {
+            new(1024, 768, 960, 640), new(1280, 800, 1200, 680), new(1366, 768, 1280, 648),
+            new(1440, 900, 1360, 780), new(1600, 900, 1520, 780), new(1920, 1080, 1840, 960)
+        };
 
         internal static BrowserEnvironment Randomized(BrowserEnvironment template)
         {
+            var regions = Regions.Where(x => template.RegionCandidates == null || template.RegionCandidates.Contains(x.TimeZone)).ToArray();
+            var sizes = Displays.Where(display => template.WindowCandidates == null ||
+                template.WindowCandidates.Contains(display.Window)).ToArray();
+            if (regions.Length == 0 || sizes.Length == 0) throw new InvalidOperationException("请至少选择一个地区和一组窗口尺寸。");
             using var random = RandomNumberGenerator.Create();
             var selection = new byte[2];
             // Use only whole groups so all presets have the same probability.
             do { random.GetBytes(selection); }
-            while (selection[0] >= 256 - 256 % Regions.Length || selection[1] >= 256 - 256 % Windows.Length);
-            var region = Regions[selection[0] % Regions.Length];
-            var display = selection[1] % Windows.Length;
+            while (selection[0] >= 256 - 256 % regions.Length || selection[1] >= 256 - 256 % sizes.Length);
+            var region = regions[selection[0] % regions.Length];
+            var display = sizes[selection[1] % sizes.Length];
             var value = template.Clone();
             (value.Language, value.TimeZone) = (region.Language, region.TimeZone);
-            (value.WindowWidth, value.WindowHeight) = Windows[display];
-            (value.ViewportWidth, value.ViewportHeight) = Viewports[display];
+            (value.WindowWidth, value.WindowHeight) = (display.Window.Width, display.Window.Height);
+            (value.ViewportWidth, value.ViewportHeight) = display.Viewport;
             return value;
+        }
+
+        private static void ValidateCandidates(BrowserEnvironment environment)
+        {
+            if (environment.RandomizeOnLaunch)
+            {
+                // A null pool means all presets. Explicit selections must be nonempty and known.
+                if (environment.RegionCandidates is { } regions &&
+                    (regions.Length == 0 || regions.Any(zone => !Regions.Any(region => region.TimeZone == zone))))
+                    throw new InvalidOperationException("请至少选择一个有效地区。");
+                if (environment.WindowCandidates is { } sizes &&
+                    (sizes.Length == 0 || sizes.Any(size => !Displays.Any(item => item.Window.Equals(size)))))
+                    throw new InvalidOperationException("请至少选择一组有效窗口尺寸。");
+            }
         }
 
         internal static void Validate(BrowserEnvironment environment)
         {
             if (string.IsNullOrWhiteSpace(environment.Name) || environment.Name.Length > 80)
                 throw new InvalidOperationException("请输入长度不超过 80 字符的环境名称。");
+            ValidateCandidates(environment);
             if (environment.Language.Length != 0)
             {
                 try { CultureInfo.GetCultureInfo(environment.Language); }
@@ -84,6 +114,7 @@ namespace YTray.Core
             Directory.CreateDirectory(directory);
             var preferences = Path.Combine(directory, "Preferences");
             var json = File.Exists(preferences) ? JObject.Parse(File.ReadAllText(preferences)) : new JObject();
+            ValidateCandidates(environment);
             if (environment.Language.Length != 0)
             {
                 var intl = json["intl"] as JObject ?? new JObject();

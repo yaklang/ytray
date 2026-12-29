@@ -7,7 +7,7 @@
         ResizeMode="NoResize" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
     <shell:WindowChrome.WindowChrome>
-        <shell:WindowChrome CaptionHeight="44" ResizeBorderThickness="0" CornerRadius="0"
+        <shell:WindowChrome CaptionHeight="52" ResizeBorderThickness="0" CornerRadius="0"
                             GlassFrameThickness="0" UseAeroCaptionButtons="False"/>
     </shell:WindowChrome.WindowChrome>
 
@@ -15,7 +15,7 @@
             Background="{DynamicResource AppBackgroundBrush}">
         <Grid>
             <Grid.RowDefinitions>
-                <RowDefinition Height="44"/>
+                <RowDefinition Height="52"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="60"/>
@@ -26,9 +26,9 @@
                     <StackPanel Orientation="Horizontal" Margin="16,0" VerticalAlignment="Center">
                         <Image Source="pack://application:,,,/Assets/Icons/ytray-app.ico" Width="21" Height="21"
                                RenderOptions.BitmapScalingMode="HighQuality"/>
-                        <TextBlock Text="自定义启动向导" Margin="9,0,0,0" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
+                        <TextBlock Text="新建身份 · 高级向导" Margin="9,0,0,0" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
                     </StackPanel>
-                    <Button HorizontalAlignment="Right" Width="46" Height="43" Style="{StaticResource WindowCloseButton}" Click="Cancel_Click"
+                    <Button HorizontalAlignment="Right" Width="46" Height="51" Style="{StaticResource WindowCloseButton}" Click="Cancel_Click"
                             ToolTip="关闭" shell:WindowChrome.IsHitTestVisibleInChrome="True">
                         <Path Data="M 0 0 L 10 10 M 10 0 L 0 10"
                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.15"
@@ -40,8 +40,8 @@
             <Grid Grid.Row="1" Margin="26,18,26,14">
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                 <StackPanel>
-                    <TextBlock Text="配置本次隔离实例" FontSize="21" FontWeight="SemiBold"/>
-                    <TextBlock Text="本次参数仅对当前实例独立生效，不会覆盖全局默认设置。" FontSize="12"
+                    <TextBlock Text="配置浏览器身份" FontSize="21" FontWeight="SemiBold"/>
+                    <TextBlock Text="选择环境模板和网络，按需配置独立数据目录、调试端口和插件。" FontSize="12"
                                Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4,0,0"/>
                 </StackPanel>
                 <Grid x:Name="StepPanel" Grid.Row="1" Margin="0,18,0,0">

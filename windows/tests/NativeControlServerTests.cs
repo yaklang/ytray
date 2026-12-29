@@ -61,6 +61,25 @@ namespace YTray.Tests
         }
 
         [TestMethod]
+        public async Task ComputerControlRequiresExplicitApprovalEvenWithoutAWindow()
+        {
+            const string request = "{\"action\":\"set_mcp_enabled\",\"service\":\"computer\",\"enabled\":true}";
+            var directory = Path.Combine(Path.GetTempPath(), "ytray-native-test-" + Guid.NewGuid());
+            try
+            {
+                using var store = new InstanceStore(directory, false, false);
+                using var headless = new NativeControlServer(store);
+                Assert.IsFalse(JObject.Parse(await headless.HandleAsync(request)).Value<bool>("ok"));
+                int calls = 0;
+                using var rejected = new NativeControlServer(store, () => { ++calls; return false; });
+                Assert.IsFalse(JObject.Parse(await rejected.HandleAsync(request)).Value<bool>("ok"));
+                Assert.AreEqual(1, calls);
+                Assert.IsFalse(store.SystemControl.IsEnabled);
+            }
+            finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+        }
+
+        [TestMethod]
         public async Task RejectsUnlistedRuntimesAndInvalidMcpRequests()
         {
             var directory = Path.Combine(Path.GetTempPath(), "ytray-native-test-" + Guid.NewGuid());

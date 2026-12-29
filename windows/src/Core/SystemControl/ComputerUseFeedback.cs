@@ -58,12 +58,15 @@ namespace YTray.Core.SystemControl
             PublishOperation(operation);
         }
 
+        internal volatile bool ShowControlBanner = true;
+
         private void PublishOperation(ControlOperation operation)
         {
             if (operation.Task == null && !HasOperationFeedback(operation.Tool)) return;
             try { RequirePublicGrant(); } catch (ControlException) { return; }
             if (_connection is NativeControlConnection connection && _lifetime is CancellationTokenSource lifetime) {
                 var snapshot = operation.Snapshot();
+                snapshot["show_banner"] = ShowControlBanner;
                 if (operation.Task != null) snapshot["task"] = operation.Task.Summary(64);
                 _ = NotifyOperationFeedbackAsync(connection, lifetime.Token, snapshot);
             }

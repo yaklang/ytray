@@ -42,7 +42,7 @@ namespace YTray.Native
             var shown = _feedback.Operation(parameters.Value<long>("id"), phase, new IntPtr((long?)parameters["window_id"] ?? 0),
                 Clip((string?)parameters["description"] ?? "", 160), Clip((string?)parameters["context"] ?? "", 120),
                 parameters["task"] as JObject, SystemControlController.HasOperationFeedback((string?)parameters["tool"] ?? ""),
-                (string?)parameters["trace_id"], Clip((string?)parameters["label"] ?? "", 50));
+                (string?)parameters["trace_id"], Clip((string?)parameters["label"] ?? "", 50), (bool?)parameters["show_banner"] ?? true);
             return ControlJson.Result(new JObject { ["shown"] = shown });
         }
         internal JObject HighlightInspection(JObject parameters, WaitHandle? cancellation)

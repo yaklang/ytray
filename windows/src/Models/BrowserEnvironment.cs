@@ -10,6 +10,17 @@ namespace YTray.Models
     public enum BrowserEnvironmentCookies { Default, BlockThirdParty }
     public enum BrowserEnvironmentPermission { Default, Ask, Block }
 
+    public readonly struct WindowSize : IEquatable<WindowSize>
+    {
+        public int Width { get; }
+        public int Height { get; }
+        [Newtonsoft.Json.JsonConstructor]
+        public WindowSize(int width, int height) => (Width, Height) = (width, height);
+        public bool Equals(WindowSize other) => Width == other.Width && Height == other.Height;
+        public override bool Equals(object? obj) => obj is WindowSize other && Equals(other);
+        public override int GetHashCode() => (Width, Height).GetHashCode();
+    }
+
     public sealed class BrowserEnvironment
     {
         public Guid Id { get; set; } = Guid.NewGuid();
@@ -24,6 +35,8 @@ namespace YTray.Models
         public BrowserEnvironmentNetwork Network { get; set; }
         public Guid? ProxyPresetId { get; set; }
         public bool RandomizeOnLaunch { get; set; }
+        public string[]? RegionCandidates { get; set; }
+        public WindowSize[]? WindowCandidates { get; set; }
         public double? PixelRatio { get; set; }
         public BrowserEnvironmentColorScheme ColorScheme { get; set; }
         public BrowserEnvironmentMotion Motion { get; set; }
@@ -40,6 +53,8 @@ namespace YTray.Models
         {
             var copy = (BrowserEnvironment)MemberwiseClone();
             copy.Name = Name ?? "";
+            copy.RegionCandidates = (string[]?)RegionCandidates?.Clone();
+            copy.WindowCandidates = (WindowSize[]?)WindowCandidates?.Clone();
             copy.Language = Language ?? "";
             copy.TimeZone = TimeZone ?? "";
             return copy;

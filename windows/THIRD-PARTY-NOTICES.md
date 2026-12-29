@@ -1,6 +1,6 @@
 # Windows third-party dependencies
 
-YTray targets the .NET Framework 4.7.2 component included with Windows 10 1809 and later. It does not redistribute a .NET runtime. Managed HandyControl (MIT) and Newtonsoft.Json (MIT) dependencies are embedded using Costura.Fody (MIT).
+YTray targets the .NET Framework 4.7.2 component included with Windows 10 1809 and later. It does not redistribute a .NET runtime. The Newtonsoft.Json (MIT) dependency is embedded using Costura.Fody (MIT).
 
 YTray uses the unmodified WinSparkle 0.9.4 library under LGPL-2.1-or-later.
 Source, release and build instructions: https://github.com/vslavik/winsparkle/tree/v0.9.4

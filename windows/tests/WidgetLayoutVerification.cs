@@ -21,7 +21,7 @@ namespace YTray.Tests
             using (var store = WidgetReviewCapture.CreateStore(Path.Combine(root, "widget-layout")))
             {
                 ThemeManager.SetPreference(AppThemePreference.Dark);
-                var widget = new WidgetView(store, new LaunchAtLoginManager(new PreviewLaunchAtLoginBackend()));
+                var widget = new WidgetView(store, new LaunchAtLoginManager(new PreviewLaunchAtLoginBackend())) { IsProxyAdvancedExpanded = true };
                 try
                 {
                     widget.Show();
@@ -35,8 +35,10 @@ namespace YTray.Tests
                     Assert.AreEqual(28, widget.SaveBtn.ActualHeight, 0.01);
                     Assert.AreEqual(36, widget.DirectBtn.ActualHeight, 0.01);
                     Assert.AreEqual(32, widget.StartupBtn.ActualHeight, 0.01);
-                    Assert.AreEqual((Color)ColorConverter.ConvertFromString("#16191E"), ((SolidColorBrush)widget.RootBorder.Background).Color);
-                    Assert.AreEqual((Color)ColorConverter.ConvertFromString("#1E2229"), ((SolidColorBrush)widget.ProxyCard.Background).Color);
+                    var surface = (LinearGradientBrush)widget.RootBorder.Background;
+                    Assert.AreEqual((Color)widget.FindResource("FloatingTopColor"), surface.GradientStops[0].Color);
+                    Assert.AreEqual((Color)widget.FindResource("FloatingBottomColor"), surface.GradientStops[1].Color);
+                    Assert.AreSame(widget.FindResource("WidgetDeepBrush"), widget.ProxyCard.Background);
                     Assert.AreEqual(58, widget.ComputerControlCard.ActualHeight, 0.01);
                     Assert.AreEqual(38, widget.ComputerControlToggle.ActualWidth, 0.01);
                     Assert.AreEqual("复制电脑控制配置", widget.ComputerCopyLabel.Text);
@@ -105,13 +107,22 @@ namespace YTray.Tests
                     Assert.AreEqual(Visibility.Visible, widget.HistoryEmpty.Visibility);
                     Assert.AreEqual(Visibility.Collapsed, widget.RunningList.Visibility);
                     Assert.IsFalse(widget.ClearHistoryBtn.IsEnabled);
-                    widget.ComputerAdvancedButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    var settings = widget.ComputerSettingsWindow;
-                    Assert.IsNotNull(settings); Assert.IsTrue(settings!.IsVisible);
-                    widget.ComputerAdvancedButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    Assert.AreSame(settings, widget.ComputerSettingsWindow, "Advanced settings opened a duplicate window");
-                    Assert.IsInstanceOfType(settings.Content, typeof(YTray.Views.Pages.SystemControlPage));
-                    settings.Close(); Assert.IsNull(widget.ComputerSettingsWindow);
+                    var manager = new ManagerView(store, new LaunchAtLoginManager(new PreviewLaunchAtLoginBackend()))
+                        { Left = -4000, Top = 0, ShowInTaskbar = false, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual };
+                    widget.OpenManagerRequested += section => { manager.Show(); manager.NavigateTo(section!); };
+                    try
+                    {
+                        widget.ComputerAdvancedButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        manager.Dispatcher.Invoke(manager.UpdateLayout, DispatcherPriority.ApplicationIdle);
+                        Assert.IsTrue(manager.IsVisible);
+                        Assert.IsInstanceOfType(manager.ContentFrame.Content, typeof(YTray.Views.Pages.SystemControlPage));
+                        widget.Show();
+                        widget.McpSettingsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        manager.Dispatcher.Invoke(manager.UpdateLayout, DispatcherPriority.ApplicationIdle);
+                        Assert.IsInstanceOfType(manager.ContentFrame.Content, typeof(YTray.Views.Pages.McpPage));
+                        Assert.IsFalse(manager.Overlay.IsVisible);
+                    }
+                    finally { manager.Close(); }
                     widget.Show();
                     widget.PinBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     WidgetView.DismissForComputerUse();

@@ -1,0 +1,75 @@
+<UserControl x:Class="YTray.Views.NewIdentityView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="clr-namespace:YTray.Views" Foreground="{DynamicResource TextPrimaryBrush}">
+  <UserControl.Resources>
+    <Style x:Key="Label" TargetType="TextBlock" BasedOn="{StaticResource FieldLabel}">
+      <Setter Property="Margin" Value="0,12,0,5"/>
+    </Style>
+  </UserControl.Resources>
+  <StackPanel>
+    <DockPanel>
+      <Border x:Name="Badge" Width="42" Height="42" CornerRadius="11" Margin="0,0,12,0">
+        <TextBlock x:Name="Letter" VerticalAlignment="Center" HorizontalAlignment="Center" FontSize="17" FontWeight="Bold"/>
+      </Border>
+      <TextBox x:Name="IdentityName" MaxLength="80" FontWeight="SemiBold" AutomationProperties.Name="身份名称"/>
+    </DockPanel>
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="1.2*"/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
+      <StackPanel>
+        <TextBlock Text="浏览器" Style="{StaticResource Label}"/>
+        <ComboBox x:Name="Runtime" AutomationProperties.Name="浏览器">
+          <ComboBox.ItemTemplate>
+            <DataTemplate>
+              <DockPanel>
+                <Image Source="{Binding Icon}" Width="18" Height="18" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+                <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" ToolTip="{Binding Version}"/>
+              </DockPanel>
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+      </StackPanel>
+      <StackPanel Grid.Column="2">
+        <TextBlock Text="环境模板" Style="{StaticResource Label}"/>
+        <ComboBox x:Name="Templates" AutomationProperties.Name="环境模板" SelectionChanged="Template_Changed"/>
+      </StackPanel>
+    </Grid>
+    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+      <TextBlock Text="标签" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0,0,16,0"/>
+      <CheckBox x:Name="Production" Content="生产" Margin="0,0,18,0"/>
+      <CheckBox x:Name="Testing" Content="测试"/>
+    </StackPanel>
+    <TextBlock Text="网络" Style="{StaticResource Label}"/>
+    <Border x:Name="NetworkOptions" CornerRadius="7" Padding="2" Background="{DynamicResource PressedBrush}">
+      <UniformGrid Rows="1" Height="30">
+        <RadioButton x:Name="Direct" Content="直连" Style="{StaticResource NetworkSegment}"/>
+        <RadioButton x:Name="Preset" Content="预设代理" Style="{StaticResource NetworkSegment}"/>
+        <RadioButton x:Name="Saved" Content="已保存代理" Style="{StaticResource NetworkSegment}"/>
+      </UniformGrid>
+    </Border>
+    <ComboBox x:Name="Network" AutomationProperties.Name="选择已保存代理" Margin="0,6,0,0">
+      <ComboBox.Style>
+        <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+          <Setter Property="Visibility" Value="Collapsed"/>
+          <Style.Triggers>
+            <DataTrigger Binding="{Binding IsChecked, ElementName=Saved}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+          </Style.Triggers>
+        </Style>
+      </ComboBox.Style>
+    </ComboBox>
+    <TextBlock x:Name="FixedNetwork" Style="{StaticResource FieldLabel}"/>
+    <TextBlock Text="起始地址" Style="{StaticResource Label}"/>
+    <TextBox x:Name="Home" AutomationProperties.Name="起始地址"/>
+    <TextBlock Text="接入应用" Style="{StaticResource Label}"/>
+    <DockPanel>
+      <Button DockPanel.Dock="Right" Style="{StaticResource YTrayGhostButton}" Content="设为默认" Margin="5,0,0,0" Click="DefaultEngine_Click"/>
+      <views:BrowserEnginePicker x:Name="Engine" AutomationProperties.Name="接入应用"/>
+    </DockPanel>
+    <TextBlock x:Name="Hint" Margin="0,12,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12"/>
+    <DockPanel Margin="0,14,0,0">
+      <Button Content="高级向导…" Click="Wizard_Click" Style="{StaticResource YTrayGhostButton}"/>
+      <Button DockPanel.Dock="Right" x:Name="Start" Content="启动身份" Click="Start_Click" Style="{StaticResource YTrayPrimaryButton}" IsDefault="True"/>
+      <Button HorizontalAlignment="Right" Margin="0,0,8,0" Content="取消" Click="Cancel_Click" Style="{StaticResource YTrayButton}"/>
+    </DockPanel>
+  </StackPanel>
+</UserControl>

@@ -32,13 +32,16 @@ namespace YTray.Core.SystemControl
                 ThemeManager.SetPreference(AppThemePreference.Dark); manager.UpdateLayout(); Save(manager, Path.Combine(output, "mcp-overview-dark.png"));
                 manager.NavigateTo("system");
                 ThemeManager.SetPreference(AppThemePreference.Light);
-                var configuration = new SystemMcpWindow(store.SystemControl) { Owner = manager }; configuration.Show();
-                await configuration.Dispatcher.InvokeAsync(() => configuration.UpdateLayout(), DispatcherPriority.ApplicationIdle);
-                Save(configuration, Path.Combine(output, "system-mcp-light.png"));
-                ThemeManager.SetPreference(AppThemePreference.Dark); configuration.UpdateLayout(); Save(configuration, Path.Combine(output, "system-mcp-dark.png"));
-                configuration.Width = 680; configuration.Height = 480;
-                await configuration.Dispatcher.InvokeAsync(() => configuration.UpdateLayout(), DispatcherPriority.ApplicationIdle);
-                Save(configuration, Path.Combine(output, "system-mcp-minimum.png")); configuration.Close();
+                manager.ShowTools(McpService.Computer);
+                await manager.Dispatcher.InvokeAsync(() => manager.UpdateLayout(), DispatcherPriority.ApplicationIdle);
+                Save(manager, Path.Combine(output, "tool-catalog-light.png"));
+                ThemeManager.SetPreference(AppThemePreference.Dark);
+                manager.UpdateLayout();
+                Save(manager, Path.Combine(output, "tool-catalog-dark.png"));
+                manager.Width = manager.MinWidth;
+                manager.Height = manager.MinHeight;
+                await manager.Dispatcher.InvokeAsync(() => manager.UpdateLayout(), DispatcherPriority.ApplicationIdle);
+                Save(manager, Path.Combine(output, "tool-catalog-minimum.png"));
             } finally { manager.Close(); store.Dispose(); ThemeManager.Shutdown(); Application.Current.Shutdown(); }
         }
         internal static void Save(Window window, string path)

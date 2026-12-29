@@ -20,15 +20,24 @@ namespace YTray.Views
         private LaunchSettings _draft;
         private List<Guid> _pluginIDs;
         private bool _usePresetProxy;
+        private Guid? _presetId;
+        private string _name;
+        private readonly List<string> _tags;
 
-        public CustomLaunchWizard(InstanceStore store, BrowserEnvironment? environment = null, BrowserEngineTarget? engineTarget = null)
+        public CustomLaunchWizard(InstanceStore store, BrowserEnvironment? environment = null, BrowserEngineTarget? engineTarget = null,
+            string name = "", List<string>? tags = null, Guid? runtime = null, string? home = null,
+            bool? useProxy = null, ProxyPreset? preset = null)
         {
             InitializeComponent();
             WindowChromeHelper.Attach(this);
             _store = store;
-            _draft = new LaunchSettings(store.Settings.DefaultRuntimeID)
+            _name = name;
+            _tags = tags?.ToList() ?? new List<string>();
+            _usePresetProxy = useProxy ?? (store.Settings.NewIdentityNetwork == IdentityNetwork.Proxy);
+            _presetId = preset?.Id;
+            _draft = new LaunchSettings(runtime ?? store.Settings.DefaultRuntimeID)
             {
-                HomeURL = store.Settings.HomeURL,
+                HomeURL = home ?? store.Settings.HomeURL,
                 Environment = environment?.Clone(),
                 EngineTarget = engineTarget?.Clone() ?? store.DefaultBrowserEngine,
                 DebugPort = store.Settings.DebugPort,
@@ -110,6 +119,22 @@ namespace YTray.Views
         private UIElement BuildRuntimeStep()
         {
             var sp = new StackPanel();
+            var nameField = MakeField("身份名称（留空自动命名）", out var name);
+            name.Text = _name;
+            name.TextChanged += (_, __) => _name = name.Text;
+            sp.Children.Add(nameField);
+            var tags = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
+            foreach (var tagName in new[] { "生产", "测试" })
+            {
+                var choice = new CheckBox { Content = tagName, IsChecked = _tags.Contains(tagName), Margin = new Thickness(0, 0, 18, 0) };
+                choice.Click += (_, __) =>
+                {
+                    if (choice.IsChecked == true) _tags.Add(tagName);
+                    else _tags.Remove(tagName);
+                };
+                tags.Children.Add(choice);
+            }
+            sp.Children.Add(tags);
             var contextGrid = new Grid { Margin = new Thickness(0, 0, 0, 12) };
             contextGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             contextGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
@@ -163,7 +188,7 @@ namespace YTray.Views
                     HorizontalAlignment = HorizontalAlignment.Left,
                     Child = new Image
                     {
-                        Source = BrowserIconSource.FromExecutable(rt.ExecutablePath),
+                        Source = BrowserIconSource.ForRuntime(rt),
                         Width = 25,
                         Height = 25,
                         Stretch = Stretch.Uniform,
@@ -288,7 +313,7 @@ namespace YTray.Views
                 if (path == null) return;
                 if (!_store.TryPrepareProfileRoot(path, out var normalizedPath, out var error))
                 {
-                    MessageBox.Show(this, error, "无法使用数据目录", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    WorkspaceDialog.Alert(this, error, "无法使用数据目录");
                     return;
                 }
                 _draft.ProfileRootPath = normalizedPath;
@@ -296,8 +321,8 @@ namespace YTray.Views
             catch (Exception ex)
             {
                 CrashGuard.Record("pick-launch-profile-root", ex);
-                MessageBox.Show(this, "无法打开目录选择器：" + ex.Message,
-                    "YTray", MessageBoxButton.OK, MessageBoxImage.Warning);
+                WorkspaceDialog.Alert(this, "无法打开目录选择器：" + ex.Message,
+                    "YTray");
                 return;
             }
             ShowStep();
@@ -335,7 +360,23 @@ namespace YTray.Views
             Grid.SetColumn(proxy, 2);
             networkChoices.Children.Add(proxy);
             var environmentNetwork = _store.EnvironmentNetworkDescription(_draft.Environment);
-            if (environmentNetwork == null) sp.Children.Add(networkChoices);
+            if (environmentNetwork == null)
+            {
+                sp.Children.Add(networkChoices);
+                var presets = new ComboBox { Height = 36, Margin = new Thickness(0, 0, 0, 12) };
+                AutomationProperties.SetName(presets, "代理预设");
+                presets.Items.Add(new ComboBoxItem { Content = "当前预设 · " + proxyAddress });
+                foreach (var item in _store.Settings.RecentProxyPresets)
+                    presets.Items.Add(new ComboBoxItem { Content = (item.Remark + "  " + item.Server).Trim(), Tag = item.Id });
+                presets.SelectedItem = presets.Items.OfType<ComboBoxItem>().FirstOrDefault(x => x.Tag as Guid? == _presetId);
+                presets.SelectionChanged += (_, __) =>
+                {
+                    _presetId = (presets.SelectedItem as ComboBoxItem)?.Tag as Guid?;
+                    _usePresetProxy = true;
+                    SyncCards();
+                };
+                sp.Children.Add(presets);
+            }
             else sp.Children.Add(new TextBlock { Text = environmentNetwork, Margin = new Thickness(0, 0, 0, 12) });
             sp.Children.Add(MakeField("起始地址", out var urlBox));
             urlBox.Text = _draft.HomeURL;
@@ -432,25 +473,22 @@ namespace YTray.Views
         {
             if (!_usePresetProxy || _store.EnvironmentNetworkDescription(_draft.Environment) != null)
             {
-                _draft.ProxyServer = "";
-                _draft.ProxyUsername = "";
-                _draft.ProxyPassword = "";
+                InstanceStore.ApplyProxy(_draft, null);
                 return true;
             }
 
             try
             {
-                _draft.ProxyServer = HTTPProxyAddress.Build(
-                    _store.Settings.PresetProxyScheme,
-                    _store.Settings.PresetProxyHost,
-                    _store.Settings.PresetProxyPort);
-                _draft.ProxyUsername = _store.Settings.PresetProxyUsername;
-                _draft.ProxyPassword = _store.Settings.PresetProxyPassword;
+                var saved = _presetId.HasValue
+                    ? _store.Settings.RecentProxyPresets.FirstOrDefault(p => p.Id == _presetId)
+                        ?? throw new InvalidOperationException("所选代理已被移除，请重新选择。")
+                    : _store.Settings.DefaultProxy;
+                InstanceStore.ApplyProxy(_draft, saved);
                 return true;
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "HTTP 代理配置无效", MessageBoxButton.OK, MessageBoxImage.Warning);
+                WorkspaceDialog.Alert(this, ex.Message, "HTTP 代理配置无效");
                 return false;
             }
         }
@@ -458,7 +496,7 @@ namespace YTray.Views
         private UIElement BuildPluginStep()
         {
             var sp = new StackPanel();
-            var runtime = _store.Runtimes.FirstOrDefault(r => r.Id == _draft.DefaultRuntimeID);
+            var runtime = _store.Runtimes.FirstOrDefault(r => r.Id == (_draft.Environment?.RuntimeId ?? _draft.DefaultRuntimeID));
             var supportsPlugins = runtime != null;
             sp.Children.Add(new TextBlock { Text = "选择本次加载的本地插件", FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 12) });
             if (runtime != null && !BrowserLauncher.SupportsCommandLineExtensions(runtime.Kind))
@@ -511,9 +549,11 @@ namespace YTray.Views
             sp.Children.Add(new TextBlock { Text = "确认本次启动配置", FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 18) });
             var rt = _store.Runtimes.FirstOrDefault(r => r.Id == (_draft.Environment?.RuntimeId ?? _draft.DefaultRuntimeID));
             var grid = new Grid { Margin = new Thickness(18) };
-            for (int i = 0; i < 11; i++) grid.RowDefinitions.Add(new RowDefinition());
+            for (int i = 0; i < 13; i++) grid.RowDefinitions.Add(new RowDefinition());
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            AddReviewRow(grid, 11, "身份名称", string.IsNullOrWhiteSpace(_name) ? "自动命名" : _name);
+            AddReviewRow(grid, 12, "标签", _tags.Count == 0 ? "无" : string.Join(" · ", _tags));
             AddReviewRow(grid, 0, "浏览器", rt != null ? $"{rt.DisplayTitle} {rt.VersionLabel} · {rt.Source.Title()}" : "未选择");
             AddReviewRow(grid, 1, "启动地址", _draft.HomeURL);
             AddReviewRow(grid, 2, "网络", _store.EnvironmentNetworkDescription(_draft.Environment) ?? (_usePresetProxy
@@ -569,17 +609,15 @@ namespace YTray.Views
             if (ContentArea.Children[0] is FrameworkElement content && content.Tag is Func<bool> capture && !capture())
                 return;
             if (_step < 3) { _step++; ShowStep(); return; }
-            var runtime = _store.Runtimes.FirstOrDefault(r => r.Id == _draft.DefaultRuntimeID);
+            var runtime = _store.Runtimes.FirstOrDefault(r => r.Id == (_draft.Environment?.RuntimeId ?? _draft.DefaultRuntimeID));
             var effectivePluginIDs = _pluginIDs.ToList();
             _draft.DefaultPluginIDs = effectivePluginIDs;
-            if (!_store.Launch(LaunchMode.Custom, _draft, effectivePluginIDs, launchUsesProxy: _usePresetProxy))
+            if (!_store.Launch(LaunchMode.Custom, _draft, effectivePluginIDs, launchUsesProxy: _usePresetProxy, identityName: _name.Trim(), tags: _tags))
             {
                 if (_store.LaunchWasCancelled) return;
-                MessageBox.Show(this,
+                WorkspaceDialog.Alert(this,
                     _store.ErrorMessage ?? "无法启动浏览器，请检查当前配置。",
-                    "无法启动实例",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
+                    "无法启动实例");
                 return;
             }
             DialogResult = true;

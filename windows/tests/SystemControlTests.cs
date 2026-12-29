@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Newtonsoft.Json.Linq;
 using YTray.Core.SystemControl;
+using YTray.Core;
 using YTray.Core.BrowserUse;
 using YTray.Models;
 
@@ -24,7 +25,7 @@ namespace YTray.Tests
         public void PublicToolsExposeBilingualTitles()
         {
             using var controller = new SystemControlController(Path.Combine(Path.GetTempPath(), "ytray-titles-" + Guid.NewGuid().ToString("N")));
-            var tools = BrowserUseTools.Definitions.Concat(controller.Tools()).OfType<JObject>().ToArray();
+            var tools = McpServer.ToolDescriptions.Concat(BrowserUseTools.Definitions).Concat(controller.ReferenceTools()).OfType<JObject>().ToArray();
             foreach (var tool in tools)
             {
                 var name = tool.Value<string>("name");
@@ -35,6 +36,7 @@ namespace YTray.Tests
                 Assert.IsFalse(string.IsNullOrWhiteSpace(en) || string.IsNullOrWhiteSpace(zh), name);
                 Assert.AreEqual(en, tool.Value<string>("title"), name);
                 Assert.AreNotEqual(en, zh, name);
+                Assert.AreEqual(McpToolTitles.Title(name!), zh, name);
                 Assert.IsNull(tool["inputSchema"]?["properties"]?["_meta"], name);
             }
             var tabs = tools.Single(t => t.Value<string>("name") == "browser_list_pages");

@@ -25,22 +25,22 @@ namespace YTray.Views
         private bool _menuOpen;
         private bool _refreshScheduled;
         private int _dismissGeneration;
-        private int _actionFeedbackGeneration;
+        private readonly TimedFeedback _feedback = new();
         private int _computerCopyFeedbackGeneration;
-        internal SystemControlSettingsWindow? ComputerSettingsWindow { get; private set; }
-        internal SystemControlSettingsWindow? McpSettingsWindow { get; private set; }
         private readonly ThumbnailPreviewWindow _thumbnailPreview = new ThumbnailPreviewWindow();
         private string? _runningSignature;
         private string? _historySignature;
 
-        public event EventHandler? OpenManagerRequested;
+        internal bool IsProxyAdvancedExpanded { get; set; }
+        public event Action<string?>? OpenManagerRequested;
 
         public WidgetView(InstanceStore store, LaunchAtLoginManager? launchAtLogin = null)
         {
             _store = store;
             _launchAtLogin = launchAtLogin ?? new LaunchAtLoginManager();
             InitializeComponent();
-            ApplyWidgetPalette();
+            ThemeManager.ApplyLocalPalette(Resources, ThemeManager.IsDark);
+            UpdatePinAppearance();
             LoadProxyEditor();
             Loaded += (s, e) => Refresh();
             Deactivated += OnDeactivated;
@@ -48,17 +48,13 @@ namespace YTray.Views
             {
                 _store.PropertyChanged -= OnStorePropertyChanged;
                 InstanceThumbnailImageSource.ImageLoaded -= OnThumbnailImageLoaded;
-                ThemeManager.ThemeChanged -= OnThemeChanged;
                 _launchAtLogin.PropertyChanged -= OnStorePropertyChanged;
                 _thumbnailPreview.Close();
-                ComputerSettingsWindow?.Close();
-                McpSettingsWindow?.Close();
             };
             _store.PropertyChanged += OnStorePropertyChanged;
             _store.SystemControl.PropertyChanged += OnStorePropertyChanged;
             Closed += (_, __) => _store.SystemControl.PropertyChanged -= OnStorePropertyChanged;
             InstanceThumbnailImageSource.ImageLoaded += OnThumbnailImageLoaded;
-            ThemeManager.ThemeChanged += OnThemeChanged;
             _launchAtLogin.PropertyChanged += OnStorePropertyChanged;
         }
 
@@ -75,26 +71,13 @@ namespace YTray.Views
             await System.Threading.Tasks.Task.Delay(2200);
             if (generation == _computerCopyFeedbackGeneration && IsLoaded) ComputerCopyLabel.Text = "复制电脑控制配置";
         }
-        private void ComputerAdvanced_Click(object sender, RoutedEventArgs e)
-        {
-            if (ComputerSettingsWindow == null) {
-                var settings = new SystemControlSettingsWindow(_store);
-                settings.Closed += (_, __) => { if (ReferenceEquals(ComputerSettingsWindow, settings)) ComputerSettingsWindow = null; };
-                ComputerSettingsWindow = settings;
-            }
-            ComputerSettingsWindow.ShowFor(this);
-            HideWidget();
-        }
+        private void ComputerAdvanced_Click(object sender, RoutedEventArgs e) => ShowAutomationSettings(mcp: false);
+        private void McpSettings_Click(object sender, RoutedEventArgs e) => ShowAutomationSettings(mcp: true);
 
-        private void McpSettings_Click(object sender, RoutedEventArgs e)
+        private void ShowAutomationSettings(bool mcp)
         {
-            if (McpSettingsWindow == null) {
-                var settings = new SystemControlSettingsWindow(_store, mcp: true);
-                settings.Closed += (_, __) => { if (ReferenceEquals(McpSettingsWindow, settings)) McpSettingsWindow = null; };
-                McpSettingsWindow = settings;
-            }
-            McpSettingsWindow.ShowFor(this);
             HideWidget();
+            OpenManagerRequested?.Invoke(mcp ? "mcp" : "system");
         }
 
         private void OnThumbnailImageLoaded(object? sender, EventArgs e)
@@ -106,6 +89,7 @@ namespace YTray.Views
 
         private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (e.PropertyName == nameof(InstanceStore.Activities)) return;
             ScheduleRefresh();
         }
 
@@ -259,11 +243,11 @@ namespace YTray.Views
             if (!string.IsNullOrWhiteSpace(_store.Settings.PresetProxyRemark))
                 summary += " · " + _store.Settings.PresetProxyRemark;
             if (ProxySummaryText != null) ProxySummaryText.Text = summary;
-            RecentProxyCount.Text = $"最近 {_store.Settings.RecentProxyPresets.Count}/5";
-            ProxyCard.Height = _store.IsProxyAdvancedExpanded ? 248 : 50;
-            AdvancedPanel.Visibility = _store.IsProxyAdvancedExpanded ? Visibility.Visible : Visibility.Collapsed;
-            if (AdvancedLabel != null) AdvancedLabel.Text = _store.IsProxyAdvancedExpanded ? "收起" : "配置";
-            AdvancedGlyph.Text = _store.IsProxyAdvancedExpanded ? "\uE70E" : "\uE70D";
+            RecentProxyCount.Text = $"最近 {Math.Min(5, _store.Settings.RecentProxyPresets.Count)}/5";
+            ProxyCard.Height = IsProxyAdvancedExpanded ? 248 : 50;
+            AdvancedPanel.Visibility = IsProxyAdvancedExpanded ? Visibility.Visible : Visibility.Collapsed;
+            if (AdvancedLabel != null) AdvancedLabel.Text = IsProxyAdvancedExpanded ? "收起" : "配置";
+            AdvancedGlyph.Text = IsProxyAdvancedExpanded ? "\uE70E" : "\uE70D";
             StartupLabel.Text = _launchAtLogin.IsEnabled ? "开机启动已开" : "开启开机启动";
             StartupBtn.SetResourceReference(ForegroundProperty,
                 _launchAtLogin.IsEnabled ? "WidgetAccentBrush" : "WidgetTextPrimaryBrush");
@@ -289,42 +273,6 @@ namespace YTray.Views
         private bool ShouldStayOpen => _isPinned || _hasModal || _menuOpen
             || SchemeCombo.IsDropDownOpen || _store.IsConfirmingLaunch
             || _store.ProxyCheckPhase == ProxyCheckPhase.Checking;
-
-        private void OnThemeChanged(object? sender, EventArgs e) => ApplyWidgetPalette();
-
-        private void ApplyWidgetPalette()
-        {
-            var dark = ThemeManager.IsDark;
-            var colors = new (string Key, string Dark, string Light)[]
-            {
-                ("WidgetSurfaceBrush", "#16191E", "#F4F5F7"),
-                ("WidgetDeepBrush", "#1E2229", "#FFFFFF"),
-                ("WidgetRaisedBrush", "#262B34", "#EFF1F4"),
-                ("WidgetInputBrush", "#14171C", "#F8F9FB"),
-                ("WidgetComboBrush", "#242932", "#F0F2F5"),
-                ("WidgetHoverBrush", "#2C323D", "#E7EAF0"),
-                ("WidgetBorderBrush", "#323945", "#D5D9E2"),
-                ("WidgetSwitchOffBrush", "#4A5260", "#C7CCD6"),
-                ("WidgetSwitchOnBrush", "#F97324", "#F97324"),
-                ("WidgetHairlineBrush", "#272D36", "#E5E8EE"),
-                ("WidgetTextPrimaryBrush", "#F1F3F5", "#1A1D21"),
-                ("WidgetTextSecondaryBrush", "#9EA5B0", "#5B616B"),
-                ("WidgetTextTertiaryBrush", "#6C737F", "#8C939E"),
-                ("WidgetPlaceholderBrush", "#6C737F", "#8C939E"),
-                ("WidgetAccentBrush", "#F97324", "#F97324"),
-                ("WidgetLaunchSecondaryBrush", "#252A33", "#FFFFFF"),
-                ("WidgetAccentBorderBrush", "#4A3323", "#E8C9B5"),
-                ("WidgetOrangePaleBrush", "#382418", "#FFF1E6"),
-                ("WidgetDangerBrush", "#F0524D", "#DC4440"),
-                ("WidgetDangerPaleBrush", "#331E20", "#FDECEB"),
-                ("WidgetDangerBorderBrush", "#52282B", "#F5CECC"),
-                ("WidgetSuccessBrush", "#26B86D", "#1F9256"),
-                ("WidgetSuccessPaleBrush", "#182E23", "#E6F5ED"),
-            };
-            foreach (var entry in colors)
-                Resources[entry.Key] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(dark ? entry.Dark : entry.Light));
-            UpdatePinAppearance();
-        }
 
         private void LoadProxyEditor()
         {
@@ -358,7 +306,7 @@ namespace YTray.Views
 
         private void Advanced_Click(object sender, RoutedEventArgs e)
         {
-            _store.IsProxyAdvancedExpanded = !_store.IsProxyAdvancedExpanded;
+            IsProxyAdvancedExpanded = !IsProxyAdvancedExpanded;
             RefreshAndMeasure();
             ClampToWorkingArea();
         }
@@ -460,8 +408,7 @@ namespace YTray.Views
             try
             {
                 _launchAtLogin.Refresh();
-                if (_launchAtLogin.IsEnabled && MessageBox.Show(this, "关闭后，登录 Windows 时 YTray 将不会自动进入系统托盘。",
-                        "确认关闭开机启动？", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+                if (_launchAtLogin.IsEnabled && !WorkspaceDialog.ConfirmDisableStartup(this)) return;
                 if (!_launchAtLogin.SetEnabled(!_launchAtLogin.IsEnabled))
                     ShowInstanceAction(_launchAtLogin.ErrorMessage ?? "无法保存开机启动设置", true);
                 Refresh();
@@ -474,8 +421,8 @@ namespace YTray.Views
             _hasModal = true;
             try
             {
-                if (MessageBox.Show(this, "将删除全部历史记录；正在运行的浏览器不会受到影响。",
-                        "清理全部历史？", MessageBoxButton.OKCancel, MessageBoxImage.Question) == MessageBoxResult.OK)
+                if (WorkspaceDialog.Confirm(this, "将删除全部历史记录；正在运行的浏览器不会受到影响。",
+                        "清理全部历史？", "清理历史"))
                     _store.RemoveAllHistory();
             }
             finally { _hasModal = false; CancelPendingDismiss(); Refresh(); }
@@ -538,13 +485,19 @@ namespace YTray.Views
                 return false;
             }
 
-            _store.Settings.PresetProxyScheme = SchemeCombo.SelectedIndex == 1 ? ProxyScheme.Https : ProxyScheme.Http;
-            _store.Settings.PresetProxyHost = HostBox.Text?.Trim() ?? "";
-            _store.Settings.PresetProxyPort = port;
-            _store.Settings.PresetProxyRemark = RemarkBox.Text?.Trim() ?? "";
-            _store.Settings.PresetProxyUsername = UsernameBox.Text.Trim();
-            _store.Settings.PresetProxyPassword = PasswordInput.Password;
-            _store.Settings.PresetProxyCheckTarget = TargetBox.Text.Trim();
+            try
+            {
+                var server = HTTPProxyAddress.Build(SchemeCombo.SelectedIndex == 1 ? ProxyScheme.Https : ProxyScheme.Http,
+                    HostBox.Text.Trim(), port);
+                _store.RememberPresetProxy(new ProxyPreset(server, RemarkBox.Text, UsernameBox.Text, PasswordInput.Password),
+                    TargetBox.Text.Trim());
+            }
+            catch (Exception error)
+            {
+                ProxyStatus.Text = error.Message;
+                ProxyStatus.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+                return false;
+            }
             _editorDirty = false;
             ProxyStatus.Foreground = (Brush)FindResource("WidgetTextSecondaryBrush");
             return true;
@@ -565,7 +518,7 @@ namespace YTray.Views
         private void OpenManager_Click(object sender, RoutedEventArgs e)
         {
             HideWidget();
-            OpenManagerRequested?.Invoke(this, e);
+            OpenManagerRequested?.Invoke(null);
         }
 
         private void Close_Click(object sender, RoutedEventArgs e) => HideWidget();
@@ -648,28 +601,13 @@ namespace YTray.Views
         private void Save_Click(object sender, RoutedEventArgs e)
         {
             if (!CommitProxyEditor()) return;
-            var saved = _store.RememberPresetProxy();
             Refresh();
-            ProxyStatus.Text = saved == null ? (_store.ErrorMessage ?? "保存失败") : "已保存预设";
-            ProxyStatus.Foreground = saved == null
-                ? (Brush)FindResource("DangerBrush")
-                : (Brush)FindResource("SuccessBrush");
+            ProxyStatus.Text = "已保存预设";
+            ProxyStatus.SetResourceReference(TextBlock.ForegroundProperty, "SuccessBrush");
         }
 
-        private async void ShowInstanceAction(string text, bool isError, bool keepVisible = false)
-        {
-            var generation = ++_actionFeedbackGeneration;
-            InstanceActionStatus.Text = text;
-            InstanceActionStatus.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
-            InstanceActionStatus.ToolTip = text;
-            InstanceActionStatus.Foreground = (Brush)FindResource(isError ? "DangerBrush" : "WidgetTextSecondaryBrush");
-            if (keepVisible) return;
-            await System.Threading.Tasks.Task.Delay(3200);
-            if (generation == _actionFeedbackGeneration && IsLoaded)
-            {
-                InstanceActionStatus.Text = "";
-                InstanceActionStatus.Visibility = Visibility.Collapsed;
-            }
-        }
+        private void ShowInstanceAction(string text, bool isError, bool keepVisible = false) =>
+            _feedback.Show(InstanceActionStatus, InstanceActionStatus, text, keepVisible ? 0 : 3200,
+                isError ? "DangerBrush" : "WidgetTextSecondaryBrush");
     }
 }

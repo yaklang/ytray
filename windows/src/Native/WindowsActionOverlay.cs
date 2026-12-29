@@ -47,7 +47,7 @@ namespace YTray.Native
         // Private worker feedback, one lifecycle per public MCP operation. The
         // cursor's internal key/text steps do not restart the operation banner.
         internal bool Operation(long id, string phase, IntPtr target, string description, string context, JObject? task = null,
-            bool showEdges = true, string? traceId = null, string? label = null)
+            bool showEdges = true, string? traceId = null, string? label = null, bool showBanner = true)
         {
             var previous = Interlocked.Read(ref _announcedOperation);
             if (id > previous && Interlocked.CompareExchange(ref _announcedOperation, id, previous) == previous
@@ -58,7 +58,7 @@ namespace YTray.Native
                 foreach (var surface in Surfaces)
                     if (surface.Value == thread && IsInteractiveKind(WindowKind(surface.Key))) ShowWindow(surface.Key, 0);
             }
-            return Post(window => window.Operation(id, phase, target, description, context, task, showEdges, traceId, label));
+            return Post(window => window.Operation(id, phase, target, description, context, task, showEdges, traceId, label, showBanner));
         }
         internal bool OperationTarget(long id, IntPtr target) => Post(window => window.OperationTarget(id, target));
         internal void DismissOperation() => Post(window => window.DismissOperation());
@@ -292,10 +292,10 @@ namespace YTray.Native
                 if (AcceptsClicks && e.Button == Forms.MouseButtons.Left) OnDetailsClick?.Invoke();
             }
             internal void Operation(long id, string phase, IntPtr target, string description, string context, JObject? task,
-                bool showEdges, string? traceId, string? label)
+                bool showEdges, string? traceId, string? label, bool showBanner)
             {
                 _activity ??= new OperationFeedback(this);
-                _activity.Update(id, phase, target, description, context, task, showEdges, traceId, label);
+                _activity.Update(id, phase, target, description, context, task, showEdges, traceId, label, showBanner);
             }
             internal void OperationTarget(long id, IntPtr target) => _activity?.SetTarget(id, target);
             internal void DismissOperation() => _activity?.Stop();

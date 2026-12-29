@@ -85,7 +85,7 @@
                                 <TextBlock x:Name="ComputerCopyLabel" Text="复制电脑控制配置" FontWeight="Medium" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" FontSize="10.5"/>
                             </Button>
                             <Border Width="1" Height="10" Background="{DynamicResource WidgetBorderBrush}" Margin="7,0"/>
-                            <Button x:Name="ComputerAdvancedButton" Click="ComputerAdvanced_Click" Style="{StaticResource WidgetControlLink}" AutomationProperties.Name="电脑控制高级设置" ToolTip="打开电脑控制设置窗口">
+                            <Button x:Name="ComputerAdvancedButton" Click="ComputerAdvanced_Click" Style="{StaticResource WidgetControlLink}" AutomationProperties.Name="电脑控制高级设置" ToolTip="在主窗口打开电脑控制">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="高级" FontWeight="Medium" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" FontSize="10.5"/>
                                     <TextBlock Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" FontSize="8" Margin="4,0,0,0"/>

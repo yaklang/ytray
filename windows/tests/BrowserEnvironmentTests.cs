@@ -17,6 +17,164 @@ namespace YTray.Tests
     public class BrowserEnvironmentTests
     {
         [TestMethod]
+        public void VersionFiveDefaultAndMissingTagsNormalizeWithoutDuplicatingProxySecrets()
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString())).FullName;
+            try
+            {
+                var data = JObject.Parse(@"{
+                    'Settings': { 'ConfigurationVersion':5, 'NewIdentityNetwork': 'invalid',
+                        'PresetProxyHost':'old.example', 'PresetProxyPort':8888, 'PresetProxyUsername':'test',
+                        'PresetProxyPassword':'credential' },
+                    'Instances':[{'Tags':null}]
+                }");
+                File.WriteAllText(StatePersistence.StatePath(directory), data.ToString());
+                using var store = new InstanceStore(directory, false, false);
+                Assert.AreEqual(6, store.Settings.ConfigurationVersion);
+                Assert.AreEqual(IdentityNetwork.Direct, store.Settings.NewIdentityNetwork);
+                Assert.AreEqual(0, store.Instances.Single().Tags.Count);
+                Assert.AreEqual("http://old.example:8888", store.Settings.DefaultProxy.Server);
+                Assert.AreEqual("credential", store.Settings.DefaultProxy.Password);
+                var snapshot = store.QuickLaunchConfiguration(true)!.Snapshot();
+                Assert.AreEqual(store.Settings.DefaultProxy.Id, snapshot.ProxyPresetId);
+                Assert.IsFalse(JObject.FromObject(snapshot).ToString().Contains("credential"));
+                Assert.IsNull(JObject.FromObject(store.Settings)["PresetProxyPassword"]);
+                store.Settings.NewIdentityNetwork = IdentityNetwork.Ask;
+                Assert.AreEqual(IdentityNetwork.Ask, JObject.FromObject(store.Settings).ToObject<LaunchSettings>()!.NewIdentityNetwork);
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        [TestMethod]
+        public void PersistedSnapshotOnlyUsesCredentialsForItsOwnProxy()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "ytray-proxy-" + Guid.NewGuid());
+            try
+            {
+                using (var store = new InstanceStore(directory, false, false))
+                {
+                    var saved = new ProxyPreset("http://proxy.example:8080", "", "account", "saved-secret");
+                    var other = new ProxyPreset("http://other.example:8080", "", "account", "other-secret");
+                    store.RememberPresetProxy(saved, "");
+                    var snapshot = store.QuickLaunchConfiguration(true)!.Snapshot();
+                    store.Instances.Add(new BrowserInstance { Status = InstanceStatus.Stopped, SettingsSnapshot = snapshot });
+                    store.RememberPresetProxy(other, "");
+                }
+                using var reopened = new InstanceStore(directory, false, false);
+                var launch = reopened.Instances.Single().SettingsSnapshot!;
+                Assert.AreEqual("", launch.ProxyPassword);
+                Assert.AreEqual("saved-secret", reopened.ProxyPasswordFor(launch));
+                Assert.AreEqual("", launch.ProxyPassword);
+                var preset = reopened.Settings.RecentProxyPresets.Single(x => x.Id == launch.ProxyPresetId);
+                preset.Username = "another";
+                Assert.ThrowsExactly<YTrayException>(() => reopened.ProxyPasswordFor(launch));
+                preset.Username = launch.ProxyUsername;
+                preset.Server = "http://changed.example:8080";
+                Assert.ThrowsExactly<YTrayException>(() => reopened.ProxyPasswordFor(launch));
+                preset.Server = launch.ProxyServer;
+                preset.Id = Guid.NewGuid();
+                Assert.ThrowsExactly<YTrayException>(() => reopened.ProxyPasswordFor(launch));
+                launch.ProxyPassword = "in-memory";
+                Assert.AreEqual("in-memory", reopened.ProxyPasswordFor(launch));
+            }
+            finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+        }
+
+        [TestMethod]
+        public void NetworkChoiceUsesExplicitIdWithoutReorderingPresets()
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString())).FullName;
+            try
+            {
+                using var store = new InstanceStore(directory, false, false);
+                var a = new ProxyPreset("http://a.example:8888", "");
+                var b = new ProxyPreset("http://b.example:8888", "");
+                store.RememberPresetProxy(a, "");
+                store.RememberPresetProxy(b, "");
+                var instance = new BrowserInstance { Mode = LaunchMode.Isolated };
+                Assert.IsFalse(store.SetNextNetwork(instance, true, a.Id));
+                instance.Mode = LaunchMode.Quick;
+                Assert.IsFalse(store.SetNextNetwork(instance, true, Guid.NewGuid()));
+                Assert.IsTrue(store.SetNextNetwork(instance, true, a.Id));
+                Assert.AreEqual(a.Id, instance.NextProxyId);
+                Assert.AreEqual(b.Id, store.Settings.DefaultProxyId);
+                CollectionAssert.AreEqual(new[] { b, a }, store.Settings.RecentProxyPresets);
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        [TestMethod]
+        public async Task MetadataIsSharedUntilReloadAndInvalidManifestIsReported()
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString())).FullName;
+            try
+            {
+                var file = Path.Combine(directory, "manifest.json");
+                File.WriteAllText(file, @"{'name':'plugin','version':'1','manifest_version':3,'description':'example',
+                    'permissions':['history','storage'],'optional_permissions':['history']}");
+                var plugin = new BrowserPlugin { Path = directory };
+                var first = await PluginMetadata.ForAsync(plugin);
+                Assert.AreEqual("", first.Error);
+                Assert.AreEqual("example", first.Description);
+                Assert.AreEqual(2, first.Permissions.Length);
+                Assert.IsTrue(PluginMetadata.Sensitive("history"));
+                Assert.IsFalse(PluginMetadata.Sensitive("storage"));
+                File.WriteAllText(file, "{");
+                Assert.AreSame(first, await PluginMetadata.ForAsync(plugin));
+                PluginMetadata.Invalidate(plugin);
+                Assert.IsFalse(string.IsNullOrEmpty((await PluginMetadata.ForAsync(plugin)).Error));
+                first.Attach(plugin);
+                first.Attach(plugin);
+                Assert.AreSame(first, await PluginMetadata.ForAsync(plugin));
+                using var store = new InstanceStore(directory, false, false);
+                store.Plugins.Add(plugin);
+                store.PluginUndo[plugin.Id] = (true, false);
+                store.RemovePlugin(null);
+                Assert.AreEqual(1, store.Plugins.Count);
+                Assert.IsTrue(store.PluginUndo.ContainsKey(plugin.Id));
+                store.RemovePlugin(plugin);
+                Assert.IsFalse(store.PluginUndo.ContainsKey(plugin.Id));
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        [TestMethod]
+        public void RandomizationUsesOnlySelectedPresetsAndPreservesDraft()
+        {
+            var draft = new BrowserEnvironment
+            {
+                Name = "测试", RandomizeOnLaunch = true,
+                RegionCandidates = new[] { "Asia/Tokyo" }, WindowCandidates = new[] { new WindowSize(1280, 800) }
+            };
+            var value = BrowserEnvironmentSettings.Randomized(draft);
+            Assert.AreEqual("ja-JP", value.Language);
+            Assert.AreEqual(1280, value.WindowWidth);
+            Assert.AreEqual(1200, value.ViewportWidth);
+            Assert.IsNull(draft.WindowWidth);
+            Assert.AreNotSame(value.RegionCandidates, draft.RegionCandidates);
+            draft.RegionCandidates = Array.Empty<string>();
+            Assert.ThrowsExactly<InvalidOperationException>(() => BrowserEnvironmentSettings.Randomized(draft));
+        }
+
+        [TestMethod]
+        public void ValidateRejectsEmptyOrUnknownRandomCandidates()
+        {
+            var draft = new BrowserEnvironment { Name = "pool", RandomizeOnLaunch = true };
+            BrowserEnvironmentSettings.Validate(draft);
+            foreach (var pool in new[] { Array.Empty<string>(), new[] { "Asia/Tokyo", "invalid" } })
+            {
+                draft.RegionCandidates = pool;
+                Assert.ThrowsExactly<InvalidOperationException>(() => BrowserEnvironmentSettings.Validate(draft));
+            }
+            draft.RegionCandidates = null;
+            foreach (var pool in new[] { Array.Empty<WindowSize>(), new[] { new WindowSize(1280, 800), new WindowSize(1280, 799) } })
+            {
+                draft.WindowCandidates = pool;
+                Assert.ThrowsExactly<InvalidOperationException>(() => BrowserEnvironmentSettings.Validate(draft));
+            }
+        }
+
+        [TestMethod]
         public void EnvironmentPersistsAndKeepsItsSavedProxy()
         {
             var directory = Path.Combine(Path.GetTempPath(), "ytray-environment-" + Guid.NewGuid().ToString("N"));
@@ -26,9 +184,7 @@ namespace YTray.Tests
                 Guid proxyId;
                 using (var store = new InstanceStore(directory, false, false))
                 {
-                    store.Settings.PresetProxyHost = "first.proxy.test";
-                    store.Settings.PresetProxyPort = 8121;
-                    store.RememberPresetProxy();
+                    store.RememberPresetProxy(new ProxyPreset("http://first.proxy.test:8121", ""), "");
                     var proxy = store.Settings.RecentProxyPresets[0];
                     proxyId = proxy.Id;
                     var environment = new BrowserEnvironment
@@ -41,13 +197,11 @@ namespace YTray.Tests
                     };
                     store.SaveBrowserEnvironment(environment);
                     templateId = environment.Id;
-                    store.RememberPresetProxy();
+                    store.RememberPresetProxy(new ProxyPreset(proxy.Server, ""), "");
                     Assert.AreEqual(proxyId, store.Settings.RecentProxyPresets[0].Id);
                     for (var index = 0; index < 6; index++)
                     {
-                        store.Settings.PresetProxyHost = "next.proxy.test";
-                        store.Settings.PresetProxyPort = 8200 + index;
-                        store.RememberPresetProxy();
+                        store.RememberPresetProxy(new ProxyPreset($"http://next.proxy.test:{8200 + index}", ""), "");
                     }
                     var saved = store.Settings.RecentProxyPresets.Single(item => item.Id == proxyId);
                     var launch = store.QuickLaunchConfiguration(usePresetProxy: true, saved)!;
@@ -77,10 +231,10 @@ namespace YTray.Tests
             var launch = BrowserEnvironmentSettings.Randomized(template);
             BrowserEnvironmentSettings.Validate(launch);
             Assert.IsTrue(BrowserEnvironmentSettings.Regions.Any(region => region.Language == launch.Language && region.TimeZone == launch.TimeZone));
-            var sizeIndex = Array.FindIndex(BrowserEnvironmentSettings.Windows, size => size.Width == launch.WindowWidth && size.Height == launch.WindowHeight);
+            var sizeIndex = Array.FindIndex(BrowserEnvironmentSettings.Displays, size => size.Window.Width == launch.WindowWidth && size.Window.Height == launch.WindowHeight);
             Assert.IsTrue(sizeIndex >= 0);
-            Assert.AreEqual(BrowserEnvironmentSettings.Viewports[sizeIndex].Width, launch.ViewportWidth);
-            Assert.AreEqual(BrowserEnvironmentSettings.Viewports[sizeIndex].Height, launch.ViewportHeight);
+            Assert.AreEqual(BrowserEnvironmentSettings.Displays[sizeIndex].Viewport.Width, launch.ViewportWidth);
+            Assert.AreEqual(BrowserEnvironmentSettings.Displays[sizeIndex].Viewport.Height, launch.ViewportHeight);
             Assert.AreEqual(template.RuntimeId, launch.RuntimeId);
             Assert.AreEqual(template.ProxyPresetId, launch.ProxyPresetId);
             Assert.AreEqual(template.Network, launch.Network);
