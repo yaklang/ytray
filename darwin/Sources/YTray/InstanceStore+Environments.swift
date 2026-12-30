@@ -43,7 +43,7 @@ extension InstanceStore {
         let requestedURL = url ?? template.flatMap { $0.homeURL.isEmpty ? nil : $0.homeURL }
         if let requestedURL, !MCPServer.isAllowedStartURL(requestedURL) { throw YTrayError.invalidURL(requestedURL) }
         guard var configuration = quickLaunchConfiguration(usePresetProxy: useProxy) else {
-            throw YTrayError.launchFailed(errorMessage ?? "预设代理不可用")
+            throw YTrayError.launchFailed(errorMessage ?? "代理不可用")
         }
         if let template, template.network == .saved {
             guard let proxy = settings.recentProxyPresets.first(where: { $0.id == template.proxyID }) else {

@@ -59,19 +59,11 @@ namespace YTray.Views
             Runtime.IsEnabled = template?.RuntimeId == null;
             Runtime.SelectedValue = template?.RuntimeId ?? _store.DefaultRuntime?.Id;
             var network = _store.EnvironmentNetworkDescription(template);
-            NetworkOptions.Visibility = network == null ? Visibility.Visible : Visibility.Collapsed;
+            Network.Visibility = network == null ? Visibility.Visible : Visibility.Collapsed;
             FixedNetwork.Visibility = network == null ? Visibility.Collapsed : Visibility.Visible;
             FixedNetwork.Text = network;
-            var preference = network == null ? _store.Settings.NewIdentityNetwork : IdentityNetwork.Direct;
-            Direct.IsChecked = preference == IdentityNetwork.Direct;
-            Preset.IsChecked = preference == IdentityNetwork.Proxy;
-            Saved.IsChecked = false;
-            Preset.ToolTip = _store.Settings.PresetProxyServer;
-            Network.Items.Clear();
-            foreach (var preset in _store.Settings.RecentProxyPresets)
-                Network.Items.Add(new ComboBoxItem { Content = (preset.Remark + "  " + preset.Server).Trim(), Tag = preset });
-            Saved.IsEnabled = Network.Items.Count > 0;
-            Network.SelectedIndex = 0;
+            Network.Configure(_store, network == null ? _store.Settings.NewIdentityNetwork : IdentityNetwork.Direct,
+                _store.Settings.NewIdentityProxyId);
         }
 
         private void Cancel_Click(object sender, RoutedEventArgs e) => Closed?.Invoke(this, EventArgs.Empty);
@@ -84,9 +76,8 @@ namespace YTray.Views
 
         private void Wizard_Click(object sender, RoutedEventArgs e)
         {
-            var preset = Saved.IsChecked == true ? (Network.SelectedItem as ComboBoxItem)?.Tag as ProxyPreset : null;
             var wizard = new CustomLaunchWizard(_store, TemplateChoice, Engine.Target, IdentityName.Text, SelectedTags(),
-                Runtime.SelectedValue as Guid?, Home.Text, Preset.IsChecked == true || preset != null, preset)
+                Runtime.SelectedValue as Guid?, Home.Text, Network.Mode, Network.ProxyId)
                 { Owner = Window.GetWindow(this) };
             if (wizard.ShowDialog() == true)
                 Launched?.Invoke(this, EventArgs.Empty);
@@ -107,14 +98,10 @@ namespace YTray.Views
             if (string.IsNullOrWhiteSpace(IdentityName.Text)) { Hint.Text = "请填写身份名称"; return; }
             if (string.IsNullOrWhiteSpace(Home.Text)) { Hint.Text = "请填写起始地址"; return; }
             if (_store.IsLaunching) { Hint.Text = "请等待上一个身份启动完成"; return; }
-            if (Direct.IsChecked != true && Preset.IsChecked != true && Saved.IsChecked != true)
-            {
-                Hint.Text = "请选择本次启动的网络";
-                Direct.Focus();
-                return;
-            }
-            var proxy = Saved.IsChecked == true ? (Network.SelectedItem as ComboBoxItem)?.Tag as ProxyPreset : null;
-            var useProxy = Preset.IsChecked == true || proxy != null;
+            ProxyPreset? proxy;
+            try { proxy = Network.Resolve(); }
+            catch (InvalidOperationException error) { Hint.Text = error.Message; Network.Focus(); return; }
+            var useProxy = proxy != null;
             var settings = _store.QuickLaunchConfiguration(useProxy, proxy);
             if (settings == null) { Hint.Text = _store.ErrorMessage; return; }
             settings.DefaultRuntimeID = runtime;
@@ -122,7 +109,7 @@ namespace YTray.Views
             settings.DockBadge = "";
             settings.Environment = TemplateChoice?.Clone();
             settings.EngineTarget = Engine.Target?.Clone();
-            if (_store.Launch(LaunchMode.Quick, settings, launchUsesProxy: useProxy, identityName: IdentityName.Text, tags: SelectedTags()))
+            if (_store.Launch(LaunchMode.Quick, settings, launchUsesProxy: useProxy || TemplateChoice?.Network == BrowserEnvironmentNetwork.SavedProxy, identityName: IdentityName.Text, tags: SelectedTags()))
                 Launched?.Invoke(this, EventArgs.Empty);
             else Hint.Text = _store.ErrorMessage ?? "无法启动，请检查配置";
         }

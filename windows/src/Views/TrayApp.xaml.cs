@@ -136,7 +136,7 @@ namespace YTray
             var menu = new System.Windows.Forms.ContextMenuStrip();
             void Add(TrayCommand command, string title) => menu.Items.Add(title).Tag = command;
             Add(TrayCommand.Direct, "无代理启动");
-            Add(TrayCommand.Proxy, "使用 HTTP 代理启动");
+            Add(TrayCommand.Proxy, "使用代理启动");
             Add(TrayCommand.Widget, "显示小组件");
             Add(TrayCommand.Manager, "全部管理");
             Add(TrayCommand.System, "电脑控制…");

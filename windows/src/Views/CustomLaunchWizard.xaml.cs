@@ -19,22 +19,22 @@ namespace YTray.Views
         private int _step;
         private LaunchSettings _draft;
         private List<Guid> _pluginIDs;
-        private bool _usePresetProxy;
+        private IdentityNetwork _network;
         private Guid? _presetId;
         private string _name;
         private readonly List<string> _tags;
 
         public CustomLaunchWizard(InstanceStore store, BrowserEnvironment? environment = null, BrowserEngineTarget? engineTarget = null,
             string name = "", List<string>? tags = null, Guid? runtime = null, string? home = null,
-            bool? useProxy = null, ProxyPreset? preset = null)
+            IdentityNetwork? network = null, Guid? proxyId = null)
         {
             InitializeComponent();
             WindowChromeHelper.Attach(this);
             _store = store;
             _name = name;
             _tags = tags?.ToList() ?? new List<string>();
-            _usePresetProxy = useProxy ?? (store.Settings.NewIdentityNetwork == IdentityNetwork.Proxy);
-            _presetId = preset?.Id;
+            _network = network ?? store.Settings.NewIdentityNetwork;
+            _presetId = network.HasValue ? proxyId : store.Settings.NewIdentityProxyId;
             _draft = new LaunchSettings(runtime ?? store.Settings.DefaultRuntimeID)
             {
                 HomeURL = home ?? store.Settings.HomeURL,
@@ -152,6 +152,8 @@ namespace YTray.Views
             environment.SelectionChanged += (_, __) =>
             {
                 _draft.Environment = ((environment.SelectedItem as ComboBoxItem)?.Tag as BrowserEnvironment)?.Clone();
+                _network = _store.Settings.NewIdentityNetwork;
+                _presetId = _store.Settings.NewIdentityProxyId;
                 Dispatcher.BeginInvoke(new Action(() => { if (_step == 0) ShowStep(); }));
             };
             envPanel.Children.Add(environment);
@@ -331,8 +333,6 @@ namespace YTray.Views
         private UIElement BuildNetworkStep()
         {
             var sp = new StackPanel();
-            var proxyAddress = (_store.Settings.PresetProxyServer ?? LaunchSettings.DefaultPresetProxyServer)
-                .Replace("http://", "").Replace("https://", "");
             sp.Children.Add(new TextBlock
             {
                 Text = "网络路径",
@@ -342,40 +342,14 @@ namespace YTray.Views
                 Margin = new Thickness(0, 0, 0, 6),
             });
 
-            var networkChoices = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-            networkChoices.ColumnDefinitions.Add(new ColumnDefinition());
-            networkChoices.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-            networkChoices.ColumnDefinitions.Add(new ColumnDefinition());
-            var direct = MakeNetworkChoiceCard("直连无代理", "直接连接互联网或内网目标", !_usePresetProxy);
-            var proxy = MakeNetworkChoiceCard("使用预设 HTTP 代理", proxyAddress, _usePresetProxy);
-            void SyncCards()
-            {
-                ApplyChoiceCardStyle(direct, !_usePresetProxy);
-                ApplyChoiceCardStyle(proxy, _usePresetProxy);
-            }
-            direct.Click += (s, e) => { _usePresetProxy = false; SyncCards(); };
-            proxy.Click += (s, e) => { _usePresetProxy = true; SyncCards(); };
-            SyncCards();
-            networkChoices.Children.Add(direct);
-            Grid.SetColumn(proxy, 2);
-            networkChoices.Children.Add(proxy);
             var environmentNetwork = _store.EnvironmentNetworkDescription(_draft.Environment);
+            var picker = new IdentityNetworkPicker { Margin = new Thickness(0, 0, 0, 12) };
             if (environmentNetwork == null)
             {
-                sp.Children.Add(networkChoices);
-                var presets = new ComboBox { Height = 36, Margin = new Thickness(0, 0, 0, 12) };
-                AutomationProperties.SetName(presets, "代理预设");
-                presets.Items.Add(new ComboBoxItem { Content = "当前预设 · " + proxyAddress });
-                foreach (var item in _store.Settings.RecentProxyPresets)
-                    presets.Items.Add(new ComboBoxItem { Content = (item.Remark + "  " + item.Server).Trim(), Tag = item.Id });
-                presets.SelectedItem = presets.Items.OfType<ComboBoxItem>().FirstOrDefault(x => x.Tag as Guid? == _presetId);
-                presets.SelectionChanged += (_, __) =>
-                {
-                    _presetId = (presets.SelectedItem as ComboBoxItem)?.Tag as Guid?;
-                    _usePresetProxy = true;
-                    SyncCards();
-                };
-                sp.Children.Add(presets);
+                AutomationProperties.SetName(picker, "网络");
+                picker.Configure(_store, _network, _presetId);
+                picker.SelectionChanged += (_, __) => { _network = picker.Mode; _presetId = picker.ProxyId; };
+                sp.Children.Add(picker);
             }
             else sp.Children.Add(new TextBlock { Text = environmentNetwork, Margin = new Thickness(0, 0, 0, 12) });
             sp.Children.Add(MakeField("起始地址", out var urlBox));
@@ -441,56 +415,16 @@ namespace YTray.Views
                 _draft.IgnoreCertificateErrors = cert.IsChecked == true;
                 _draft.UseTestType = testType.IsChecked == true;
                 _draft.AdditionalFlags = flags.Text;
-                if (!ApplySelectedNetwork()) return false;
+                try { InstanceStore.ApplyProxy(_draft, environmentNetwork == null ? picker.Resolve() : null); }
+                catch (Exception error)
+                {
+                    WorkspaceDialog.Alert(this, error.Message, "请选择网络");
+                    picker.Focus();
+                    return false;
+                }
                 return true;
             });
             return sp;
-        }
-
-        private Button MakeNetworkChoiceCard(string title, string subtitle, bool selected)
-        {
-            var text = new StackPanel();
-            text.Children.Add(new TextBlock { Text = title, FontWeight = FontWeights.SemiBold, FontSize = 12.5 });
-            var secondary = new TextBlock { Text = subtitle, FontSize = 10.5, Margin = new Thickness(0, 3, 0, 0) };
-            secondary.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-            text.Children.Add(secondary);
-            return new Button
-            {
-                Content = text,
-                Style = (Style)FindResource("YTrayButton"),
-                Padding = new Thickness(13, 9, 13, 9),
-                HorizontalContentAlignment = HorizontalAlignment.Left,
-            };
-        }
-
-        private void ApplyChoiceCardStyle(Button card, bool selected)
-        {
-            card.SetResourceReference(Control.BackgroundProperty, selected ? "BrandPaleBrush" : "SurfaceMutedBrush");
-            card.SetResourceReference(Control.BorderBrushProperty, selected ? "BrandOrangeBrush" : "HairlineBrush");
-        }
-
-        private bool ApplySelectedNetwork()
-        {
-            if (!_usePresetProxy || _store.EnvironmentNetworkDescription(_draft.Environment) != null)
-            {
-                InstanceStore.ApplyProxy(_draft, null);
-                return true;
-            }
-
-            try
-            {
-                var saved = _presetId.HasValue
-                    ? _store.Settings.RecentProxyPresets.FirstOrDefault(p => p.Id == _presetId)
-                        ?? throw new InvalidOperationException("所选代理已被移除，请重新选择。")
-                    : _store.Settings.DefaultProxy;
-                InstanceStore.ApplyProxy(_draft, saved);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                WorkspaceDialog.Alert(this, ex.Message, "HTTP 代理配置无效");
-                return false;
-            }
         }
 
         private UIElement BuildPluginStep()
@@ -556,9 +490,8 @@ namespace YTray.Views
             AddReviewRow(grid, 12, "标签", _tags.Count == 0 ? "无" : string.Join(" · ", _tags));
             AddReviewRow(grid, 0, "浏览器", rt != null ? $"{rt.DisplayTitle} {rt.VersionLabel} · {rt.Source.Title()}" : "未选择");
             AddReviewRow(grid, 1, "启动地址", _draft.HomeURL);
-            AddReviewRow(grid, 2, "网络", _store.EnvironmentNetworkDescription(_draft.Environment) ?? (_usePresetProxy
-                ? $"HTTP 代理 · {_draft.ProxyServer.Replace("http://", "").Replace("https://", "")}"
-                : "直连（无代理）"));
+            AddReviewRow(grid, 2, "网络", _store.EnvironmentNetworkDescription(_draft.Environment) ??
+                (_network == IdentityNetwork.Proxy ? _draft.ProxyServer : "直连"));
             AddReviewRow(grid, 3, "调试", $"127.0.0.1:{_draft.DebugPort} 起自动避让");
             var dockBadge = _draft.DockBadge?.Trim();
             AddReviewRow(grid, 4, "Dock 角标", string.IsNullOrEmpty(dockBadge) ? "自动分配" : dockBadge!.ToUpperInvariant());
@@ -612,7 +545,7 @@ namespace YTray.Views
             var runtime = _store.Runtimes.FirstOrDefault(r => r.Id == (_draft.Environment?.RuntimeId ?? _draft.DefaultRuntimeID));
             var effectivePluginIDs = _pluginIDs.ToList();
             _draft.DefaultPluginIDs = effectivePluginIDs;
-            if (!_store.Launch(LaunchMode.Custom, _draft, effectivePluginIDs, launchUsesProxy: _usePresetProxy, identityName: _name.Trim(), tags: _tags))
+            if (!_store.Launch(LaunchMode.Custom, _draft, effectivePluginIDs, launchUsesProxy: _draft.Environment?.Network == BrowserEnvironmentNetwork.SavedProxy || !string.IsNullOrEmpty(_draft.ProxyServer), identityName: _name.Trim(), tags: _tags))
             {
                 if (_store.LaunchWasCancelled) return;
                 WorkspaceDialog.Alert(this,

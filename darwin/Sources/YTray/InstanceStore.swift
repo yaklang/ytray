@@ -883,7 +883,7 @@ final class InstanceStore: NSObject, ObservableObject {
         if proxy && (!usesProxy || presetID != nil) {
             let id = presetID ?? currentProxyPreset?.id
             guard let preset = settings.recentProxyPresets.first(where: { $0.id == id }) else {
-                errorMessage = "请先选择有效的代理预设。"
+                errorMessage = "请先选择可用的代理。"
                 return
             }
             if snapshot?.proxyPresetID != id || snapshot?.proxyServer != preset.server || snapshot?.proxyUsername != preset.username {
@@ -995,6 +995,17 @@ final class InstanceStore: NSObject, ObservableObject {
             plugins = state.plugins
             instances = state.instances
             settings = state.settings
+            // Older configurations used the tray editor for new identities too.
+            if settings.newIdentityNetwork == .proxy {
+                if settings.newIdentityProxyID == nil {
+                    let previous = currentProxyPreset
+                    settings.newIdentityProxyID = previous?.id
+                }
+                if settings.newIdentityProxy == nil {
+                    settings.newIdentityNetwork = .ask
+                    settings.newIdentityProxyID = nil
+                }
+            }
             templates = state.templates ?? []
             activities = Array((state.activities ?? []).prefix(500))
             let managedID = managedExtension?.id

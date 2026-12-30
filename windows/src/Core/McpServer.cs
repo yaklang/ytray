@@ -53,7 +53,7 @@ namespace YTray.Core
                 'instance_id':{'type':'string','description':'Optional stopped history instance id to restore.'},
                 'url':{'type':'string','description':'Optional http, https, chrome, or about URL to open.'},
                 'runtime_id':{'type':'string','description':'Optional runtime id from list_browser_runtimes.'},
-                'use_proxy':{'type':'boolean','default':false,'description':'Use the proxy preset currently configured in YTray.'}
+                'use_proxy':{'type':'boolean','default':false,'description':'Use the proxy configured in the YTray quick launch widget.'}
               }
             },
             'annotations':{'readOnlyHint':false,'destructiveHint':false,'idempotentHint':false}

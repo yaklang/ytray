@@ -196,15 +196,64 @@ namespace YTray.Tests
             Layout();
             Assert.AreEqual("G", manager.CreateView.Letter.Text);
             Assert.IsNotNull(manager.CreateView.Runtime.SelectedItem);
-            Assert.IsTrue(manager.CreateView.Direct.IsChecked);
-            Assert.IsFalse(manager.CreateView.Network.IsVisible);
-            manager.CreateView.Saved.IsChecked = true;
+            var network = manager.CreateView.Network;
+            Assert.IsTrue(network.IsVisible);
+            Assert.AreEqual(IdentityNetwork.Direct, network.Mode);
+            Assert.IsNull(network.Resolve());
+            Assert.AreEqual(store.Settings.RecentProxyPresets.Count + 2, network.Items.Count);
+            var chosen = store.Settings.RecentProxyPresets.Last();
+            network.SelectedItem = network.Items.OfType<ComboBoxItem>().Single(x => x.Tag as Guid? == chosen.Id);
             Layout();
-            Assert.IsTrue(manager.CreateView.Network.IsVisible);
-            Assert.IsFalse(manager.CreateView.Direct.IsChecked);
+            Assert.AreEqual(IdentityNetwork.Proxy, network.Mode);
+            Assert.AreSame(chosen, network.Resolve());
+            Assert.AreEqual(IdentityNetwork.Direct, store.Settings.NewIdentityNetwork);
             Assert.IsNotNull(BrowserIconSource.ForRuntime(store.DefaultRuntime));
             Assert.IsTrue(BrowserIconSource.ForRuntime(null).IsFrozen);
             manager.CloseSheet();
+        });
+
+        [TestMethod]
+        public void AddingAProxyKeepsTheIdentityDraftAndDoesNotChangeDefaults() => WpfTestHost.Run(directory =>
+        {
+            using var fixture = new WorkspaceFixture(directory);
+            var library = fixture.Open<ProxyLaunchPage>("launch");
+            var manager = fixture.Manager;
+            manager.OpenNew();
+            fixture.Layout();
+            var form = manager.CreateView;
+            form.IdentityName.Text = "Keep this";
+            var picker = form.Network;
+            var count = fixture.Store.Settings.RecentProxyPresets.Count;
+            void OpenAdd(bool save)
+            {
+                var opened = false;
+                picker.SelectedItem = picker.Items[picker.Items.Count - 1];
+                manager.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                {
+                    var dialog = manager.OwnedWindows.OfType<AddProxyDialog>().SingleOrDefault();
+                    if (dialog == null) return;
+                    opened = true;
+                    if (save)
+                    {
+                        dialog.Address.Text = "https://proxy.test:8181";
+                        dialog.Remark.Text = "Team";
+                        dialog.Save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    }
+                    if (dialog.IsVisible) dialog.Close();
+                }));
+                fixture.Layout();
+                Assert.IsTrue(opened);
+                Assert.AreEqual("Keep this", form.IdentityName.Text);
+            }
+            OpenAdd(false);
+            Assert.AreEqual(IdentityNetwork.Direct, picker.Mode);
+            Assert.AreEqual(count, fixture.Store.Settings.RecentProxyPresets.Count);
+            OpenAdd(true);
+            Assert.AreEqual("https://proxy.test:8181", picker.Resolve()?.Server);
+            Assert.AreEqual(IdentityNetwork.Direct, fixture.Store.Settings.NewIdentityNetwork);
+            manager.CloseSheet();
+            fixture.Layout();
+            Assert.AreEqual(count + 1, library.RecentProxyList.Items.Count);
         });
 
         [TestMethod]

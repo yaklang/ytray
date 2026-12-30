@@ -76,7 +76,7 @@ struct WidgetView: View {
                         .disabled(store.isLaunching)
                     Button { store.launchConfigured(usePresetProxy: true) } label: {
                         LaunchActionLabel(
-                            title: "使用HTTP代理启动",
+                            title: "使用代理启动",
                             systemImage: "network",
                             isLoading: store.isLaunching && store.launchingUsesProxy == true
                         )
@@ -375,7 +375,7 @@ struct ProxyPresetControl: View {
     var body: some View {
         VStack(spacing: 7) {
             HStack(spacing: 6) {
-                Text("预设代理")
+                Text("代理地址")
                     .font(.system(size: 12, weight: .bold))
                 Text("用于高频本地网络调试")
                     .font(.system(size: 9.5))

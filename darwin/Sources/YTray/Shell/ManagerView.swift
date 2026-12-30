@@ -127,9 +127,7 @@ struct ManagerView: View {
             sidebar
             Divider()
             VStack(spacing: 0) {
-                GeometryReader { geometry in
-                    header(compact: geometry.size.width < 800)
-                }.frame(height: 52)
+                header.frame(height: 52)
                 Divider()
                 page.frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityElement(children: .contain)
@@ -275,7 +273,7 @@ struct ManagerView: View {
         }.frame(width: 220).background(.regularMaterial)
     }
 
-    private func header(compact: Bool) -> some View {
+    private var header: some View {
         HStack(spacing: 12) {
             Text(navigation.selection.toolbarTitle).font(.system(size: 15, weight: .semibold))
                 .fixedSize().allowsHitTesting(false)
@@ -296,12 +294,6 @@ struct ManagerView: View {
                     Text("\(store.runningInstances.count) 个运行中")
                 }.padding(6).background(.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
             }.buttonStyle(.plain).foregroundStyle(WorkspaceStyle.success).fixedSize()
-            if !compact {
-                Button { navigation.open(.network) } label: {
-                    Label("\(store.settings.presetProxyHost):\(store.settings.presetProxyPort)", systemImage: "shield")
-                        .lineLimit(1).padding(6).background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-                }.buttonStyle(.plain).help("预设代理").frame(maxWidth: 148)
-            }
             HStack(spacing: 0) {
                 Button { openNew() } label: {
                     Label("新建身份", systemImage: "plus").padding(.horizontal, 11).frame(height: 32).contentShape(Rectangle())
@@ -310,7 +302,9 @@ struct ManagerView: View {
                 Color.white.opacity(0.35).frame(width: 1, height: 20)
                 Menu {
                     Button("直连启动") { store.launchConfigured(usePresetProxy: false) }
-                    Button("使用预设代理启动") { store.launchConfigured(usePresetProxy: true) }
+                    ForEach(store.settings.recentProxyPresets) { proxy in
+                        Button("使用代理启动 · " + proxy.menuTitle) { store.launchWithProxy(proxy.id) }
+                    }
                     Divider()
                     ForEach(store.templates) { template in
                         Button(template.name) { openNew(template) }

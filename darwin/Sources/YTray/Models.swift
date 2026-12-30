@@ -255,6 +255,11 @@ struct LaunchSettings: Codable, Equatable {
     var presetProxyRemark = ""
     var presetProxyCheckTarget = ""
     var newIdentityNetwork = IdentityNetwork.direct
+    var newIdentityProxyID: UUID?
+    var newIdentityProxy: ProxyPreset? {
+        guard newIdentityNetwork == .proxy else { return nil }
+        return recentProxyPresets.first { $0.id == newIdentityProxyID }
+    }
     var recentProxyPresets: [ProxyPreset] = []
     var debugPort = 9222
     var restrictWebRTC = true
@@ -288,7 +293,7 @@ struct LaunchSettings: Codable, Equatable {
         case configurationVersion, defaultRuntimeID, profileRootPath, homeURL, proxyServer, proxyUsername, proxyPresetID
         case presetProxyServer, presetProxyScheme, presetProxyHost, presetProxyPort
         case presetProxyUsername, presetProxyPassword, presetProxyRemark, presetProxyCheckTarget
-        case recentProxyPresets, newIdentityNetwork
+        case recentProxyPresets, newIdentityNetwork, newIdentityProxyID
         case debugPort, restrictWebRTC
         case disableNotifications, ignoreCertificateErrors, useTestType, colorizeBrowserInstances, autoConnectYakit
         case additionalFlags, environment
@@ -331,6 +336,7 @@ extension LaunchSettings {
         presetProxyCheckTarget = try container.decodeIfPresent(String.self, forKey: .presetProxyCheckTarget) ?? ""
         newIdentityNetwork = IdentityNetwork(rawValue: try container.decodeIfPresent(String.self, forKey: .newIdentityNetwork) ?? "") ?? .direct
         recentProxyPresets = try container.decodeIfPresent([ProxyPreset].self, forKey: .recentProxyPresets) ?? []
+        newIdentityProxyID = try container.decodeIfPresent(UUID.self, forKey: .newIdentityProxyID)
         debugPort = try container.decodeIfPresent(Int.self, forKey: .debugPort) ?? 9222
         restrictWebRTC = try container.decodeIfPresent(Bool.self, forKey: .restrictWebRTC) ?? true
         disableNotifications = try container.decodeIfPresent(Bool.self, forKey: .disableNotifications) ?? true
@@ -531,7 +537,7 @@ extension LaunchSettings {
         recentProxyPresets.insert(updated, at: 0)
         let pinned = Set(templates.filter { $0.network == .saved }.compactMap(\.proxyID)).union(pending)
         recentProxyPresets = recentProxyPresets.enumerated().compactMap { index, item in
-            index < 5 || item.saved || pinned.contains(item.id) ? item : nil
+            index < 5 || item.saved || item.id == newIdentityProxyID || pinned.contains(item.id) ? item : nil
         }
     }
 }
@@ -689,7 +695,7 @@ enum YTrayError: LocalizedError {
         case .invalidExecutable(let value): return "找不到可执行的 Chrome：\(value)"
         case .invalidPlugin(let value): return "插件目录无效：\(value)（所选目录或其子目录中必须包含 manifest.json）"
         case .invalidURL(let value): return "启动地址无效：\(value)"
-        case .missingProxyCredentials: return "找不到对应代理凭据，请重新选择代理预设。"
+        case .missingProxyCredentials: return "找不到对应代理凭据，请重新选择代理。"
         case .invalidProxy(let value): return "HTTP 代理地址无效：\(value)（例如 http://127.0.0.1:8083）"
         case .invalidFlag(let value): return "不允许覆盖实例隔离或调试参数：\(value)"
         case .launchFailed(let value): return "浏览器启动失败：\(value)"

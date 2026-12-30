@@ -49,17 +49,28 @@ namespace YTray.Views.Pages
                 Library.Visibility = layout.SinglePane ? Visibility.Collapsed : Visibility.Visible;
                 CompactLibrary.Visibility = layout.SinglePane ? Visibility.Visible : Visibility.Collapsed;
                 WorkspaceLayout.ShowDetails(Details, layout.SinglePane);
-                DefaultProxyTitle.MaxWidth = layout.SinglePane ? 48 : 94;
             });
             Loaded += (_, __) =>
             {
+                _store.PropertyChanged += StoreChanged;
                 if (_dirty) Refresh();
-                else SelectPreset(Settings.RecentProxyPresets.FirstOrDefault(IsPreset) ?? Settings.RecentProxyPresets.FirstOrDefault());
+                else SelectPreset(Settings.NewIdentityProxy);
             };
-            Unloaded += (_, __) => HidePassword();
+            Unloaded += (_, __) =>
+            {
+                _store.PropertyChanged -= StoreChanged;
+                HidePassword();
+            };
         }
 
-        private bool IsPreset(ProxyPreset preset) => Settings.DefaultProxyId == preset.Id;
+        private void StoreChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == nameof(InstanceStore.Settings) && !_update.Active) Refresh();
+        }
+
+        private bool IsDefault(ProxyPreset? proxy) => proxy == null
+            ? Settings.NewIdentityNetwork == IdentityNetwork.Direct
+            : Settings.NewIdentityProxy?.Id == proxy.Id;
         private IEnumerable<BrowserInstance> Users(ProxyPreset? preset) => _store.Instances.Where(i => preset == null
             ? string.IsNullOrWhiteSpace(i.SettingsSnapshot?.ProxyServer)
             : string.Equals(i.SettingsSnapshot?.ProxyServer, preset.Server, StringComparison.OrdinalIgnoreCase)
@@ -75,8 +86,14 @@ namespace YTray.Views.Pages
                 DefaultDirect.IsChecked = Settings.NewIdentityNetwork == IdentityNetwork.Direct;
                 DefaultProxy.IsChecked = Settings.NewIdentityNetwork == IdentityNetwork.Proxy;
                 DefaultAsk.IsChecked = Settings.NewIdentityNetwork == IdentityNetwork.Ask;
-                DefaultProxyTitle.Text = string.IsNullOrWhiteSpace(Settings.PresetProxyRemark) ? "预设代理" : Settings.PresetProxyRemark;
-                DefaultProxy.ToolTip = Settings.PresetProxyServer;
+                var proxyMode = Settings.NewIdentityNetwork == IdentityNetwork.Proxy;
+                DefaultProxyList.ItemsSource = recent.ToList();
+                DefaultProxyList.SelectedValue = Settings.NewIdentityProxyId;
+                DefaultProxyList.Visibility = proxyMode ? Visibility.Visible : Visibility.Collapsed;
+                DefaultNote.Visibility = proxyMode ? Visibility.Collapsed : Visibility.Visible;
+                DefaultNote.Text = Settings.NewIdentityNetwork == IdentityNetwork.Ask ? "新建时选择直连或具体代理。" : "新建时可改用代理。";
+                DirectMark.Visibility = IsDefault(null) ? Visibility.Visible : Visibility.Collapsed;
+                CompactDirect.Content = IsDefault(null) ? "直连 · 默认" : "直连";
                 Rtc.IsChecked = Settings.RestrictWebRTC;
                 RtcStatus.Text = Settings.RestrictWebRTC ? "已开启" : "未开启";
                 CheckAll.IsEnabled = recent.Count > 0 && !_checking;
@@ -94,10 +111,15 @@ namespace YTray.Views.Pages
                         Margin = new Thickness(1), Background = BrushFor(color), ToolTip = TitleOf(proxy) });
                     var https = proxy.Server.StartsWith("https:", StringComparison.OrdinalIgnoreCase);
                     var users = Users(proxy).Count();
+                    var address = proxy.Server.Contains("://") ? proxy.Server.Substring(proxy.Server.IndexOf("://", StringComparison.Ordinal) + 3) : proxy.Server;
+                    var named = !string.IsNullOrWhiteSpace(proxy.Remark);
                     return new
                     {
-                        proxy.Id, Title = TitleOf(proxy) + (IsPreset(proxy) ? "  ☆" : ""),
-                        Address = proxy.Server.Contains("://") ? proxy.Server.Substring(proxy.Server.IndexOf("://", StringComparison.Ordinal) + 3) : proxy.Server,
+                        proxy.Id, Title = named ? proxy.Remark : address,
+                        AddressVisibility = named ? Visibility.Visible : Visibility.Collapsed,
+                        CompactTitle = proxy.MenuTitle + (IsDefault(proxy) ? " · 默认" : ""),
+                        DefaultVisibility = IsDefault(proxy) ? Visibility.Visible : Visibility.Collapsed,
+                        Address = address,
                         Kind = https ? "HTTPS" : "HTTP", Hue = BrushFor(https ? "SuccessPale" : "BrandPale"),
                         Ink = BrushFor(https ? "StatusInk" : "AccentFill"),
                         Usage = users > 0 ? $"{users} 个身份" : "未使用", StatusColor = BrushFor(color),
@@ -115,9 +137,7 @@ namespace YTray.Views.Pages
                 HealthNote.Text = _checking ? "检测中…" : $"{failed} 个失败 · {recent.Count - good - failed} 个未检测";
                 var direct = _selected == null;
                 var draft = !direct && !recent.Contains(_selected!);
-                var active = direct ? Settings.NewIdentityNetwork == IdentityNetwork.Direct : !draft && IsPreset(_selected!) && Settings.NewIdentityNetwork == IdentityNetwork.Proxy;
-                DefaultMark.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-                MakeDefault.IsEnabled = !active || _dirty;
+                MakeDefault.Visibility = IsDefault(_selected) ? Visibility.Collapsed : Visibility.Visible;
                 MakeDefault.Content = _dirty ? "保存并设为默认" : "设为默认";
                 Launch.IsEnabled = !_dirty && !draft;
                 Launch.Content = direct ? "▷  以直连启动" : "▷  用此代理启动";
@@ -139,7 +159,7 @@ namespace YTray.Views.Pages
                 TitleText.Text = "直连";
                 TitleText.Visibility = proxy == null ? Visibility.Visible : Visibility.Collapsed;
                 RemarkBox.Visibility = CopyAddress.Visibility = Editor.Visibility;
-                AddressText.Text = proxy == null ? "不使用预设代理" : _dirty ? "填写下方连接信息" : proxy.Server;
+                AddressText.Text = proxy == null ? "不使用代理" : _dirty ? "填写下方连接信息" : proxy.Server;
                 var references = Users(proxy).Select(x => x.Name).ToArray();
                 var templates = _store.BrowserEnvironments.Where(e => proxy == null ? e.Network == BrowserEnvironmentNetwork.Direct :
                     e.ProxyPresetId == proxy.Id).Select(e => e.Name).ToArray();
@@ -151,7 +171,7 @@ namespace YTray.Views.Pages
                 if (proxy != null) Fill(proxy);
                 else { Kind.Text = "直连"; HidePassword(); PasswordInput.Clear(); }
                 CheckTargetBox.Text = Settings.PresetProxyCheckTarget;
-                Feedback.Text = _dirty ? "尚未保存" : "已运行的身份保持当前连接。";
+                Feedback.Text = _dirty ? "尚未保存" : "";
             });
             Changed(false);
             if (proxy != null && _store.ReportFor(proxy) is ProxyCheckReport result) ShowResult(result);
@@ -281,11 +301,7 @@ namespace YTray.Views.Pages
                 var draft = Draft();
                 var target = CheckTargetBox.Text.Trim();
                 _store.SaveProxyPreset(draft, target);
-                if (makeDefault)
-                {
-                    Settings.NewIdentityNetwork = IdentityNetwork.Proxy;
-                    _store.SelectProxyPreset(draft);
-                }
+                if (makeDefault) _store.SetNewIdentityNetwork(IdentityNetwork.Proxy, draft.Id);
                 Search.Clear();
                 SelectPreset(draft);
                 Feedback.Text = makeDefault ? "已保存并设为默认" : "代理已保存";
@@ -295,8 +311,29 @@ namespace YTray.Views.Pages
 
         private void Default_Click(object sender, RoutedEventArgs e)
         {
-            Settings.NewIdentityNetwork = (IdentityNetwork)((RadioButton)sender).Tag;
-            _store.SaveSettings();
+            var mode = (IdentityNetwork)((RadioButton)sender).Tag;
+            var proxy = mode == IdentityNetwork.Proxy
+                ? Settings.NewIdentityProxy ?? Settings.RecentProxyPresets.FirstOrDefault(p => p.Id == _selected?.Id)
+                    ?? Settings.RecentProxyPresets.FirstOrDefault() ?? AddProxyDialog.ShowFor(this, _store)
+                : null;
+            if (mode == IdentityNetwork.Proxy && proxy == null) { Refresh(); return; }
+            ApplyDefault(mode, proxy);
+        }
+
+        private void DefaultProxy_Changed(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_update.Active && DefaultProxyList.SelectedItem is ProxyPreset proxy)
+                ApplyDefault(IdentityNetwork.Proxy, proxy);
+        }
+
+        private void ApplyDefault(IdentityNetwork mode, ProxyPreset? proxy)
+        {
+            try
+            {
+                _store.SetNewIdentityNetwork(mode, proxy?.Id);
+                if (!_dirty && mode != IdentityNetwork.Ask) { SelectPreset(proxy); return; }
+            }
+            catch (Exception error) { Feedback.Text = error.Message; }
             Refresh();
         }
 
@@ -309,9 +346,7 @@ namespace YTray.Views.Pages
         private void MakeDefault_Click(object sender, RoutedEventArgs e)
         {
             if (_dirty) { SaveDraft(true); return; }
-            Settings.NewIdentityNetwork = _selected == null ? IdentityNetwork.Direct : IdentityNetwork.Proxy;
-            if (_selected == null) _store.SaveSettings(); else _store.SelectProxyPreset(_selected);
-            Refresh();
+            ApplyDefault(_selected == null ? IdentityNetwork.Direct : IdentityNetwork.Proxy, _selected);
         }
         private void ChooseRuntime_Click(object sender, RoutedEventArgs e)
         {
@@ -372,7 +407,7 @@ namespace YTray.Views.Pages
                     if (!WorkspaceDialog.Confirm(Window.GetWindow(this), _usageSummary + "\n引用此条目的模板可能无法启动。确认移除？",
                         "移除代理", "移除代理")) return;
                     _store.RemoveProxyPreset(proxy);
-                    SelectPreset(Settings.RecentProxyPresets.FirstOrDefault());
+                    SelectPreset(Settings.NewIdentityProxy);
                 });
             }
             menu.IsOpen = true;

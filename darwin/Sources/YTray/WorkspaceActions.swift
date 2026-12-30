@@ -24,7 +24,6 @@ struct WorkspaceCommands: View {
         var links = [
             Command(title: "新建身份", hint: "⌘ N", icon: "plus", action: create),
             Command(title: "以直连启动", hint: "新身份", icon: "globe") { store.launchConfigured(usePresetProxy: false) },
-            Command(title: "以预设代理启动", hint: "新身份", icon: "shield") { store.launchConfigured(usePresetProxy: true) },
             Command(title: "打开诊断日志", hint: "查看", icon: "doc.text.magnifyingglass", action: store.openDiagnosticLog)
         ]
         if store.isMCPAvailable || mcp.phase == .running {
@@ -39,8 +38,8 @@ struct WorkspaceCommands: View {
             })
         }
         for proxy in store.settings.recentProxyPresets {
-            links.append(Command(title: "切换预设代理 · " + proxy.menuTitle, hint: "网络", icon: "shield") {
-                store.selectProxyPreset(proxy)
+            links.append(Command(title: "使用代理启动 · " + proxy.menuTitle, hint: "新身份", icon: "shield") {
+                store.launchWithProxy(proxy.id)
             })
         }
         if !store.runningInstances.isEmpty {
@@ -152,14 +151,13 @@ struct RuntimeSelection: View {
 @MainActor
 struct NewIdentityPanel: View {
     enum Action { case advanced(LaunchWizardInput), browsers, started, cancel }
-    private enum Network: Hashable { case ask, direct, preset, saved(UUID) }
     @ObservedObject var store: InstanceStore
     let initial: IdentityTemplate?
     let finish: (Action) -> Void
     @State private var name = ""
     @State private var templateID: UUID?
     @State private var runtimeID: UUID?
-    @State private var network = Network.direct
+    @State private var network = LaunchNetwork.direct
     @State private var production = false
     @State private var testing = false
     @State private var home = ""
@@ -173,10 +171,7 @@ struct NewIdentityPanel: View {
         if let reason = template?.missingReference(runtimes: store.runtimes, proxies: store.settings.recentProxyPresets) {
             return reason
         }
-        if network == .ask { return "请选择本次使用的网络" }
-        if case .saved(let id) = network, !store.settings.recentProxyPresets.contains(where: { $0.id == id }) {
-            return "代理已移除，请重新选择。"
-        }
+        if let reason = network.issue(in: store.settings) { return reason }
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写身份名称" }
         if home.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写起始地址" }
         return nil
@@ -184,28 +179,15 @@ struct NewIdentityPanel: View {
 
     private func apply(_ chosen: IdentityTemplate?) {
         runtimeID = chosen?.runtimeID ?? store.defaultRuntime?.id
-        if chosen?.network == .saved, let proxyID = chosen?.proxyID {
-            network = .saved(proxyID)
-        } else if chosen?.network == .direct {
-            network = .direct
-        } else {
-            switch store.settings.newIdentityNetwork {
-            case .proxy: network = .preset
-            case .ask: network = .ask
-            default: network = .direct
-            }
-        }
+        network = LaunchNetwork(settings: store.settings, template: chosen)
         home = chosen.flatMap { $0.homeURL.isEmpty ? nil : $0.homeURL } ?? store.settings.homeURL
     }
 
     private func launch() {
         if store.runtimes.isEmpty { finish(.browsers); return }
-        guard issue == nil, !store.isLaunching, let runtimeID, store.runtimes.contains(where: { $0.id == runtimeID }),
-              var settings = store.quickLaunchConfiguration(usePresetProxy: network == .preset) else { return }
-        if case .saved(let id) = network {
-            guard let proxy = settings.recentProxyPresets.first(where: { $0.id == id }) else { return }
-            settings.applyProxy(proxy)
-        }
+        guard issue == nil, !store.isLaunching, let runtimeID, store.runtimes.contains(where: { $0.id == runtimeID }) else { return }
+        var settings = store.settings
+        settings.applyProxy(network.proxy(in: store.settings))
         settings.homeURL = home.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.defaultRuntimeID = runtimeID
         settings.dockBadge = ""
@@ -242,30 +224,8 @@ struct NewIdentityPanel: View {
                     Toggle("测试", isOn: $testing)
                 }.toggleStyle(.checkbox).padding(.bottom, 8)
                 Text("网络").font(.callout.weight(.medium))
-                Picker("网络", selection: Binding(get: {
-                    switch network {
-                    case .ask: return -1
-                    case .direct: return 0
-                    case .preset: return 1
-                    case .saved: return 2
-                    }
-                }, set: { value in
-                    if value == 0 { network = .direct }
-                    else if value == 1 { network = .preset }
-                    else if let first = store.settings.recentProxyPresets.first { network = .saved(first.id) }
-                })) {
-                    if network == .ask { Text("请选择").tag(-1).disabled(true) }
-                    Text("直连").tag(0)
-                    Text("预设代理").tag(1)
-                    if !store.settings.recentProxyPresets.isEmpty { Text("已保存代理").tag(2) }
-                }.labelsHidden().pickerStyle(.segmented).controlSize(.large)
+                IdentityNetworkPicker(store: store, selection: $network)
                     .disabled(template != nil && template?.network != .choose)
-                    .help(store.settings.presetProxyServer)
-                if case .saved = network {
-                    Picker("选择已保存代理", selection: $network) {
-                        ForEach(store.settings.recentProxyPresets) { Text($0.menuTitle).tag(Network.saved($0.id)) }
-                    }.labelsHidden().disabled(template?.network == .saved)
-                }
             }
             VStack(alignment: .leading) {
                 Text("起始地址").font(.callout.weight(.medium))
@@ -276,14 +236,8 @@ struct NewIdentityPanel: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("高级向导…") {
-                    var input = LaunchWizardInput(name: name, templateID: templateID, runtimeID: runtimeID,
-                                                  home: home, production: production, testing: testing)
-                    switch network {
-                    case .saved(let id): input.proxyID = id; input.useProxy = true
-                    case .preset: input.useProxy = true
-                    case .direct: input.useProxy = false
-                    case .ask: break
-                    }
+                    let input = LaunchWizardInput(name: name, templateID: templateID, runtimeID: runtimeID,
+                                                  home: home, production: production, testing: testing, network: network)
                     finish(.advanced(input))
                 }.accessibilityIdentifier("workspace.newIdentity.advanced")
                 Spacer()

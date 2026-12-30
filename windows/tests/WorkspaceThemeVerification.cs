@@ -80,13 +80,26 @@ namespace YTray.Tests
                         }
                         if (string.IsNullOrWhiteSpace(output)) continue;
                         Directory.CreateDirectory(output);
-                        manager.Dispatcher.Invoke(manager.UpdateLayout, DispatcherPriority.ApplicationIdle);
-                        var image = new RenderTargetBitmap((int)manager.ActualWidth, (int)manager.ActualHeight, 96, 96, PixelFormats.Pbgra32);
-                        image.Render(manager);
-                        var encoder = new PngBitmapEncoder();
-                        encoder.Frames.Add(BitmapFrame.Create(image));
-                        using var stream = File.Create(Path.Combine(output, page + "-" + theme + ".png"));
-                        encoder.Save(stream);
+                        void Capture(string name)
+                        {
+                            manager.Dispatcher.Invoke(manager.UpdateLayout, DispatcherPriority.ApplicationIdle);
+                            var image = new RenderTargetBitmap((int)manager.ActualWidth, (int)manager.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+                            image.Render(manager);
+                            var encoder = new PngBitmapEncoder();
+                            encoder.Frames.Add(BitmapFrame.Create(image));
+                            using var stream = File.Create(Path.Combine(output, name + "-" + theme + ".png"));
+                            encoder.Save(stream);
+                        }
+                        Capture(page);
+                        if (content is ProxyLaunchPage proxies)
+                        {
+                            proxies.DefaultProxy.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            Capture("launch-proxy");
+                            manager.OpenNew();
+                            Capture("create-proxy");
+                            manager.CloseSheet();
+                            proxies.DefaultDirect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        }
                     }
                 }
             }

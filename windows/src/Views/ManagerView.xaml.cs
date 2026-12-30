@@ -51,7 +51,6 @@ namespace YTray.Views
             };
             WorkspaceLayout.Observe(this, layout =>
             {
-                ProxyButton.Visibility = layout.Compact ? Visibility.Collapsed : Visibility.Visible;
                 Resources["NavGroupMargin"] = layout.Short ? new Thickness(20, 9, 14, 5) : new Thickness(20, 16, 14, 6);
             });
             PreviewKeyDown += HandleKeys;
@@ -253,8 +252,6 @@ namespace YTray.Views
             SleepingCount.Text = (_store.Instances.Count - count).ToString();
             RefreshSessionStatus();
             NavSystemDot.Visibility = _store.SystemControl.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
-            var proxy = _store.Settings.PresetProxyServer;
-            StatusProxy.Text = string.IsNullOrWhiteSpace(proxy) ? "未设代理" : proxy.Replace("http://", "").Replace("https://", "");
             NewButton.IsEnabled = !_store.IsLaunching;
             NewTitle.Text = _store.IsLaunching ? "正在启动…" : "新建身份";
             if (_lastError != _store.ErrorMessage)
@@ -443,7 +440,6 @@ namespace YTray.Views
 
         private void Scrim_MouseDown(object sender, MouseButtonEventArgs e) => CloseSheet();
         private void Running_Click(object sender, RoutedEventArgs e) => NavigateTo("running");
-        private void Proxy_Click(object sender, RoutedEventArgs e) => NavigateTo("launch");
         private void Search_Click(object sender, RoutedEventArgs e) => OpenCommands();
         private void New_Click(object sender, RoutedEventArgs e) => OpenNew();
         internal void OpenNew(bool fromTemplate = false)
@@ -463,8 +459,9 @@ namespace YTray.Views
                 entry.Click += (_, __) => action();
                 menu.Items.Add(entry);
             }
-            Add("以直连启动", () => LaunchNow(false));
-            Add("以预设代理启动", () => LaunchNow(true));
+            Add("以直连启动", () => LaunchNow(null));
+            foreach (var proxy in _store.Settings.RecentProxyPresets)
+                Add("使用代理启动 · " + proxy.MenuTitle, () => LaunchNow(proxy));
             Add("从模板新建…", () => OpenNew(true));
             Add("高级向导…", Wizard);
             menu.IsOpen = true;
@@ -475,9 +472,9 @@ namespace YTray.Views
             if (new CustomLaunchWizard(_store) { Owner = this }.ShowDialog() == true) ShowIdentities();
         }
 
-        private void LaunchNow(bool proxy)
+        private void LaunchNow(ProxyPreset? proxy)
         {
-            if (_store.LaunchConfigured(proxy)) ShowIdentities();
+            if (_store.LaunchConfigured(proxy != null, proxy)) ShowIdentities();
         }
 
         private sealed class Choice
@@ -533,8 +530,7 @@ namespace YTray.Views
                 if (Match(name)) items.Add(new Choice(name, hint, action));
             }
             Add("新建身份", "Ctrl N", () => OpenNew());
-            Add("以直连启动", "新身份", () => LaunchNow(false));
-            Add("以预设代理启动", "新身份", () => LaunchNow(true));
+            Add("以直连启动", "新身份", () => LaunchNow(null));
             Add("高级向导", "自定义启动", Wizard);
             if (_store.Instances.Any(x => x.Status == InstanceStatus.Running))
                 Add("停止全部运行中的身份", "需要确认", () =>
@@ -544,8 +540,8 @@ namespace YTray.Views
                         "全部停止", "全部停止")) return;
                     foreach (var instance in running) _store.Stop(instance);
                 });
-            foreach (var preset in _store.Settings.RecentProxyPresets)
-                Add("切换预设代理 · " + (string.IsNullOrWhiteSpace(preset.Remark) ? preset.Server : preset.Remark), "网络", () => _store.SelectProxyPreset(preset));
+            foreach (var proxy in _store.Settings.RecentProxyPresets)
+                Add("使用代理启动 · " + proxy.MenuTitle, "新身份", () => LaunchNow(proxy));
             Add("复制运行中的 MCP 配置", "自动化", CopyMcp);
             Add("打开诊断日志", "诊断", () => StatusLogs_Click(this, new RoutedEventArgs()));
             Add("设置", "Ctrl ,", () => NavigateTo("settings"));

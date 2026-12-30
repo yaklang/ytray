@@ -112,7 +112,7 @@
                 <Button x:Name="ProxyBtn" Grid.Column="2" Height="36" Click="ProxyLaunch_Click" Style="{StaticResource WidgetPrimaryButton}">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="" Style="{StaticResource WidgetIcon}" Margin="0,0,6,0" />
-                        <TextBlock Text="使用 HTTP 代理启动" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" FontSize="12" />
+                        <TextBlock Text="使用代理启动" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" FontSize="12" />
                     </StackPanel>
                 </Button>
             </Grid>
@@ -129,7 +129,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center" Margin="0,0,8,0">
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="预设代理" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource WidgetTextSecondaryBrush}" />
+                                <TextBlock Text="代理地址" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource WidgetTextSecondaryBrush}" />
                                 <TextBlock x:Name="ProxySummaryText" Margin="7,0,0,0" FontFamily="Cascadia Mono, Consolas, Segoe UI" FontSize="11.5" FontWeight="Bold" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                             <TextBlock x:Name="ProxyStatus" Margin="0,1,0,0" FontSize="10" FontWeight="Normal" Foreground="{DynamicResource WidgetTextTertiaryBrush}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
@@ -163,7 +163,7 @@
                             <Button x:Name="ProxyHistoryBtn" HorizontalAlignment="Right" Height="22" Padding="6,0" Click="ProxyHistory_Click" Style="{StaticResource WidgetGhostButton}">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="" Style="{StaticResource WidgetIcon}" Margin="0,0,4,0" FontSize="10.5" />
-                                    <TextBlock Text="历史预设" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" FontSize="11" />
+                                    <TextBlock Text="最近使用" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" FontSize="11" />
                                     <TextBlock Text="" Style="{StaticResource WidgetIcon}" Margin="4,0,0,0" FontSize="8" />
                                 </StackPanel>
                             </Button>

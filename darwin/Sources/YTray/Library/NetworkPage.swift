@@ -21,8 +21,14 @@ struct NetworkPage: View {
     @State private var removing = false
 
     private var proxies: [ProxyPreset] { store.settings.recentProxyPresets }
-    private var current: ProxyPreset? {
-        proxies.first { $0.server == store.settings.presetProxyServer && $0.username == store.settings.presetProxyUsername }
+    @State private var addingDefault = false
+    private var current: ProxyPreset? { store.settings.newIdentityProxy }
+    private func isDefault(_ proxy: ProxyPreset?) -> Bool {
+        guard let proxy else { return store.settings.newIdentityNetwork == .direct }
+        return current?.id == proxy.id
+    }
+    private func compactTitle(_ proxy: ProxyPreset?) -> String {
+        title(proxy) + (isDefault(proxy) ? " · 默认" : "")
     }
     private var isNew: Bool { selected != nil && !proxies.contains { $0.id == selected?.id } }
     private var dirty: Bool {
@@ -35,32 +41,35 @@ struct NetworkPage: View {
             ScrollView {
                 VStack(spacing: 14) {
                     HStack {
-                        LibraryHeading(title: "网络与代理", note: "管理身份可用的出口网络。运行中的身份保持当前连接。")
+                        LibraryHeading(title: "网络与代理", note: "设置新身份使用的网络。环境模板指定的网络优先，运行中的身份不受影响。")
                         Button(checking ? "检测中…" : "全部检测") { Task { await check(proxies) } }
                             .disabled(checking || proxies.isEmpty)
                         Button("＋ 添加代理") { select(ProxyPreset(server: "", remark: "")) }
                             .buttonStyle(ManagerButtonStyle(emphasis: .primary))
                     }
-                    policy
+                    policy(compact: bounds.size.width < 810)
                     if bounds.size.width >= 810 {
                         HStack(alignment: .top, spacing: 14) {
                             library.frame(width: 264)
                             editor
                         }
                     } else {
-                        Menu(title(selected)) {
-                            Button("直连") { select(nil) }
-                            ForEach(proxies) { proxy in Button(proxy.menuTitle) { select(proxy) } }
+                        Menu(compactTitle(selected)) {
+                            Button(compactTitle(nil)) { select(nil) }
+                            ForEach(proxies) { proxy in Button(compactTitle(proxy)) { select(proxy) } }
                         }
                         editor
                     }
                 }.padding(WorkspaceStyle.inset)
             }
         }
-        .onAppear { if !dirty { select(current ?? proxies.first, force: true) } }
+        .onAppear { if !dirty { select(current, force: true) } }
         .onChange(of: draft) { clearResult() }
         .onChange(of: port) { clearResult() }
         .onChange(of: authentication) { clearResult() }
+        .sheet(isPresented: $addingDefault) {
+            AddProxySheet(store: store) { applyDefault(.proxy, proxy: $0) }
+        }
         .sheet(isPresented: $discardChanges) {
             ManagerConfirmation(title: "放弃未保存的更改？", icon: "arrow.triangle.swap",
                                 message: "切换网络后，当前编辑的代理参数将丢失。", action: "放弃更改") {
@@ -70,23 +79,46 @@ struct NetworkPage: View {
         .sheet(isPresented: $removing) {
             ManagerConfirmation(title: "移除这个代理？", icon: "trash", message: "引用此代理的模板需要重新选择网络。已启动的身份不受影响。", action: "移除代理") {
                 if let selected { store.removeProxyPreset(selected.id) }
-                select(current ?? proxies.first, force: true)
+                select(current, force: true)
             }
         }
     }
 
-    private var policy: some View {
-        HStack(spacing: 18) {
-            VStack(alignment: .leading) {
-                Text("新身份默认网络").foregroundStyle(.secondary)
-                Picker("默认网络", selection: $store.settings.newIdentityNetwork) {
-                    Text("直连").tag(IdentityNetwork.direct)
-                    Text("预设代理").tag(IdentityNetwork.proxy)
-                    Text("每次询问").tag(IdentityNetwork.ask)
-                }.labelsHidden().pickerStyle(.segmented)
-                    .onChange(of: store.settings.newIdentityNetwork) { store.saveSettings() }
+    private func applyDefault(_ mode: IdentityNetwork, proxy: ProxyPreset? = nil) {
+        store.setNewIdentityNetwork(mode, proxyID: proxy?.id)
+        if !dirty && mode != .ask { select(proxy, force: true) }
+    }
+
+    private var defaultNetwork: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("新身份默认网络").foregroundStyle(.secondary)
+            Picker("默认网络", selection: Binding(get: { store.settings.newIdentityNetwork }, set: { mode in
+                if mode == .proxy {
+                    if let proxy = current ?? proxies.first(where: { $0.id == selected?.id }) ?? proxies.first {
+                        applyDefault(.proxy, proxy: proxy)
+                    } else { addingDefault = true }
+                } else { applyDefault(mode) }
+            })) {
+                Text("直连").tag(IdentityNetwork.direct)
+                Text("使用代理").tag(IdentityNetwork.proxy)
+                Text("每次询问").tag(IdentityNetwork.ask)
+            }.labelsHidden().pickerStyle(.segmented)
+            if let current {
+                ManagerPicker(title: "新身份使用的代理", selectedTitle: current.menuTitle,
+                              selection: Binding(get: { current.id }, set: { id in
+                    if let proxy = proxies.first(where: { $0.id == id }) { applyDefault(.proxy, proxy: proxy) }
+                })) {
+                    ForEach(proxies) { Text($0.menuTitle).tag($0.id) }
+                }
+            } else {
+                Text(store.settings.newIdentityNetwork == .ask ? "新建时选择直连或具体代理。" : "新建时可改用代理。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Divider()
+        }
+    }
+
+    private var networkStatus: some View {
+        HStack(spacing: 16) {
             Toggle("WebRTC 泄漏防护", isOn: $store.settings.restrictWebRTC)
                 .toggleStyle(.switch).tint(Brand.orange).onChange(of: store.settings.restrictWebRTC) { store.saveSettings() }
             Divider()
@@ -96,7 +128,23 @@ struct NetworkPage: View {
                 let pending = proxies.filter { reports[$0.id] == nil }.count
                 Text("\(ok) / \(proxies.count) 可用 · \(pending) 未检测").fontWeight(.semibold)
             }
-        }.workspaceCard()
+        }
+    }
+
+    @ViewBuilder private func policy(compact: Bool) -> some View {
+        if compact {
+            VStack(alignment: .leading, spacing: 12) {
+                defaultNetwork
+                Divider()
+                networkStatus
+            }.workspaceCard()
+        } else {
+            HStack(spacing: 18) {
+                defaultNetwork
+                Divider()
+                networkStatus
+            }.workspaceCard()
+        }
     }
 
     private var library: some View {
@@ -117,15 +165,19 @@ struct NetworkPage: View {
                 Image(systemName: proxy == nil ? "globe" : "shield").foregroundStyle(Brand.orange)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title(proxy)).fontWeight(.semibold)
-                    Text(proxy?.server ?? "不使用预设代理").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    if let proxy {
+                        if !proxy.remark.isEmpty { Text(proxy.server).font(.caption.monospaced()).foregroundStyle(.secondary) }
+                    } else { Text("不使用代理").font(.caption).foregroundStyle(.secondary) }
                 }.lineLimit(1)
                 Spacer()
-                if let proxy {
-                    if current?.id == proxy.id { Image(systemName: "star.fill").foregroundStyle(Brand.orange) }
-                    if let result = reports[proxy.id] {
-                        Image(systemName: result.isSuccess ? "checkmark.circle.fill" : "exclamationmark.circle")
-                            .foregroundStyle(result.isSuccess ? Color.green : .red)
-                    }
+                if isDefault(proxy) {
+                    Text("默认").font(.caption.weight(.medium)).foregroundStyle(Brand.orange)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(Brand.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 4)).fixedSize()
+                }
+                if let proxy, let result = reports[proxy.id] {
+                    Image(systemName: result.isSuccess ? "checkmark.circle.fill" : "exclamationmark.circle")
+                        .foregroundStyle(result.isSuccess ? Color.green : .red)
                 }
             }.padding(9).background(Brand.orange.opacity(selected?.id == proxy?.id ? 0.13 : 0),
                                      in: RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
@@ -142,17 +194,12 @@ struct NetworkPage: View {
             HStack {
                 Label(title(selected), systemImage: selected == nil ? "globe" : "shield").font(.title3.bold()).lineLimit(1)
                 Spacer()
-                Button("以此网络启动") {
-                    guard var configuration = store.quickLaunchConfiguration(usePresetProxy: false) else { return }
-                    if let selected {
-                        configuration.applyProxy(selected)
-                    }
-                    store.launch(mode: .quick, customSettings: configuration, launchUsesProxy: selected != nil)
+                Button(selected == nil ? "以直连启动" : "用此代理启动") {
+                    if let selected { store.launchWithProxy(selected.id) }
+                    else { store.launchConfigured(usePresetProxy: false) }
                 }.disabled(dirty || store.isLaunching)
-                if let selected, !isNew {
-                    Button("移除", role: .destructive) { removing = true }
-                        .disabled(dirty || selected.id == current?.id)
-                        .help("移除当前预设前，请先切换预设代理。")
+                if selected != nil && !isNew {
+                    Button("移除", role: .destructive) { removing = true }.disabled(dirty)
                 }
             }
             Divider()
@@ -177,14 +224,15 @@ struct NetworkPage: View {
             HStack {
                 if dirty { Text("有未保存的更改").foregroundStyle(Brand.orange) }
                 Spacer()
-                Button("设为默认") {
-                    if let selected { store.selectProxyPreset(selected) }
-                    store.settings.newIdentityNetwork = selected == nil ? .direct : .proxy
-                    store.saveSettings()
-                }.disabled(dirty)
+                if !isDefault(selected) {
+                    Button(dirty ? "保存并设为默认" : "设为默认") {
+                        if dirty { save(makeDefault: true) }
+                        else { applyDefault(selected == nil ? .direct : .proxy, proxy: selected) }
+                    }
+                }
                 if selected != nil {
                     Button("放弃更改") { select(isNew ? current : selected, force: true) }.disabled(!dirty)
-                    Button("保存", action: save).buttonStyle(ManagerButtonStyle(emphasis: .primary)).disabled(!dirty)
+                    Button("保存") { save() }.buttonStyle(ManagerButtonStyle(emphasis: .primary)).disabled(!dirty)
                 }
             }
         }.textFieldStyle(ManagerTextFieldStyle()).workspaceCard()
@@ -360,17 +408,16 @@ struct NetworkPage: View {
                            password: authentication ? draft.presetProxyPassword : "")
     }
 
-    private func save() {
+    private func save(makeDefault: Bool = false) {
         guard let preset = value() else { return }
         let target = draft.presetProxyCheckTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         if !target.isEmpty {
             do { _ = try ProxyConnectivityChecker.normalizeTarget(target) }
             catch { validation = error.localizedDescription; return }
         }
-        guard !proxies.contains(where: {
-            $0.id != preset.id && $0.server.caseInsensitiveCompare(preset.server) == .orderedSame && $0.username == preset.username
-        }) else { validation = "地址和用户名已存在，请选择已有代理。"; return }
+        guard !store.hasDuplicateProxy(preset) else { validation = "地址和用户名已存在，请选择已有代理。"; return }
         store.saveProxyPreset(preset, target: target)
+        if makeDefault { store.setNewIdentityNetwork(.proxy, proxyID: preset.id) }
         if let test { store.cacheProxyReport(test, for: preset, target: target) }
         select(preset, force: true)
     }

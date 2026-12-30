@@ -40,23 +40,7 @@
       <CheckBox x:Name="Testing" Content="测试"/>
     </StackPanel>
     <TextBlock Text="网络" Style="{StaticResource Label}"/>
-    <Border x:Name="NetworkOptions" CornerRadius="7" Padding="2" Background="{DynamicResource PressedBrush}">
-      <UniformGrid Rows="1" Height="30">
-        <RadioButton x:Name="Direct" Content="直连" Style="{StaticResource NetworkSegment}"/>
-        <RadioButton x:Name="Preset" Content="预设代理" Style="{StaticResource NetworkSegment}"/>
-        <RadioButton x:Name="Saved" Content="已保存代理" Style="{StaticResource NetworkSegment}"/>
-      </UniformGrid>
-    </Border>
-    <ComboBox x:Name="Network" AutomationProperties.Name="选择已保存代理" Margin="0,6,0,0">
-      <ComboBox.Style>
-        <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
-          <Setter Property="Visibility" Value="Collapsed"/>
-          <Style.Triggers>
-            <DataTrigger Binding="{Binding IsChecked, ElementName=Saved}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
-          </Style.Triggers>
-        </Style>
-      </ComboBox.Style>
-    </ComboBox>
+    <views:IdentityNetworkPicker x:Name="Network" AutomationProperties.Name="网络"/>
     <TextBlock x:Name="FixedNetwork" Style="{StaticResource FieldLabel}"/>
     <TextBlock Text="起始地址" Style="{StaticResource Label}"/>
     <TextBox x:Name="Home" AutomationProperties.Name="起始地址"/>

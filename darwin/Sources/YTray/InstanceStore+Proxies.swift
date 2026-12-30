@@ -65,8 +65,43 @@ extension InstanceStore {
         proxyCheckMessage = report.message
     }
 
+    func setNewIdentityNetwork(_ mode: IdentityNetwork, proxyID: UUID? = nil) {
+        if mode == .proxy {
+            guard let proxy = settings.recentProxyPresets.first(where: { $0.id == proxyID }) else {
+                errorMessage = "请选择已保存的代理。"
+                return
+            }
+            do { _ = try HTTPProxyAddress.split(proxy.server) }
+            catch { report(error); return }
+        }
+        settings.newIdentityProxyID = mode == .proxy ? proxyID : nil
+        settings.newIdentityNetwork = mode
+        saveSettings()
+    }
+
+    func launchWithProxy(_ id: UUID) {
+        guard let proxy = settings.recentProxyPresets.first(where: { $0.id == id }) else {
+            errorMessage = "代理已移除，请重新选择。"
+            return
+        }
+        var configuration = settings
+        configuration.applyProxy(proxy)
+        launch(mode: .quick, customSettings: configuration, launchUsesProxy: true)
+    }
+
     func removeProxyPreset(_ id: UUID) {
-        if currentProxyPreset?.id == id { resetProxyCheck() }
+        if settings.newIdentityProxyID == id {
+            settings.newIdentityProxyID = nil
+            settings.newIdentityNetwork = .ask
+        }
+        if currentProxyPreset?.id == id {
+            resetProxyCheck()
+            settings.presetProxyServer = ""
+            settings.presetProxyHost = ""
+            settings.presetProxyRemark = ""
+            settings.presetProxyUsername = ""
+            settings.presetProxyPassword = ""
+        }
         proxyReports.removeValue(forKey: id)
         settings.recentProxyPresets.removeAll { $0.id == id }
         save()
@@ -77,6 +112,12 @@ extension InstanceStore {
         settings.presetProxyCheckTarget = value
         resetProxyCheck()
         save()
+    }
+
+    func hasDuplicateProxy(_ proxy: ProxyPreset) -> Bool {
+        settings.recentProxyPresets.contains {
+            $0.id != proxy.id && $0.server.caseInsensitiveCompare(proxy.server) == .orderedSame && $0.username == proxy.username
+        }
     }
 
     func saveProxyPreset(_ preset: ProxyPreset, target: String) {

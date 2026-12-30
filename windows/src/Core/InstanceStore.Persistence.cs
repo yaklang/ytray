@@ -127,8 +127,16 @@ namespace YTray.Core
                     try { HTTPProxyAddress.Split(current.Server); }
                     catch (YTrayException error) { Settings.DefaultProxyId = null; Report(error); }
                 }
-                if (!Settings.DefaultProxyId.HasValue && Settings.NewIdentityNetwork == IdentityNetwork.Proxy)
+            }
+            // Older settings used the tray selection for both launch paths.
+            if (Settings.NewIdentityNetwork == IdentityNetwork.Proxy)
+            {
+                Settings.NewIdentityProxyId ??= Settings.DefaultProxyId;
+                if (Settings.NewIdentityProxy == null)
+                {
+                    Settings.NewIdentityProxyId = null;
                     Settings.NewIdentityNetwork = IdentityNetwork.Ask;
+                }
             }
 
             foreach (var runtime in Runtimes)
@@ -172,6 +180,7 @@ namespace YTray.Core
                     snapshot.ConfigurationVersion = LaunchSettings.CurrentConfigurationVersion;
                     snapshot.RecentProxyPresets.Clear();
                     snapshot.DefaultProxyId = null;
+                    snapshot.NewIdentityProxyId = null;
                 }
                 if (instance.Status == InstanceStatus.Running && !IsExpectedInstanceProcess(instance))
                     instance.Status = InstanceStatus.Stopped;

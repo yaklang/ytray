@@ -195,7 +195,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                       action: #selector(directLaunch), keyEquivalent: "n")
         directItem.target = self
         directItem.isEnabled = !store.isLaunching
-        let proxyItem = menu.addItem(withTitle: "使用 HTTP 代理启动",
+        let proxyItem = menu.addItem(withTitle: "使用代理启动",
                                      action: #selector(proxyLaunch), keyEquivalent: "")
         proxyItem.target = self
         proxyItem.isEnabled = !store.isLaunching

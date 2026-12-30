@@ -602,7 +602,7 @@ namespace YTray.Views
         {
             if (!CommitProxyEditor()) return;
             Refresh();
-            ProxyStatus.Text = "已保存预设";
+            ProxyStatus.Text = "代理已保存";
             ProxyStatus.SetResourceReference(TextBlock.ForegroundProperty, "SuccessBrush");
         }
 

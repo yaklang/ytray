@@ -4,6 +4,12 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       Background="{DynamicResource AppBackgroundBrush}" Foreground="{DynamicResource TextPrimaryBrush}">
   <Page.Resources>
+        <Style x:Key="DefaultLabel" TargetType="Border" BasedOn="{StaticResource WorkspaceChip}">
+            <Setter Property="Margin" Value="6,0,0,0"/>
+            <Setter Property="Background" Value="{DynamicResource BrandPaleBrush}"/>
+            <Setter Property="TextElement.Foreground" Value="{DynamicResource AccentFillBrush}"/>
+            <Setter Property="TextElement.FontSize" Value="11"/>
+        </Style>
         <Style x:Key="ProxyPasswordInput" TargetType="PasswordBox">
             <Setter Property="Height" Value="38"/>
             <Setter Property="Padding" Value="11,6,38,6"/>
@@ -37,24 +43,25 @@
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="8,0,0,0"><Button x:Name="CheckAll" Style="{StaticResource WorkspaceAction}" Content="↻  全部检测" Click="CheckAll_Click" Margin="0,0,8,0"/><Button Content="＋  添加代理" Click="Add_Click" Style="{StaticResource PagePrimary}"/></StackPanel>
       <StackPanel>
         <TextBlock Style="{StaticResource WorkspaceTitle}" FontSize="20" Text="网络与代理"/>
-        <TextBlock Style="{StaticResource WorkspaceNote}" Margin="0,4,0,0" Text="管理身份可用的出口网络。新身份按下方默认策略选择网络，运行中的身份保持当前连接。"/>
+        <TextBlock Style="{StaticResource WorkspaceNote}" Margin="0,4,0,0" Text="设置新身份使用的网络。环境模板指定的网络优先，运行中的身份不受影响。"/>
       </StackPanel>
     </DockPanel>
     <Border DockPanel.Dock="Top" Style="{StaticResource WorkspaceCard}" Padding="0" Margin="0,0,0,14">
       <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="1.4*"/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1.4*" MinWidth="228"/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
         <StackPanel Margin="14,10">
           <TextBlock Style="{StaticResource WorkspaceNote}" Margin="0,0,0,6"><Run FontFamily="Segoe MDL2 Assets" Text="&#xE716;"/>  新身份默认网络</TextBlock>
           <Border Background="{DynamicResource SurfaceMutedBrush}" HorizontalAlignment="Left" CornerRadius="6" Padding="2">
             <StackPanel Orientation="Horizontal">
               <RadioButton x:Name="DefaultDirect" Tag="{x:Static model:IdentityNetwork.Direct}" Style="{StaticResource NetworkSegment}" Content="直连" Click="Default_Click"/>
-              <RadioButton x:Name="DefaultProxy" Tag="{x:Static model:IdentityNetwork.Proxy}" Style="{StaticResource NetworkSegment}" Click="Default_Click">
-                <TextBlock x:Name="DefaultProxyTitle" MaxWidth="96" TextTrimming="CharacterEllipsis"/>
-              </RadioButton>
+              <RadioButton x:Name="DefaultProxy" Tag="{x:Static model:IdentityNetwork.Proxy}" Style="{StaticResource NetworkSegment}" Content="使用代理" Click="Default_Click"/>
               <RadioButton x:Name="DefaultAsk" Tag="{x:Static model:IdentityNetwork.Ask}" Style="{StaticResource NetworkSegment}" Content="每次询问" Click="Default_Click"/>
             </StackPanel>
           </Border>
-          <TextBlock Text="新建时可切换，模板绑定优先。" Style="{StaticResource WorkspaceNote}" Margin="0,5,0,0" FontSize="11"/>
+          <ComboBox x:Name="DefaultProxyList" DisplayMemberPath="MenuTitle" SelectedValuePath="Id"
+                    AutomationProperties.Name="新身份使用的代理" Margin="0,6,0,0" Visibility="Collapsed"
+                    SelectionChanged="DefaultProxy_Changed"/>
+          <TextBlock x:Name="DefaultNote" Style="{StaticResource WorkspaceNote}" Margin="0,5,0,0" FontSize="11"/>
         </StackPanel>
         <Border Grid.Column="1" BorderThickness="1,0" BorderBrush="{DynamicResource HairlineBrush}" Padding="14,10">
           <StackPanel>
@@ -80,8 +87,8 @@
       <Grid.ColumnDefinitions><ColumnDefinition x:Name="Rail" Width="292"/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
       <DockPanel x:Name="CompactLibrary" Grid.ColumnSpan="3" Visibility="Collapsed" Margin="0,0,0,10">
-        <Button Style="{StaticResource WorkspaceAction}" Content="直连" Click="Direct_Click" Margin="0,0,10,0"/>
-        <ComboBox x:Name="CompactNetworks" SelectedValuePath="Id" DisplayMemberPath="Title" Height="34" AutomationProperties.Name="选择代理"
+        <Button Style="{StaticResource WorkspaceAction}" x:Name="CompactDirect" Content="直连" Click="Direct_Click" Margin="0,0,10,0"/>
+        <ComboBox x:Name="CompactNetworks" SelectedValuePath="Id" DisplayMemberPath="CompactTitle" Height="34" AutomationProperties.Name="选择代理"
                   ItemsSource="{Binding ItemsSource, ElementName=RecentProxyList}" SelectedItem="{Binding SelectedItem, ElementName=RecentProxyList, Mode=TwoWay}"/>
       </DockPanel>
       <Border x:Name="Library" Grid.Row="1" Style="{StaticResource WorkspaceCard}" Padding="10" VerticalAlignment="Stretch">
@@ -99,8 +106,11 @@
                   <TextBlock Text="&#xE701;" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" HorizontalAlignment="Center" Foreground="{DynamicResource AccentFillBrush}"/>
                 </Border>
                 <StackPanel>
-                  <TextBlock Text="直连" Style="{StaticResource WorkspaceTitle}"/>
-                  <TextBlock Text="不使用预设代理" Style="{StaticResource WorkspaceNote}"/>
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="直连" Style="{StaticResource WorkspaceTitle}"/>
+                    <Border x:Name="DirectMark" Style="{StaticResource DefaultLabel}"><TextBlock Text="默认"/></Border>
+                  </StackPanel>
+                  <TextBlock Text="不使用代理" Style="{StaticResource WorkspaceNote}"/>
                 </StackPanel>
               </DockPanel>
             </Button>
@@ -117,8 +127,11 @@
                   <TextBlock Text="{Binding Usage}" Style="{StaticResource WorkspaceNote}" FontSize="11" Margin="0,5,0,0" TextAlignment="Right"/>
                 </StackPanel>
                 <StackPanel Margin="0,0,6,0" VerticalAlignment="Center">
-                  <TextBlock Text="{Binding Title}" Style="{StaticResource WorkspaceTitle}"/>
-                  <TextBlock Text="{Binding Address}" FontFamily="Consolas" FontSize="11" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Style="{StaticResource WorkspaceNote}" Margin="0,5,0,0"/>
+                  <DockPanel>
+                    <Border DockPanel.Dock="Right" Style="{StaticResource DefaultLabel}" Visibility="{Binding DefaultVisibility}"><TextBlock Text="默认"/></Border>
+                    <TextBlock Text="{Binding Title}" ToolTip="{Binding Title}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" Style="{StaticResource WorkspaceTitle}"/>
+                  </DockPanel>
+                  <TextBlock Text="{Binding Address}" Visibility="{Binding AddressVisibility}" FontFamily="Consolas" FontSize="11" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Style="{StaticResource WorkspaceNote}" Margin="0,5,0,0"/>
                 </StackPanel>
               </DockPanel>
             </DataTemplate></ListBox.ItemTemplate>
@@ -137,10 +150,8 @@
                 <TextBlock x:Name="Kind" Style="{StaticResource WorkspaceTitle}" FontSize="10" Foreground="{DynamicResource AccentFillBrush}" HorizontalAlignment="Center"/>
               </Border>
               <StackPanel>
-                <DockPanel><Border x:Name="DefaultMark" DockPanel.Dock="Right" Background="{DynamicResource BrandPaleBrush}" Style="{StaticResource WorkspaceChip}" Margin="0,0,8,0"><TextBlock Text="☆  新身份默认" Foreground="{DynamicResource AccentFillBrush}"/></Border>
                 <TextBlock x:Name="TitleText" Style="{StaticResource WorkspaceTitle}" FontSize="16"/>
                 <TextBox x:Name="RemarkBox" Style="{StaticResource PageInput}" FontWeight="SemiBold" ToolTip="编辑代理名称（选填）" AutomationProperties.Name="代理名称"/>
-                </DockPanel>
                 <DockPanel><Button x:Name="CopyAddress" DockPanel.Dock="Right" ContentTemplate="{StaticResource ButtonGlyph}" Content="&#xE8C8;" Style="{StaticResource PageLink}" Click="CopyAddress_Click" ToolTip="复制代理地址"/>
                 <TextBlock x:Name="AddressText" FontFamily="Consolas" Margin="0,4,0,0" Style="{StaticResource WorkspaceNote}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/></DockPanel>
               </StackPanel>
@@ -203,7 +214,7 @@
                   </StackPanel>
                 </UniformGrid>
                 <Border Height="1" Background="{DynamicResource HairlineBrush}" Margin="-16,4,-16,12"/>
-                <DockPanel Margin="0,6,0,9"><TextBlock Text="连通性诊断" Style="{StaticResource WorkspaceTitle}"/><TextBlock Text="检测当前输入，不会更改默认代理" Style="{StaticResource WorkspaceNote}" Margin="12,0,0,0"/></DockPanel>
+                <DockPanel Margin="0,6,0,9"><TextBlock Text="连通性诊断" Style="{StaticResource WorkspaceTitle}"/><TextBlock Text="检测当前输入，不会更改默认网络" Style="{StaticResource WorkspaceNote}" Margin="12,0,0,0"/></DockPanel>
                 <DockPanel>
                   <Button DockPanel.Dock="Right" x:Name="CheckButton" Click="Check_Click" Content="ϟ  检测连接" Margin="8,0,0,0" Style="{StaticResource PagePrimary}"/>
                   <Grid><TextBox x:Name="CheckTargetBox" Style="{StaticResource PageInput}" AutomationProperties.Name="附加检测目标"/>

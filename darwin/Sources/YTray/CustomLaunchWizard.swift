@@ -8,8 +8,7 @@ struct LaunchWizardInput {
     var home: String?
     var production = false
     var testing = false
-    var proxyID: UUID?
-    var useProxy: Bool?
+    var network: LaunchNetwork?
 }
 
 struct CustomLaunchWizard: View {
@@ -19,17 +18,14 @@ struct CustomLaunchWizard: View {
     @State private var draft: LaunchSettings
     @State private var pluginIDs: Set<UUID>
     @State private var rememberBrowser = true
-    @State private var usePresetProxy = false
+    @State private var network: LaunchNetwork
     @State private var identity: LaunchWizardInput
     private var template: IdentityTemplate? { store.templates.first { $0.id == identity.templateID } }
     private var tags: [String] { [identity.production ? "生产" : nil, identity.testing ? "测试" : nil].compactMap { $0 } }
     private var issue: String? {
         if identity.templateID != nil && template == nil { return "模板已移除，请重新选择。" }
         if let reason = template?.missingReference(runtimes: store.runtimes, proxies: store.settings.recentProxyPresets) { return reason }
-        if usePresetProxy, let id = identity.proxyID, !store.settings.recentProxyPresets.contains(where: { $0.id == id }) {
-            return "代理已移除，请重新选择。"
-        }
-        return nil
+        return step == 0 ? nil : network.issue(in: store.settings)
     }
 
     init(store: InstanceStore, isPresented: Binding<Bool>, initialStep: Int = 0, input: LaunchWizardInput = LaunchWizardInput()) {
@@ -41,7 +37,8 @@ struct CustomLaunchWizard: View {
         settings.defaultRuntimeID = input.runtimeID ?? settings.defaultRuntimeID
         settings.homeURL = input.home ?? settings.homeURL
         self._identity = State(initialValue: input)
-        self._usePresetProxy = State(initialValue: input.useProxy ?? (settings.newIdentityNetwork == .proxy))
+        let selectedTemplate = store.templates.first { $0.id == input.templateID }
+        self._network = State(initialValue: input.network ?? LaunchNetwork(settings: settings, template: selectedTemplate))
         self._draft = State(initialValue: settings)
         self._pluginIDs = State(initialValue: Set(store.settings.defaultPluginIDs))
     }
@@ -77,23 +74,12 @@ struct CustomLaunchWizard: View {
                 Spacer()
                 if step > 0 { Button("上一步") { step -= 1 }.buttonStyle(ManagerButtonStyle()) }
                 if step < 3 {
-                    Button("下一步") { step += 1 }.buttonStyle(ManagerButtonStyle(emphasis: .primary)).disabled(step == 0 && draft.defaultRuntimeID == nil)
+                    Button("下一步") { step += 1 }.buttonStyle(ManagerButtonStyle(emphasis: .primary)).disabled((step == 0 && draft.defaultRuntimeID == nil) || issue != nil)
                 } else {
                     Button {
                         var settings = draft
-                        if usePresetProxy, let id = identity.proxyID {
-                            guard let preset = store.settings.recentProxyPresets.first(where: { $0.id == id }) else {
-                                store.errorMessage = "所选代理已移除。"
-                                return
-                            }
-                            settings.applyProxy(preset)
-                        } else {
-                            guard let network = store.quickLaunchConfiguration(usePresetProxy: usePresetProxy) else { return }
-                            settings.proxyPresetID = network.proxyPresetID
-                            settings.proxyServer = network.proxyServer
-                            settings.proxyUsername = network.proxyUsername
-                            settings.proxyPassword = network.proxyPassword
-                        }
+                        guard network.issue(in: store.settings) == nil else { return }
+                        settings.applyProxy(network.proxy(in: store.settings))
                         template?.apply(to: &settings)
                         let selectedPluginIDs = effectivePluginIDs
                         settings.defaultPluginIDs = selectedPluginIDs
@@ -105,7 +91,7 @@ struct CustomLaunchWizard: View {
                             mode: .custom,
                             customSettings: settings,
                             customPluginIDs: selectedPluginIDs,
-                            launchUsesProxy: usePresetProxy, identityName: identity.name, tags: tags
+                            launchUsesProxy: network != .direct, identityName: identity.name, tags: tags
                         )
                     } label: {
                         LaunchActionLabel(title: "启动实例", systemImage: "play.fill",
@@ -173,9 +159,7 @@ struct CustomLaunchWizard: View {
             }.onChange(of: identity.templateID) { _, _ in
                 draft.defaultRuntimeID = template?.runtimeID ?? store.defaultRuntime?.id
                 draft.homeURL = template.flatMap { $0.homeURL.isEmpty ? nil : $0.homeURL } ?? store.settings.homeURL
-                identity.proxyID = template?.network == .saved ? template?.proxyID : nil
-                usePresetProxy = template?.network == .saved ||
-                    (template?.network != .direct && store.settings.newIdentityNetwork == .proxy)
+                network = LaunchNetwork(settings: store.settings, template: template)
             }
             Text("选择本次使用的浏览器").font(.headline)
             if store.runtimes.isEmpty {
@@ -244,25 +228,9 @@ struct CustomLaunchWizard: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                         GridRow {
-                            Text("网络模式")
-                            ManagerPicker(title: "网络模式",
-                                          selectedTitle: usePresetProxy ? "HTTP 代理" : "无代理（直连）",
-                                          selection: $usePresetProxy) {
-                                Text("无代理（直连）").tag(false)
-                                Text("HTTP 代理 · \(presetProxyAddress)").tag(true)
-                            }
-                        }
-                        .disabled(template?.network == .direct || template?.network == .saved)
-                        if usePresetProxy {
-                            GridRow {
-                                Text("代理预设")
-                                Picker("代理预设", selection: $identity.proxyID) {
-                                    Text("当前预设").tag(UUID?.none)
-                                    ForEach(store.settings.recentProxyPresets) { item in
-                                        Text(item.menuTitle).tag(Optional(item.id))
-                                    }
-                                }.labelsHidden().disabled(template?.network == .saved)
-                            }
+                            Text("网络")
+                            IdentityNetworkPicker(store: store, selection: $network)
+                                .disabled(template?.network == .direct || template?.network == .saved)
                         }
                         GridRow {
                             Text("启动地址")
@@ -296,11 +264,6 @@ struct CustomLaunchWizard: View {
                     ManagerToggleRow(title: "忽略证书错误", detail: "用于本地代理与网络调试", isOn: $draft.ignoreCertificateErrors)
                     Divider()
                     ManagerToggleRow(title: "测试模式", detail: "添加 --test-type 启动参数", isOn: $draft.useTestType)
-                    Label(usePresetProxy ? "使用预设代理 \(presetProxyAddress)" : "忽略系统代理，以直连方式启动",
-                          systemImage: usePresetProxy ? "network" : "network.slash")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 12)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -354,7 +317,7 @@ struct CustomLaunchWizard: View {
                 reviewRow("环境模板", template?.name ?? "默认启动设置")
                 reviewRow("浏览器", selectedRuntimeDescription)
                 reviewRow("启动地址", draft.homeURL)
-                reviewRow("网络", usePresetProxy ? "HTTP 代理 · \(presetProxyAddress)" : "直连（无代理）")
+                reviewRow("网络", network.title(in: store.settings))
                 reviewRow("调试", "127.0.0.1:\(draft.debugPort) 起自动避让")
                 reviewRow("Dock 角标", draft.dockBadge.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                           ? "自动分配" : draft.dockBadge.uppercased())
@@ -389,17 +352,6 @@ struct CustomLaunchWizard: View {
 
     private var effectivePluginIDs: [UUID] {
         selectedRuntimeSupportsPlugins ? Array(pluginIDs) : []
-    }
-
-    private var presetProxyAddress: String {
-        if let preset = store.settings.recentProxyPresets.first(where: { $0.id == identity.proxyID }) {
-            return HTTPProxyAddress.displayAddress(preset.server)
-        }
-        let value = draft.presetProxyServer.isEmpty
-            ? LaunchSettings.defaultPresetProxyServer
-            : draft.presetProxyServer
-        return value.replacingOccurrences(of: "http://", with: "")
-            .replacingOccurrences(of: "https://", with: "")
     }
 
     private func chooseProfileRoot() {

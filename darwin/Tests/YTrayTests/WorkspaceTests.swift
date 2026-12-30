@@ -48,6 +48,58 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(restored.activities.count, 12)
     }
 
+    @MainActor
+    func testIdentityNetworkIsIndependentOfTrayAndRespectsTemplate() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false, monitorProcesses: false)
+        let first = ProxyPreset(server: "http://one.test:8001", remark: "One")
+        let other = ProxyPreset(server: "https://two.test:8002", remark: "Two")
+        store.saveProxyPreset(first, target: "")
+        store.saveProxyPreset(other, target: "")
+        store.setNewIdentityNetwork(.proxy, proxyID: first.id)
+        store.selectProxyPreset(other)
+        store.flushState()
+        let reopened = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false, monitorProcesses: false)
+        defer { reopened.flushState() }
+        XCTAssertEqual(reopened.currentProxyPreset?.id, other.id)
+        let choice = LaunchNetwork(settings: reopened.settings, template: nil)
+        XCTAssertEqual(choice, .proxy(first.id))
+        XCTAssertEqual(choice.proxy(in: reopened.settings)?.server, first.server)
+        var template = IdentityTemplate()
+        template.network = .direct
+        XCTAssertEqual(LaunchNetwork(settings: reopened.settings, template: template), .direct)
+        template.network = .saved
+        template.proxyID = other.id
+        XCTAssertEqual(LaunchNetwork(settings: reopened.settings, template: template), .proxy(other.id))
+        reopened.removeProxyPreset(first.id)
+        XCTAssertEqual(reopened.settings.newIdentityNetwork, .ask)
+        XCTAssertNil(reopened.settings.newIdentityProxyID)
+        XCTAssertNotNil(choice.issue(in: reopened.settings))
+        XCTAssertNotNil(LaunchNetwork(settings: reopened.settings, template: nil).issue(in: reopened.settings))
+        reopened.setNewIdentityNetwork(.direct)
+        XCTAssertEqual(LaunchNetwork(settings: reopened.settings, template: nil), .direct)
+    }
+
+    @MainActor
+    func testExistingProxyChoiceKeepsItsIDWhenRecentProxiesRotate() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false, monitorProcesses: false)
+        let original = ProxyPreset(server: "http://one.test:8001", remark: "")
+        store.settings.recentProxyPresets = [original]
+        store.settings.newIdentityNetwork = .proxy
+        store.selectProxyPreset(original)
+        store.flushState()
+        let restored = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false, monitorProcesses: false)
+        defer { restored.flushState() }
+        XCTAssertEqual(restored.settings.newIdentityProxyID, original.id)
+        for port in 8100...8106 {
+            restored.settings.rememberProxy(ProxyPreset(server: "http://other.test:\(port)", remark: ""), templates: [])
+        }
+        XCTAssertEqual(restored.settings.newIdentityProxy?.id, original.id)
+    }
+
     func testMissingAndMalformedPermissionsDifferFromEmptyDeclarations() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

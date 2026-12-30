@@ -208,6 +208,8 @@ namespace YTray.Tests
             Layout();
             var network = (ProxyLaunchPage)manager.ContentFrame.Content;
             Assert.AreEqual(2, network.RecentProxyList.Items.Count);
+            network.CompactNetworks.SelectedValue = store.Settings.RecentProxyPresets.First().Id;
+            Layout();
             Assert.IsTrue(network.Editor.IsVisible);
             Assert.IsTrue(network.ExitButton.IsVisible);
             Assert.IsTrue(network.CompactNetworks.IsVisible);
@@ -243,6 +245,8 @@ namespace YTray.Tests
                 var preset = fixture.Store.Settings.RecentProxyPresets.First();
                 preset.Server = $"http://{listener.LocalEndpoint}";
                 var network = fixture.Open<ProxyLaunchPage>("launch");
+                network.RecentProxyList.SelectedValue = preset.Id;
+                fixture.Layout();
                 var accepted = listener.AcceptTcpClientAsync();
                 network.CheckButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert.AreSame(accepted, await Task.WhenAny(accepted, Task.Delay(5000)));
@@ -276,15 +280,41 @@ namespace YTray.Tests
             network.DefaultAsk.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
             manager.OpenNew();
             Layout();
-            Assert.IsFalse(manager.CreateView.Direct.IsChecked == true || manager.CreateView.Saved.IsChecked == true ||
-                manager.CreateView.Preset.IsChecked == true);
+            Assert.AreEqual(IdentityNetwork.Ask, manager.CreateView.Network.Mode);
+            Assert.ThrowsExactly<InvalidOperationException>(() => manager.CreateView.Network.Resolve());
             manager.CloseSheet();
-            network.DefaultProxy.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            network.DefaultProxy.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Layout();
+            Assert.IsTrue(network.DefaultProxyList.IsVisible);
+            var chosen = fixture.Store.Settings.RecentProxyPresets.Last();
+            network.DefaultProxyList.SelectedValue = chosen.Id;
+            Layout();
+            Assert.AreEqual(chosen.Id, fixture.Store.Settings.NewIdentityProxyId);
+            Assert.AreEqual(Visibility.Collapsed, network.DirectMark.Visibility);
+            fixture.Store.SelectProxyPreset(fixture.Store.Settings.RecentProxyPresets.First());
             manager.OpenNew();
             Layout();
-            Assert.IsTrue(manager.CreateView.Preset.IsChecked == true);
+            Assert.AreSame(chosen, manager.CreateView.Network.Resolve());
             manager.CloseSheet();
-            network.DefaultDirect.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            network.DefaultDirect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.IsNull(fixture.Store.Settings.NewIdentityProxyId);
+            Assert.AreEqual(Visibility.Collapsed, network.DefaultProxyList.Visibility);
+            Assert.AreEqual(Visibility.Visible, network.DirectMark.Visibility);
+        });
+
+        [TestMethod]
+        public void RemovingIdentityDefaultRequiresAnotherChoice() => WpfTestHost.Run(directory =>
+        {
+            using var fixture = new WorkspaceFixture(directory);
+            var store = fixture.Store;
+            var chosen = store.Settings.RecentProxyPresets.Last();
+            store.SetNewIdentityNetwork(IdentityNetwork.Proxy, chosen.Id);
+            var copy = store.Settings.Clone();
+            Assert.AreEqual(chosen.Id, copy.NewIdentityProxy?.Id);
+            store.RemoveProxyPreset(chosen);
+            Assert.AreEqual(IdentityNetwork.Ask, store.Settings.NewIdentityNetwork);
+            Assert.IsNull(store.Settings.NewIdentityProxyId);
+            Assert.ThrowsExactly<InvalidOperationException>(() => store.SetNewIdentityNetwork(IdentityNetwork.Proxy, chosen.Id));
         });
 
         [TestMethod]

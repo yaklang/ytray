@@ -185,6 +185,8 @@ namespace YTray.Models
         public DateTime LastUsedAt { get; set; } = DateTime.Now;
 
 
+        [JsonIgnore] public string MenuTitle => string.IsNullOrWhiteSpace(Remark) ? Server : $"{Remark} · {Server}";
+
         public ProxyPreset() { }
 
         public ProxyPreset(string? server, string? remark, string? username = "", string? password = "", DateTime? lastUsedAt = null)
@@ -319,7 +321,11 @@ namespace YTray.Models
         public string ProxyPassword { get; set; } = "";
         // Launch snapshots keep the selected endpoint, never the preset library or its secrets.
         public Guid? ProxyPresetId { get; set; }
+        // The tray's quick launch editor can change independently of the new identity form.
         public Guid? DefaultProxyId { get; set; }
+        public Guid? NewIdentityProxyId { get; set; }
+        [JsonIgnore] public ProxyPreset? NewIdentityProxy => NewIdentityNetwork == IdentityNetwork.Proxy
+            ? RecentProxyPresets.FirstOrDefault(item => item.Id == NewIdentityProxyId) : null;
         [JsonIgnore] public IdentityNetwork NewIdentityNetwork { get; set; }
 
         [JsonProperty("NewIdentityNetwork")]
@@ -390,6 +396,7 @@ namespace YTray.Models
             var copy = Clone();
             copy.RecentProxyPresets.Clear();
             copy.DefaultProxyId = null;
+            copy.NewIdentityProxyId = null;
             return copy;
         }
 
@@ -406,6 +413,7 @@ namespace YTray.Models
                 NewIdentityNetwork = NewIdentityNetwork,
                 ProxyPresetId = ProxyPresetId,
                 DefaultProxyId = DefaultProxyId,
+                NewIdentityProxyId = NewIdentityProxyId,
                 PresetProxyCheckTarget = PresetProxyCheckTarget ?? "",
                 RecentProxyPresets = (RecentProxyPresets ?? new List<ProxyPreset>())
                     .Where(preset => preset != null)

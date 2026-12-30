@@ -46,6 +46,33 @@ namespace YTray.Tests
         }
 
         [TestMethod]
+        public void ExistingIdentityProxySurvivesSeparateTrayChoiceAndRestart()
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString())).FullName;
+            try
+            {
+                var saved = new ProxyPreset("http://one.test:8001", "One");
+                var other = new ProxyPreset("https://two.test:8002", "Two");
+                using (var original = new InstanceStore(directory, false, false))
+                {
+                    original.Settings.NewIdentityNetwork = IdentityNetwork.Proxy;
+                    original.RememberPresetProxy(saved, "");
+                }
+                using (var migrated = new InstanceStore(directory, false, false))
+                {
+                    Assert.AreEqual(saved.Id, migrated.Settings.NewIdentityProxyId);
+                    migrated.RememberPresetProxy(other, "");
+                }
+                using var reopened = new InstanceStore(directory, false, false);
+                Assert.AreEqual(saved.Id, reopened.Settings.NewIdentityProxy?.Id);
+                Assert.AreEqual(other.Id, reopened.Settings.DefaultProxyId);
+                reopened.RemoveProxyPreset(other);
+                Assert.AreEqual(saved.Id, reopened.Settings.NewIdentityProxy?.Id);
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        [TestMethod]
         public void PersistedSnapshotOnlyUsesCredentialsForItsOwnProxy()
         {
             var directory = Path.Combine(Path.GetTempPath(), "ytray-proxy-" + Guid.NewGuid());

@@ -60,7 +60,7 @@ final class MCPServer {
                     "runtime_id": ["type": "string", "description": "Optional runtime id from list_browser_runtimes."],
                     "use_proxy": [
                         "type": "boolean", "default": false,
-                        "description": "Use the proxy preset currently configured in YTray.",
+                        "description": "Use the proxy configured in the YTray quick launch widget.",
                     ],
                 ],
             ],

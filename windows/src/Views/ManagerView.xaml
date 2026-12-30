@@ -366,16 +366,10 @@
                         </DockPanel>
                     </Button>
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                        <Button Style="{StaticResource YTrayGhostButton}" Click="Running_Click" Background="{DynamicResource SuccessPaleBrush}" Margin="14,0,8,0" Padding="9,0" MinHeight="0" Height="26" Foreground="{DynamicResource StatusInkBrush}">
+                        <Button Style="{StaticResource YTrayGhostButton}" Click="Running_Click" Background="{DynamicResource SuccessPaleBrush}" Margin="14,0,0,0" Padding="9,0" MinHeight="0" Height="26" Foreground="{DynamicResource StatusInkBrush}">
                             <StackPanel Orientation="Horizontal">
                                 <Ellipse Width="7" Height="7" Fill="{DynamicResource SuccessBrush}" Margin="0,0,6,0"/>
                                 <TextBlock x:Name="StatusEnvironment" FontSize="12"/>
-                            </StackPanel>
-                        </Button>
-                        <Button x:Name="ProxyButton" Style="{StaticResource YTrayGhostButton}" Background="{DynamicResource UpdatePaleBrush}" Foreground="{DynamicResource UpdateTextBrush}" Padding="9,0" Height="26" MinHeight="0" Click="Proxy_Click" ToolTip="预设代理">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Style="{StaticResource Glyph}" Text="&#xEA18;" Width="17" FontSize="12"/>
-                                <TextBlock x:Name="StatusProxy" MaxWidth="125" FontSize="12" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Button>
                         <Border Background="{DynamicResource AccentFillBrush}" Margin="14,0,0,0" CornerRadius="7">

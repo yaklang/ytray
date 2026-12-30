@@ -51,7 +51,7 @@ namespace YTray.Core
             var preset = Settings.RecentProxyPresets.FirstOrDefault(item => item.Id == id &&
                 string.Equals(item.Server, snapshot.ProxyServer, StringComparison.OrdinalIgnoreCase) &&
                 item.Username == snapshot.ProxyUsername);
-            return preset?.Password ?? throw new YTrayException(YTrayError.InvalidProxy, "找不到对应代理凭据，请重新选择代理预设。");
+            return preset?.Password ?? throw new YTrayException(YTrayError.InvalidProxy, "找不到对应代理凭据，请重新选择代理。");
         }
 
         internal Task<ProxyCheckResult> CheckExitAsync(LaunchSettings snapshot) =>
@@ -151,6 +151,19 @@ namespace YTray.Core
             else Save(nameof(Settings));
         }
 
+        internal void SetNewIdentityNetwork(IdentityNetwork mode, Guid? proxyId = null)
+        {
+            if (mode == IdentityNetwork.Proxy)
+            {
+                var proxy = Settings.RecentProxyPresets.FirstOrDefault(item => item.Id == proxyId)
+                    ?? throw new InvalidOperationException("请选择已保存的代理。");
+                HTTPProxyAddress.Split(proxy.Server);
+            }
+            Settings.NewIdentityNetwork = mode;
+            Settings.NewIdentityProxyId = mode == IdentityNetwork.Proxy ? proxyId : null;
+            Save(nameof(Settings));
+        }
+
         public void SelectProxyPreset(ProxyPreset preset)
         {
             var saved = Settings.RecentProxyPresets.FirstOrDefault(item => item.Id == preset.Id);
@@ -167,10 +180,14 @@ namespace YTray.Core
             var removed = Settings.RecentProxyPresets.RemoveAll(item => item != null && item.Id == preset.Id);
             if (removed == 0) return;
             InvalidateProxy(preset.Id);
+            if (Settings.NewIdentityProxyId == preset.Id)
+            {
+                Settings.NewIdentityProxyId = null;
+                Settings.NewIdentityNetwork = IdentityNetwork.Ask;
+            }
             if (Settings.DefaultProxyId == preset.Id)
             {
                 Settings.DefaultProxyId = null;
-                if (Settings.NewIdentityNetwork == IdentityNetwork.Proxy) Settings.NewIdentityNetwork = IdentityNetwork.Ask;
                 UpdateProxyStatus();
             }
             Save(nameof(Settings));
