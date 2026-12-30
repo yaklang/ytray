@@ -70,6 +70,52 @@ final class YTrayInteractionUITests: XCTestCase {
         versionButton.click()
         XCTAssertTrue(updatePopover.waitForNonExistence(timeout: 5), "Update popover did not close")
 
+        // Manual runs can also target an unmodified release with the original console.
+        if app.buttons["workspace.newIdentity"].firstMatch.waitForExistence(timeout: 5) {
+            try exerciseWorkspace()
+        } else {
+            try exercisePublishedConsole()
+        }
+
+        manager.buttons[XCUIIdentifierCloseWindow].click()
+        XCTAssertTrue(manager.waitForNonExistence(timeout: 5))
+        // Activate before opening the menu: XCTest's implicit activation during
+        // MenuItem.click can otherwise dismiss an accessory application's menu.
+        app.activate()
+        tray.rightClick()
+        capture("07-tray-context-menu")
+        let management = app.menuItems["全部管理"].firstMatch
+        XCTAssertTrue(management.waitForExistence(timeout: 5))
+        management.click()
+        XCTAssertTrue(manager.waitForExistence(timeout: 5))
+        capture("08-console-reopened-from-tray-menu")
+        app.terminate()
+    }
+
+    private func exerciseWorkspace() throws {
+        for page in ["runtimes", "network", "plugins", "templates", "mcp", "system", "activity", "instances"] {
+            try clickButton("workspace.nav." + page)
+            let content = app.descendants(matching: .any).matching(identifier: "workspace.page." + page).firstMatch
+            XCTAssertTrue(content.waitForExistence(timeout: 10), "Page did not change to \(page)\n\(app.debugDescription)")
+            capture("page-" + page)
+        }
+
+        try clickButton("workspace.newIdentity")
+        try clickButton("workspace.newIdentity.advanced")
+        XCTAssertTrue(app.sheets.firstMatch.waitForExistence(timeout: 5))
+        capture("05-custom-launch-wizard")
+        try clickButton("workspace.wizard.cancel")
+        XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5))
+
+        try clickButton("workspace.settings")
+        XCTAssertTrue(app.sheets.firstMatch.waitForExistence(timeout: 5))
+        try clickButton("workspace.settings.refreshLogin")
+        capture("06-settings-general")
+        try clickButton("workspace.settings.done")
+        XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5))
+    }
+
+    private func exercisePublishedConsole() throws {
         for (page, marker) in [
             ("浏览器运行时", "添加本地浏览器…"),
             ("启动设置", "保存设置"),
@@ -92,20 +138,6 @@ final class YTrayInteractionUITests: XCTestCase {
         try clickButton("启动设置")
         try clickButton("保存设置")
         capture("06-settings-saved")
-
-        manager.buttons[XCUIIdentifierCloseWindow].click()
-        XCTAssertTrue(manager.waitForNonExistence(timeout: 5))
-        // Activate before opening the menu: XCTest's implicit activation during
-        // MenuItem.click can otherwise dismiss an accessory application's menu.
-        app.activate()
-        tray.rightClick()
-        capture("07-tray-context-menu")
-        let management = app.menuItems["全部管理"].firstMatch
-        XCTAssertTrue(management.waitForExistence(timeout: 5))
-        management.click()
-        XCTAssertTrue(manager.waitForExistence(timeout: 5))
-        capture("08-console-reopened-from-tray-menu")
-        app.terminate()
     }
 
     override func tearDownWithError() throws {

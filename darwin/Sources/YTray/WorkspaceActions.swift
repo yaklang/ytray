@@ -285,7 +285,7 @@ struct NewIdentityPanel: View {
                     case .ask: break
                     }
                     finish(.advanced(input))
-                }
+                }.accessibilityIdentifier("workspace.newIdentity.advanced")
                 Spacer()
                 Button("取消") { finish(.cancel) }.keyboardShortcut(.cancelAction)
                 Button(store.runtimes.isEmpty ? "添加浏览器" : "启动身份", action: launch)

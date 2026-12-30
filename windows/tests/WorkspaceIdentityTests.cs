@@ -286,9 +286,11 @@ namespace YTray.Tests
         });
 
         [TestMethod]
-        public void FilterAndNarrowLayoutPreserveNavigation() => WpfTestHost.Run(directory =>
+        [DataRow(false)]
+        [DataRow(true)]
+        public void FilterAndNarrowLayoutPreserveNavigation(bool startCompact) => WpfTestHost.Run(directory =>
         {
-            using var fixture = new WorkspaceFixture(directory);
+            using var fixture = new WorkspaceFixture(directory, compact: startCompact);
             var manager = fixture.Manager;
             var identities = fixture.Identities;
             var first = fixture.First;
@@ -297,18 +299,33 @@ namespace YTray.Tests
             identities.SearchBox.Text = "no-match-uuid";
             Assert.IsNull(identities.Identities.SelectedItem);
             identities.SearchBox.Clear();
-            manager.Width = (manager.Width + manager.MinWidth) / 2;
+            // The OS can cap a window's initial width on small desktops. Size the
+            // page at the split boundary, then let it follow the real minimum window.
+            identities.Width = WorkspaceLayout.SplitPaneWidth;
             Layout();
-            Assert.IsTrue(identities.IdentityTitle.IsVisible);
-            Assert.IsTrue(identities.StopDetailButton.IsVisible);
+            Assert.AreSame(first, ((BrowserInstancePresentation)identities.Identities.SelectedItem).Instance);
+            Assert.IsTrue(identities.ListPane.IsVisible, "Split view must show the identity list.");
+            Assert.IsTrue(identities.Inspector.IsVisible, $"Missing details at page width {identities.ActualWidth}.");
+            Assert.IsTrue(identities.IdentityTitle.IsVisible, "Missing title after clearing the filter.");
+            Assert.IsTrue(identities.StopDetailButton.IsVisible, "Missing stop action for a running identity.");
+
+            identities.ClearValue(FrameworkElement.WidthProperty);
             manager.Width = manager.MinWidth;
             manager.Height = manager.MinHeight;
             Layout();
-            Assert.IsFalse(identities.Inspector.IsVisible);
+            Assert.IsTrue(identities.ListPane.IsVisible);
+            Assert.IsFalse(identities.Inspector.IsVisible, $"Expected one pane at page width {identities.ActualWidth}.");
             identities.SelectIdentity(first.Id);
             Layout();
+            Assert.IsFalse(identities.ListPane.IsVisible);
             Assert.IsTrue(identities.Inspector.IsVisible);
+            Assert.IsTrue(identities.StopDetailButton.IsVisible);
             Assert.IsTrue(manager.ContentFrame.ClipToBounds);
+            identities.BackButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Layout();
+            Assert.IsTrue(identities.ListPane.IsVisible);
+            Assert.IsFalse(identities.Inspector.IsVisible);
+            Assert.AreSame(first, ((BrowserInstancePresentation)identities.Identities.SelectedItem).Instance);
         });
     }
 }

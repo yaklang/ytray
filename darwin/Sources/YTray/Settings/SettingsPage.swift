@@ -90,6 +90,7 @@ struct SettingsPage: View {
                     Label("更改自动保存", systemImage: "checkmark").font(.callout).foregroundStyle(.secondary)
                     Spacer()
                     Button("完成") { dismiss() }.keyboardShortcut(.defaultAction).buttonStyle(ManagerButtonStyle(emphasis: .primary))
+                        .accessibilityIdentifier("workspace.settings.done")
                 }.padding(.horizontal, 20).frame(height: 48)
             }.background(Color(nsColor: .controlBackgroundColor))
         }
@@ -112,6 +113,7 @@ struct SettingsPage: View {
             )).disabled(launchAtLogin.status == .unavailable)
             HStack {
                 Button("刷新登录状态") { launchAtLogin.refresh() }
+                    .accessibilityIdentifier("workspace.settings.refreshLogin")
                 Button("打开系统登录项设置") { launchAtLogin.openSystemSettings() }
             }
             if let error = launchAtLogin.errorMessage { Text(error).font(.caption).foregroundStyle(.red) }

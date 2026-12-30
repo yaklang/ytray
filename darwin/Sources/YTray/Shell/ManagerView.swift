@@ -132,6 +132,8 @@ struct ManagerView: View {
                 }.frame(height: 52)
                 Divider()
                 page.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("workspace.page.\(navigation.selection)")
             }
             .background(Color(nsColor: .windowBackgroundColor))
         }
@@ -265,6 +267,7 @@ struct ManagerView: View {
                     Text("⌘ ,").foregroundStyle(.secondary)
                 }.padding(.horizontal, 21).frame(height: 36).contentShape(Rectangle())
             }.keyboardShortcut(",").buttonStyle(.plain).padding(.bottom, 8)
+                .accessibilityIdentifier("workspace.settings")
         }.frame(width: 220).background(.regularMaterial)
     }
 
@@ -299,6 +302,7 @@ struct ManagerView: View {
                 Button { openNew() } label: {
                     Label("新建身份", systemImage: "plus").padding(.horizontal, 11).frame(height: 32).contentShape(Rectangle())
                 }.buttonStyle(.plain).keyboardShortcut("n")
+                    .accessibilityIdentifier("workspace.newIdentity")
                 Color.white.opacity(0.35).frame(width: 1, height: 20)
                 Menu {
                     Button("直连启动") { store.launchConfigured(usePresetProxy: false) }
@@ -401,6 +405,7 @@ private struct ManagerSidebarRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .accessibilityIdentifier("workspace.nav.\(section)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

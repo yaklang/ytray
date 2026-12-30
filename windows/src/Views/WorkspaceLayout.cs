@@ -12,6 +12,7 @@ namespace YTray.Views
         private const double TileWidth = 290;
         private const double RailWidth = 260;
         private const double EditorWidth = 520;
+        internal const double SplitPaneWidth = RailWidth + EditorWidth;
         internal bool SinglePane { get; }
         internal bool Compact { get; }
         internal bool Wide { get; }
@@ -22,7 +23,7 @@ namespace YTray.Views
 
         internal WorkspaceLayout(double width, double height)
         {
-            SinglePane = width < RailWidth + EditorWidth;
+            SinglePane = width < SplitPaneWidth;
             Compact = width < 3 * TileWidth + 24;
             Wide = width >= 2 * EditorWidth;
             Short = height < 650;

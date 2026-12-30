@@ -721,13 +721,17 @@ final class BrowserLauncherTests: XCTestCase {
     }
 
     func testManagerWindowUsesAvailableScreenWithoutStartingAtMinimumWidth() {
-        XCTAssertEqual(
-            ManagerWindowMetrics.contentSize(for: NSRect(x: 0, y: 0, width: 1_440, height: 900)),
-            NSSize(width: 1_180, height: 760)
-        )
+        let spacious = ManagerWindowMetrics.contentSize(for: NSRect(x: 0, y: 0, width: 1_440, height: 900))
+        XCTAssertEqual(spacious, ManagerWindowMetrics.preferredSize)
+        XCTAssertGreaterThan(spacious.width, ManagerWindowMetrics.minimumSize.width)
+        XCTAssertGreaterThan(spacious.height, ManagerWindowMetrics.minimumSize.height)
         XCTAssertEqual(
             ManagerWindowMetrics.contentSize(for: NSRect(x: 0, y: 0, width: 1_024, height: 700)),
             NSSize(width: 976, height: 652)
+        )
+        XCTAssertEqual(
+            ManagerWindowMetrics.contentSize(for: NSRect(x: 0, y: 0, width: 800, height: 600)),
+            ManagerWindowMetrics.minimumSize
         )
     }
 

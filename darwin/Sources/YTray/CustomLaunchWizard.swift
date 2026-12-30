@@ -73,6 +73,7 @@ struct CustomLaunchWizard: View {
             HStack {
                 if let issue { Text(issue).foregroundStyle(.red).lineLimit(2) }
                 Button("取消") { isPresented = false }.buttonStyle(ManagerButtonStyle())
+                    .accessibilityIdentifier("workspace.wizard.cancel")
                 Spacer()
                 if step > 0 { Button("上一步") { step -= 1 }.buttonStyle(ManagerButtonStyle()) }
                 if step < 3 {
