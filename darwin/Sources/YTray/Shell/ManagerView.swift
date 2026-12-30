@@ -143,12 +143,7 @@ struct ManagerView: View {
         .tint(Brand.orange)
         .preferredColorScheme(appearance == .system ? nil : appearance == .dark ? .dark : .light)
         .sheet(isPresented: $navigation.settingsPresented) {
-            SettingsPage(store: store, launchAtLogin: launchAtLogin, quitApplication: quitApplication,
-                         refreshEdgeDock: refreshEdgeDock, showUpdates: {
-                             navigation.settingsPresented = false
-                             navigation.updatesRequested = true
-                         })
-                .frame(width: 720, height: 520)
+            settingsSheet
                 .preferredColorScheme(appearance == .system ? nil : appearance == .dark ? .dark : .light)
         }
         .sheet(isPresented: $showCommands) {
@@ -181,6 +176,15 @@ struct ManagerView: View {
             get: { store.errorMessage != nil },
             set: { if !$0 { store.errorMessage = nil } }
         )) { Button("知道了") { store.errorMessage = nil } } message: { Text(store.errorMessage ?? "") }
+    }
+
+    var settingsSheet: some View {
+        SettingsPage(store: store, launchAtLogin: launchAtLogin, quitApplication: quitApplication,
+                     refreshEdgeDock: refreshEdgeDock, showUpdates: {
+                         navigation.settingsPresented = false
+                         navigation.updatesRequested = true
+                     })
+            .frame(width: 720, height: 520)
     }
 
     @ViewBuilder private var page: some View {

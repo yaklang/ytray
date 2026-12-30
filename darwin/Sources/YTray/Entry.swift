@@ -418,35 +418,43 @@ enum YTrayMain {
 
     @MainActor
     private static func renderManager(application: NSApplication, output: String, section: String) {
+        guard let destination = ManagerSection.allCases.first(where: {
+            $0.rawValue == section || String(describing: $0) == section
+        }) else {
+            fputs("Unknown manager section: \(section)\n", stderr)
+            exit(2)
+        }
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("ytray-manager-render-\(UUID().uuidString)", isDirectory: true)
         let store = renderStore(in: scratch)
         let navigation = ManagerNavigation()
-        navigation.open(ManagerSection.allCases.first(where: {
-            $0.rawValue == section || String(describing: $0) == section
-        }) ?? .instances)
+        if destination != .settings { navigation.open(destination) }
         let launchAtLogin = LaunchAtLoginManager(
             backend: PreviewLaunchAtLoginBackend(),
             packagedApplication: true
         )
-        let size = CommandLine.arguments.contains("--compact")
-            ? ManagerWindowMetrics.minimumSize : ManagerWindowMetrics.preferredSize
-        let hosting = NSHostingView(rootView: ManagerView(
+        let manager = ManagerView(
             store: store,
             navigation: navigation,
             launchAtLogin: launchAtLogin,
             mcp: YTrayMCPController(store: store),
             quitApplication: { application.terminate(nil) }
-        ))
-        hosting.frame = NSRect(origin: .zero, size: size)
+        )
+        // A sheet is a separate window. Caching the parent misses its contents
+        // and leaves a modal session running when the preview tries to quit.
+        let isSheet = destination == .settings
+        let hosting = NSHostingView(rootView: isSheet ? AnyView(manager.settingsSheet) : AnyView(manager))
+        let managerSize = CommandLine.arguments.contains("--compact")
+            ? ManagerWindowMetrics.minimumSize : ManagerWindowMetrics.preferredSize
+        hosting.frame = NSRect(origin: .zero, size: isSheet ? hosting.fittingSize : managerSize)
         hosting.appearance = renderAppearance
         let window = NSWindow(
             contentRect: hosting.frame,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: isSheet ? .borderless : [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        configureManagerWindow(window)
+        if !isSheet { configureManagerWindow(window) }
         window.contentView = hosting
         window.appearance = renderAppearance
         window.orderFrontRegardless()

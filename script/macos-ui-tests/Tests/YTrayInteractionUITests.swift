@@ -41,10 +41,20 @@ final class YTrayInteractionUITests: XCTestCase {
     func testPublishedAppTrayAndConsoleInteraction() throws {
         app.launch()
         capture("01-launched")
-        // A fresh installation presents the login-item result. Exercise its real button.
-        if let notice = onScreenButton("知道了", timeout: 8) {
-            notice.click()
-            XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5), "First-launch notice did not close")
+        // The workspace opens General settings immediately after the login notice.
+        let notice = app.sheets.firstMatch
+        if notice.waitForExistence(timeout: 8) {
+            let usesWorkspace = app.buttons["workspace.settings"].firstMatch.exists
+            let confirm = notice.buttons.firstMatch
+            XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+            confirm.click()
+            if usesWorkspace {
+                let general = app.buttons["workspace.settings.refreshLogin"].firstMatch
+                XCTAssertTrue(general.waitForExistence(timeout: 5), "Login notice did not open General settings")
+                capture("01-first-launch-settings")
+                try clickButton("workspace.settings.done")
+            }
+            XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5), "First-launch sheets did not close")
         }
         capture("02-first-launch-notice-dismissed")
 
