@@ -143,10 +143,12 @@ final class BrowserExtensionIntegrationTests: XCTestCase {
 
     func testRealPartialLoadCancellationRetainsPreviousHistoryAndDefaults() async throws {
         let store = try makeStore()
-        store.settings.dockBadge = "A"
         store.launch(mode: .quick)
         try await waitForLaunch(store)
         let history = try await stop(store, instance: XCTUnwrap(store.runningInstances.first))
+        XCTAssertEqual(history.dockBadge, "A")
+        let nextBadge = try XCTUnwrap(store.nextAvailableDockBadge())
+        XCTAssertNotEqual(nextBadge, history.dockBadge)
         _ = try addPlugin(to: store)
         _ = try addPlugin(to: store, name: "Broken Plugin", invalid: true)
         let defaults = store.settings.defaultPluginIDs
@@ -160,8 +162,10 @@ final class BrowserExtensionIntegrationTests: XCTestCase {
             return false
         }
         store.launch(mode: .quick)
+        XCTAssertEqual(store.runningInstances.first?.dockBadge, nextBadge)
         try await waitForLaunch(store)
         XCTAssertTrue(prompted)
+        XCTAssertEqual(store.nextAvailableDockBadge(), nextBadge)
         XCTAssertTrue(store.runningInstances.isEmpty)
         XCTAssertEqual(store.historyInstances.map(\.id), [history.id])
         XCTAssertEqual(store.settings.defaultPluginIDs, defaults)

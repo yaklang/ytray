@@ -443,7 +443,10 @@ enum YTrayMain {
         // A sheet is a separate window. Caching the parent misses its contents
         // and leaves a modal session running when the preview tries to quit.
         let isSheet = destination == .settings
-        let hosting = NSHostingView(rootView: isSheet ? AnyView(manager.settingsSheet) : AnyView(manager))
+        let content = isSheet
+            ? AnyView(manager.settingsSheet.background(Color(nsColor: .windowBackgroundColor)))
+            : AnyView(manager)
+        let hosting = NSHostingView(rootView: content)
         let managerSize = CommandLine.arguments.contains("--compact")
             ? ManagerWindowMetrics.minimumSize : ManagerWindowMetrics.preferredSize
         hosting.frame = NSRect(origin: .zero, size: isSheet ? hosting.fittingSize : managerSize)
