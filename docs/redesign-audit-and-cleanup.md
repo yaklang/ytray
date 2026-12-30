@@ -24,13 +24,16 @@
 
 ## 总览进度
 
-31 项均已按序修改并附实施记录。17 项通过 Windows 编译与测试后已勾选，14 项涉及 macOS，保留未勾选，待运行 `swift build` 和 `swift test` 后再确认。双端条目的 Windows 编译与测试已通过。
+31 项均已按序修改并通过对应平台的编译与单测。涉及 macOS 的 14 项先在 Windows 做语法检查，再由 PR #71 的 GitHub Actions 在 macOS 15 和 26 上补验。
 
-- **P0 — 功能性 Bug 与高危缺陷**：13 项，已验证 8 项，待 macOS 验证 5 项
-- **P1 — 彻底清理死代码与历史残留**：7 项，已验证 5 项，待 macOS 验证 2 项
-- **P2 — 补齐结构化数据模型，消灭“中文字符串驱动逻辑”**：4 项，已验证 0 项，待 macOS 验证 4 项
-- **P3 — 收口过渡设计与架构重构**：4 项，已验证 2 项，待 macOS 验证 2 项
-- **P4 — UI 还原度补齐、体验优化与测试加固**：3 项，已验证 2 项，待 macOS 验证 1 项
+- `79787ed` 的 [Windows CI](https://github.com/yaklang/ytray/actions/runs/52670046962) 在 amd64 和 386 各通过 317 项、跳过 21 项、失败 0 项。
+- 同一提交的 [macOS CI](https://github.com/yaklang/ytray/actions/runs/52670047044) 在两个系统上均通过 `swift build --configuration release` 和 `swift test`，各通过 212 项、跳过 18 项、失败 0 项。这里仅统计编译与单测，截图、界面交互和打包结果见 [PR #71 的检查](https://github.com/yaklang/ytray/pull/71/checks)。
+
+- **P0 — 功能性 Bug 与高危缺陷**：13 项，全部通过
+- **P1 — 彻底清理死代码与历史残留**：7 项，全部通过
+- **P2 — 补齐结构化数据模型，消灭“中文字符串驱动逻辑”**：4 项，全部通过
+- **P3 — 收口过渡设计与架构重构**：4 项，全部通过
+- **P4 — UI 还原度补齐、体验优化与测试加固**：3 项，全部通过
 
 ---
 
@@ -114,7 +117,7 @@
   - **验收**：按 `Ctrl+9` 不崩溃；从独立窗反复跳转不再叠加新窗口，关闭按钮生效。
   - **实施记录**：`windows/src/Views/{ManagerView.xaml.cs,WidgetView.xaml.cs,SystemControlSettingsWindow.cs,Pages/McpPage.xaml.cs,Pages/SystemControlPage.xaml.cs}` 增加快捷键边界并复用独立窗，`windows/tests/WorkspaceVerification.cs` 覆盖往返与关闭，Windows 编译通过，271 通过、21 跳过。
 
-- [ ] **P0-09｜macOS 托盘与主窗 MCP 配置 `"ytray"` Key 冲突 & 序列化/反序列化往返**
+- [x] **P0-09｜macOS 托盘与主窗 MCP 配置 `"ytray"` Key 冲突 & 序列化/反序列化往返**
   - **位置**：`darwin/Sources/YTray/YTrayMCPService.swift:127-146`；`darwin/Sources/YTray/MCPClientConfig.swift:10-17, 30, 38`
   - **问题**：
     1. 托盘挂件打开的旧 `MCPConfigurationView` 调用 `configurationJSON`，把**浏览器控制** MCP 导出为 key `"ytray"`；而主窗 `MCPPage` 的 `runningServices(computer:)` 把**身份管理**占用为 `"ytray"`、将浏览器控制改名为 `"ytray-browser"`。同一台机器从托盘与主窗复制的配置会互相覆盖。
@@ -122,18 +125,18 @@
     3. `MCPClientConfig.swift:30` 用 `try? encoder.encode(value)` 失败时生成非法 TOML；line 38 序列化失败时静默返回空串。
   - **修复要求**：全端统一 `mcpServers` 服务 Key 命名（身份管理、浏览器控制、电脑控制各自唯一且与 Windows 对齐）；直接由 `endpoint` 与 `token` 构造 `MCPClientConfig.Service`；移除 `try!` 与吞错 `try?`，显式处理/返回错误。
   - **验收**：托盘入口与主窗复制出的 JSON/TOML 配置 Key 完全一致，且无 `try!` 与静默空配置。
-  - **实施记录**：`darwin/Sources/YTray/{MCPClientConfig,YTrayMCPService,SystemControlController,NativeControlServer,MCPConfigurationView,ManagerViews,WorkspaceActions,SystemControlViews,SystemControlSmoke}.swift` 统一服务键、直接构造服务并向调用方传递导出错误，更新 `darwin/Tests/YTrayTests/{BrowserLauncherTests,MCPGatewayTests,SystemControlTests}.swift`，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`darwin/Sources/YTray/{MCPClientConfig,YTrayMCPService,SystemControlController,NativeControlServer,MCPConfigurationView,ManagerViews,WorkspaceActions,SystemControlViews,SystemControlSmoke}.swift` 统一服务键、直接构造服务并向调用方传递导出错误，更新 `darwin/Tests/YTrayTests/{BrowserLauncherTests,MCPGatewayTests,SystemControlTests}.swift`，macOS 15 和 26 编译与单测通过。
 
-- [ ] **P0-10｜macOS `MCPPage`/`SystemControlPage` 电脑控制关闭时工具数错误（仅 2 个）& 端口配置入口丢失**
+- [x] **P0-10｜macOS `MCPPage`/`SystemControlPage` 电脑控制关闭时工具数错误（仅 2 个）& 端口配置入口丢失**
   - **位置**：`darwin/Sources/YTray/ManagerViews.swift:762, 811`；`darwin/Sources/YTray/SystemControlViews.swift:395`；`darwin/Sources/YTray/SystemControlController.swift:32, 381-387`；`darwin/Sources/YTray/MCPConfigurationView.swift:133-139`
   - **问题**：
     1. 电脑控制未启动时 `tools` 为 `[]`，导致 `computer.mcpToolDefinitions` 只剩 2 个工具（`system_status`、`end_session`）而非全部 13 个桌面工具（旧 `MCPConfigurationView` 做了兜底，新页漏了）。
     2. 新 `MCPPage` 丢失了查看/修改 `mcp.draftPort` / `mcp.applyPort()` 的端口配置入口，只剩旧弹窗里有。
   - **修复要求**：将完整桌面工具静态目录/描述与运行时动态列表解耦合并，确保关闭状态下工具数与清单仍完整正确；在 `MCPPage` 补回端口查看与编辑入口。
   - **验收**：电脑控制关闭时 `MCPPage` 与 `SystemControlPage` 均显示完整工具清单与正确计数；可在新页修改并应用 MCP 端口。
-  - **实施记录**：`darwin/Sources/YTray/{SystemControlController,MCPConfigurationView,ManagerViews,SystemControlViews}.swift` 区分完整工具目录和后端实际可用工具并恢复端口编辑，`darwin/Tests/YTrayTests/SystemControlTests.swift` 覆盖停用时的 13 项工具，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`darwin/Sources/YTray/{SystemControlController,MCPConfigurationView,ManagerViews,SystemControlViews}.swift` 区分完整工具目录和后端实际可用工具并恢复端口编辑，`darwin/Tests/YTrayTests/SystemControlTests.swift` 覆盖停用时的 13 项工具，macOS 15 和 26 编译与单测通过。
 
-- [ ] **P0-11｜macOS `IdentityActivity` 持久化漏字段、本地诊断误标 MCP & 导出丢字段**
+- [x] **P0-11｜macOS `IdentityActivity` 持久化漏字段、本地诊断误标 MCP & 导出丢字段**
   - **位置**：`darwin/Sources/YTray/Models.swift:566`；`darwin/Sources/YTray/LibraryViews.swift:539, 622`
   - **问题**：
     1. `IdentityActivity.CodingKeys` 遗漏 `clientID`、`clientName`、`step`，应用重启后 MCP 会话归属与步骤数全丢。
@@ -141,9 +144,9 @@
     3. `LibraryViews.swift:622` 导出的 JSON 丢弃了 `detail`、`client`、`category`、`failed`。
   - **修复要求**：补齐 `CodingKeys` 持久化字段；修正本地诊断事件来源为本地/系统；导出 JSON 完整保留所有活动字段。
   - **验收**：重启应用后活动页仍保留 MCP 客户端与步骤信息；本地诊断不再归入 MCP 筛选；导出 JSON 字段齐全。
-  - **实施记录**：`darwin/Sources/YTray/{Models,DesktopOperationFeedback,SystemControlController,MCPToolTitles,LibraryViews}.swift` 持久化客户端与步骤、区分本地诊断和 MCP 并导出完整字段，更新 `darwin/Tests/YTrayTests/{BrowserLauncherTests,SystemControlTests}.swift`，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`darwin/Sources/YTray/{Models,DesktopOperationFeedback,SystemControlController,MCPToolTitles,LibraryViews}.swift` 持久化客户端与步骤、区分本地诊断和 MCP 并导出完整字段，更新 `darwin/Tests/YTrayTests/{BrowserLauncherTests,SystemControlTests}.swift`，macOS 15 和 26 编译与单测通过。
 
-- [ ] **P0-12｜macOS `ProxyConnectivityChecker` 双重连接计时失真、`UInt16` 越界崩溃 & 过时提示文案**
+- [x] **P0-12｜macOS `ProxyConnectivityChecker` 双重连接计时失真、`UInt16` 越界崩溃 & 过时提示文案**
   - **位置**：`darwin/Sources/YTray/ProxyConnectivityChecker.swift:94-119, 196, 267`
   - **问题**：
     1. `checkDefaultTargets` 对每个目标先用 `NWConnection` 手动 `CONNECT`，然后丢弃连接再新建 `URLSession` 发 `HEAD`，导致 `targetMS` 重复计入一次完整的 TCP+TLS+CONNECT 握手。
@@ -151,16 +154,16 @@
     3. line 267 仍返回 `"代理需要认证 · 请展开高级设置"`，而新 `NetworkPage` 已无“高级设置”。
   - **修复要求**：复用连接或拆分真实阶段耗时避免双重握手计入；统一使用 `UInt16(exactly:)` 并返回校验错误；更新提示文案为当前页面实际控件名称。
   - **验收**：非法端口不崩溃；单次目标检测不再重复建立代理连接；认证错误提示准确。
-  - **实施记录**：`darwin/Sources/YTray/ProxyConnectivityChecker.swift` 在同一连接上分阶段计时、检查端口并更新认证提示，`darwin/Tests/YTrayTests/BrowserLauncherTests.swift` 新增单连接及端口越界用例，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`darwin/Sources/YTray/ProxyConnectivityChecker.swift` 在同一连接上分阶段计时、检查端口并更新认证提示，`darwin/Tests/YTrayTests/BrowserLauncherTests.swift` 新增单连接及端口越界用例，macOS 15 和 26 编译与单测通过。
 
-- [ ] **P0-13｜macOS `NetworkPage` 检测结果切页丢失且不同步 Store & `IdentityWorkspace` 仅去 `http://`**
+- [x] **P0-13｜macOS `NetworkPage` 检测结果切页丢失且不同步 Store & `IdentityWorkspace` 仅去 `http://`**
   - **位置**：`darwin/Sources/YTray/LibraryViews.swift:44, 90-92`；`darwin/Sources/YTray/IdentityWorkspace.swift:427, 444`
   - **问题**：
     1. `NetworkPage` 的 `reports` 是局部 `@State`，切页即丢；它监听 `store.proxyCheckReport` 却从不回写，导致 `IdentityDetail.networkPath` 看不到在 `NetworkPage` 测出的延迟。
     2. `IdentityWorkspace.swift:444` 只执行 `replacingOccurrences(of: "http://", with: "")`，`https://` 代理前缀未被剥离。
   - **修复要求**：将各代理预设的检测报告缓存上移到 `InstanceStore` 并同步更新 `proxyCheckReport`；统一复用 URL 解析/格式化工具处理 `http://` 与 `https://`。
   - **验收**：在 `NetworkPage` 检测后切走再回来结果仍在，且身份详情页可显示对应延迟；`https://` 代理展示无残留前缀。
-  - **实施记录**：`darwin/Sources/YTray/{InstanceStore,LibraryViews,IdentityWorkspace,Models}.swift` 按代理预设共享检测结果、校验凭据和目标并统一格式化地址，`darwin/Tests/YTrayTests/BrowserLauncherTests.swift` 验证缓存失效及 IPv6 展示，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`darwin/Sources/YTray/{InstanceStore,LibraryViews,IdentityWorkspace,Models}.swift` 按代理预设共享检测结果、校验凭据和目标并统一格式化地址，`darwin/Tests/YTrayTests/BrowserLauncherTests.swift` 验证缓存失效及 IPv6 展示，macOS 15 和 26 编译与单测通过。
 
 ---
 
@@ -206,14 +209,14 @@
   - **验收**：编译与测试通过，无死代码警告或幻觉工具分支。
   - **实施记录**：`windows/src/Core/{InstanceStore,BrowserInstancePresentation,McpToolTitles,BrowserUse/BrowserUseServer}.cs`、`Models/Models.cs` 删除死成员和重复文件探测并按真实工具名查表，`windows/tests/BrowserLauncherTests.cs` 改测网络属性，Windows 编译通过，270 通过、21 跳过。
 
-- [ ] **P1-05｜删除 macOS 为未提交草稿写的幽灵 `legacyPool` 兼容迁移代码**
+- [x] **P1-05｜删除 macOS 为未提交草稿写的幽灵 `legacyPool` 兼容迁移代码**
   - **位置**：`darwin/Sources/YTray/Models.swift:468-475, 484-503, 524`；`darwin/Sources/YTray/TemplateEditor.swift:5, 62, 209-222, 272-296, 326`；`darwin/Tests/YTrayTests/BrowserEnvironmentTests.swift:31-43`
   - **问题**：`HEAD` 中从未存在 `IdentityTemplate`，`legacyPool` 兼容迁移 UI 与单测只是为本轮未提交的早期草稿做向后兼容。
   - **修复要求**：彻底删除 `legacyPool` 字段、旧格式分支、提示 UI 及对应伪迁移测试。
   - **验收**：`TemplateEditor` 与 `Models.swift` 只保留当前正式的地区+尺寸配对模型。
-  - **实施记录**：`darwin/Sources/YTray/{Models,TemplateEditor}.swift` 移除独立语言和窗口草稿字段、分支与迁移提示，`darwin/Tests/YTrayTests/{BrowserEnvironmentTests,BrowserLauncherTests}.swift` 删除伪迁移测试并使用正式配对模型，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`darwin/Sources/YTray/{Models,TemplateEditor}.swift` 移除独立语言和窗口草稿字段、分支与迁移提示，`darwin/Tests/YTrayTests/{BrowserEnvironmentTests,BrowserLauncherTests}.swift` 删除伪迁移测试并使用正式配对模型，macOS 15 和 26 编译与单测通过。
 
-- [ ] **P1-06｜清理 macOS 僵尸符号与过时引用**
+- [x] **P1-06｜清理 macOS 僵尸符号与过时引用**
   - **位置**：
     - `darwin/Sources/YTray/IdentityWorkspace.swift:300`：永久禁用的空按钮 `Button("接管") {}.disabled(true)`。
     - `darwin/Sources/YTray/Views.swift:1076-1081`：`SmallDangerButtonStyle`。
@@ -226,7 +229,7 @@
     - `darwin/Sources/YTray/CustomLaunchWizard.swift:124`：仍引用已更名的旧页面“浏览器来源”。
   - **修复要求**：删除零引用符号与空按钮（若“接管”暂无能力则移除，不放死按钮）；清理旧测试依赖方法（或迁到新 API）；修正 `"quick"` 默认路由与过时文案。
   - **验收**：全仓库检索上述符号无残留引用。
-  - **实施记录**：`darwin/Sources/YTray/{IdentityWorkspace,Views,AppController,ManagerControls,YTrayMCPService,MCPClientConfig,SystemControlController,InstanceStore,Entry,CustomLaunchWizard}.swift` 清除无效控件、旧 API 和失效路由，`darwin/Tests/YTrayTests/{BrowserLauncherTests,SystemControlTests}.swift` 改用现行接口，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`darwin/Sources/YTray/{IdentityWorkspace,Views,AppController,ManagerControls,YTrayMCPService,MCPClientConfig,SystemControlController,InstanceStore,Entry,CustomLaunchWizard}.swift` 清除无效控件、旧 API 和失效路由，`darwin/Tests/YTrayTests/{BrowserLauncherTests,SystemControlTests}.swift` 改用现行接口，macOS 15 和 26 编译与单测通过。
 
 - [x] **P1-07｜清理仓库构建垃圾 & 修正 `DesignCaptureService.cs`**
   - **位置**：
@@ -235,13 +238,13 @@
     - `windows/src/Core/DesignCaptureService.cs:182, 188, 235-242, 262-266, 295-299, 327, 368, 572`。
   - **修复要求**：删除根目录未跟踪可执行文件与本机软链（不要误删用户正常源码或设计稿）；清理无用 `bin/` 预览目录；检查 `.gitignore`；修复 `DesignCaptureService.cs` 连续两次 `NavInstances.IsSelected = true`、过期截图文件名 slug、错位锚定的 `UpdatePopup` 截图及过时的硬编码托盘菜单数组（line 572），补齐 `ActivityPage`/`NewIdentityView`/`ToolCatalogView` 截图并移除旧 `SystemMcpWindow` 截图。
   - **验收**：`git status` 不再出现可执行文件与本机软链垃圾；截图服务脚本与当前页面一致。
-  - **实施记录**：`.gitignore`、`windows/src/{Core/DesignCaptureService.cs,Views/TrayApp.xaml.cs}` 更新截图与托盘菜单，清理 4 个根目录文件及 18 个旧目录，25 份材料归档 `ytray-design-review/archived-previews`，保留正在使用的 WorkspacePreviewV6，Windows 编译通过，全量重跑 270 通过、21 跳过，截图未实跑。
+  - **实施记录**：`.gitignore`、`windows/src/{Core/DesignCaptureService.cs,Views/TrayApp.xaml.cs}` 更新截图与托盘菜单，清理 4 个根目录文件及 18 个旧目录，25 份材料归档 `ytray-design-review/archived-previews`，保留正在使用的 WorkspacePreviewV6，Windows 编译通过，全量重跑 270 通过、21 跳过，后续由 Windows amd64 CI 完成截图。
 
 ---
 
 ## P2 — 补齐结构化数据模型，消灭“中文字符串驱动逻辑”
 
-- [ ] **P2-01｜双端 `IdentityActivity` 结构化建模 & 会话表解耦**
+- [x] **P2-01｜双端 `IdentityActivity` 结构化建模 & 会话表解耦**
   - **位置**：
     - Windows：`windows/src/Models/Models.cs:508-517`、`windows/src/Core/InstanceStore.cs:97-112`、`windows/src/Core/BrowserUse/BrowserUseServer.cs:547`、`windows/src/Views/Pages/ActivityPage.xaml.cs:83-96`、`windows/src/Views/Pages/McpPage.xaml.cs:57, 62`、`windows/src/Views/Pages/InstancesPage.xaml.cs:129`
     - macOS：`darwin/Sources/YTray/Models.swift:556, 566`、`darwin/Sources/YTray/LibraryViews.swift:525-536`、`darwin/Sources/YTray/IdentityWorkspace.swift:296`
@@ -251,17 +254,17 @@
     3. `BrowserUseServer.cs:547` 跳过 `isError == true` 的调用，导致 MCP 失败操作从不出现在活动页与失败统计里。
   - **修复要求**：为 `IdentityActivity` 增加显式枚举/布尔字段（`Source`：`User`/`Mcp`/`System`、`Category`：`Launch`/`Sleep`/`Network`/`Screenshot`/`SystemControl`/`Other`、`Succeeded`/`IsError`、可空 `InstanceId` 替代全零哨兵值）；独立出轻量内存活跃 MCP 会话模型（或清晰分离）；记录失败的 MCP 工具调用；彻底删除双端 View 层所有对中文 `Action` 字符串的逆向解析与 `dropFirst(6)`。
   - **验收**：筛选、统计、图标、配色与 MCP 活跃会话完全基于强类型字段，不再依赖文案前缀/子串。
-  - **实施记录**：双端 `Models`、`InstanceStore`、`McpServer`/`MCPServer`、`BrowserUseServer.cs`/`YTrayMCPService.swift`、`ActivityPage`、`McpPage`、`InstancesPage`、`LibraryViews.swift`、`ManagerViews.swift`、`IdentityWorkspace.swift` 分离临时会话与强类型活动，记录无身份及失败调用，`ActivityTests.cs`、`BrowserLauncherTests.swift` 补回归，Windows 编译通过、271 通过、21 跳过，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：双端 `Models`、`InstanceStore`、`McpServer`/`MCPServer`、`BrowserUseServer.cs`/`YTrayMCPService.swift`、`ActivityPage`、`McpPage`、`InstancesPage`、`LibraryViews.swift`、`ManagerViews.swift`、`IdentityWorkspace.swift` 分离临时会话与强类型活动，记录无身份及失败调用，`ActivityTests.cs`、`BrowserLauncherTests.swift` 补回归，Windows 编译通过、271 通过、21 跳过，macOS 15 和 26 编译与单测通过。
 
-- [ ] **P2-02｜统一双端唯一 MCP 工具标题注册表**
+- [x] **P2-02｜统一双端唯一 MCP 工具标题注册表**
   - **位置**：
     - Windows：`windows/src/Core/McpToolTitles.cs:12-46`、`windows/src/Core/BrowserUse/BrowserUseServer.cs:550-556`、`windows/src/Views/ToolCatalogView.xaml.cs:40-48`、`windows/src/Views/SystemMcpWindow.cs:23-46`
     - macOS：`darwin/Sources/YTray/MCPToolTitles.swift:3-36`、`darwin/Sources/YTray/MCPToolCatalog.swift:5-11`、`darwin/Sources/YTray/MCPConfigurationView.swift:11-29`
   - **修复要求**：两端各自只保留唯一一份工具标题/摘要注册表（覆盖身份管理 + 浏览器控制 + 电脑控制全部工具），由 Core 与所有 View 共同引用，删除其余分散硬编码字典。
   - **验收**：新增或修改 MCP 工具文案只需改一处，活动页与工具清单自动同步。
-  - **实施记录**：`McpToolTitles.cs`/`MCPToolTitles.swift` 统一三类服务标题与摘要，双端 MCPServer、`ToolCatalogView`/`MCPToolCatalog`、`SystemMcpWindow`/`MCPConfigurationView`、`ControlOperation`、`BrowserUseServer`、`InstanceStore.cs` 共用，`SystemControlTests.cs`、`BrowserLauncherTests.swift` 覆盖全清单，Windows 编译通过、271 通过、21 跳过，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`McpToolTitles.cs`/`MCPToolTitles.swift` 统一三类服务标题与摘要，双端 MCPServer、`ToolCatalogView`/`MCPToolCatalog`、`SystemMcpWindow`/`MCPConfigurationView`、`ControlOperation`、`BrowserUseServer`、`InstanceStore.cs` 共用，`SystemControlTests.cs`、`BrowserLauncherTests.swift` 覆盖全清单，Windows 编译通过、271 通过、21 跳过，macOS 15 和 26 编译与单测通过。
 
-- [ ] **P2-03｜规范化模板候选池、插件元数据、代理设置与持久化版本**
+- [x] **P2-03｜规范化模板候选池、插件元数据、代理设置与持久化版本**
   - **位置**：
     - `windows/src/Models/BrowserEnvironment.cs:27-28`、`windows/src/Core/BrowserEnvironmentSettings.cs:31-38`
     - `windows/src/Models/Models.cs:126-140, 154, 288, 292-310, 425`
@@ -277,9 +280,9 @@
     5. 统一 `InstanceStatusExtensions.Title()` 文案（不要底层返回 `"已停止"` 上层又打补丁改成 `"休眠"`）。
     6. 修复 macOS `restoreHistory` 靠 `proxyUsername == settings.presetProxyUsername` 碰巧恢复密码的脆弱逻辑（改为与对应代理预设 ID 关联，或明确处理缺失密码）。
   - **验收**：数据模型单一权威、可安全反序列化旧配置，Core/View 职责边界清晰。
-  - **实施记录**：双端 `Models`、`InstanceStore`、`CustomLaunchWizard` 与 `BrowserLauncherTests.swift` 更新 v6 预设引用和恢复校验，Windows `BrowserEnvironment*`、`PluginMetadata`、`PluginIconSource`、`StatePersistence`、`BrowserLauncher`、`BrowserInstancePresentation`、相关插件/网络/身份/挂件页面与截图及验证文件统一尺寸、异步元数据及代理读写，macOS `LibraryViews`、`WorkspaceActions` 同步，Windows 编译通过、274 通过、21 跳过，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：双端 `Models`、`InstanceStore`、`CustomLaunchWizard` 与 `BrowserLauncherTests.swift` 更新 v6 预设引用和恢复校验，Windows `BrowserEnvironment*`、`PluginMetadata`、`PluginIconSource`、`StatePersistence`、`BrowserLauncher`、`BrowserInstancePresentation`、相关插件/网络/身份/挂件页面与截图及验证文件统一尺寸、异步元数据及代理读写，macOS `LibraryViews`、`WorkspaceActions` 同步，Windows 编译通过、274 通过、21 跳过，macOS 15 和 26 编译与单测通过。
 
-- [ ] **P2-04｜消除其余中文字符串分支与魔数索引判断**
+- [x] **P2-04｜消除其余中文字符串分支与魔数索引判断**
   - **位置**：
     - Windows：`windows/src/Core/McpConfiguration.cs:25-46`、`windows/src/Views/Pages/BrowserEnvironmentPage.xaml:104-108`、`windows/src/Views/Pages/ProxyLaunchPage.xaml.cs:343, 394-396`、`windows/src/Views/Pages/InstancesPage.xaml:158`、`.xaml.cs:366`
     - macOS：`darwin/Sources/YTray/ManagerViews.swift:1308-1309, 1566-1573`、`darwin/Sources/YTray/LibraryViews.swift:515-520, 562-567`、`darwin/Sources/YTray/IdentityWorkspace.swift:28, 115, 175, 180`
@@ -287,13 +290,13 @@
     - Windows：`McpConfiguration.ForClient` 改用枚举参数；`BrowserEnvironmentPage` Trigger 改绑定布尔/枚举状态而非匹配 `"待填写"`/`"待选择"`；`ProxyLaunchPage` 使用诊断结果结构字段判定超时与是否发送认证，而非 `Contains("超时")` 与读取 UI `Auth.IsChecked`；`InstancesPage` 改用模型属性而非匹配 `"休眠"`/`"直连"`。
     - macOS：`SettingsPage`、`PluginsPage`、`ActivityPage`、`IdentityWorkspace` 的 tab/filter/状态判断全部改用枚举；将前景文字反色判定移入 `BrowserIdentityColor` 属性而非按 `palette[0]`/`palette[2]` 下标硬编码。
   - **验收**：修改任意中文显示文案不会破坏任何逻辑分支、筛选或触发样式。
-  - **实施记录**：`McpConfiguration`、`McpPage`、`ToolCatalogView`、`ManagerView`、`SystemControlPage`、`BrowserEnvironmentPage`、`InstancesPage`、`BrowserInstancePresentation`、`ProxyConnectivityChecker`、`ProxyLaunchPage` 与相关测试改用枚举和实测状态，Swift `ManagerViews`、`IdentityWorkspace`、`BrowserIdentityColor`、`Models`、`MCPToolCatalog`、`MCPClientConfig` 及配置调用方和测试同步，Windows 编译通过、274 通过、21 跳过，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`McpConfiguration`、`McpPage`、`ToolCatalogView`、`ManagerView`、`SystemControlPage`、`BrowserEnvironmentPage`、`InstancesPage`、`BrowserInstancePresentation`、`ProxyConnectivityChecker`、`ProxyLaunchPage` 与相关测试改用枚举和实测状态，Swift `ManagerViews`、`IdentityWorkspace`、`BrowserIdentityColor`、`Models`、`MCPToolCatalog`、`MCPClientConfig` 及配置调用方和测试同步，Windows 编译通过、274 通过、21 跳过，macOS 15 和 26 编译与单测通过。
 
 ---
 
 ## P3 — 收口过渡设计与架构重构
 
-- [ ] **P3-01｜收口 MCP 工具清单、独立设置窗、旧页面与启动向导**
+- [x] **P3-01｜收口 MCP 工具清单、独立设置窗、旧页面与启动向导**
   - **位置**：
     - Windows：`windows/src/Views/SystemMcpWindow.xaml(.cs)`、`windows/src/Views/SystemControlSettingsWindow.cs`、`windows/src/Views/WorkspaceDialog.xaml.cs:39-45`、`windows/src/Views/Pages/McpPage.xaml.cs:222-230`、`windows/src/Views/WidgetView.xaml.cs:81, 92`、`windows/src/Views/CustomLaunchWizard.xaml(.cs)`
     - macOS：`darwin/Sources/YTray/MCPConfigurationView.swift`、`darwin/Sources/YTray/ManagerViews.swift:797-807, 949-1044`、`darwin/Sources/YTray/AppController.swift:26, 492-513`、`darwin/Sources/YTray/Views.swift:161`
@@ -302,7 +305,7 @@
     2. **macOS**：淘汰旧独立窗 `MCPConfigurationView` 与遗留 `LaunchAtLoginPage`（托盘挂件“MCP 复制”与首次启动提示统一聚焦主窗对应页）；消除 `MCPPage` 点“电脑控制设置”导致的双标题套娃 `.sheet`。
     3. 梳理 `NewIdentityView` 与 `CustomLaunchWizard` 的职责与外观差异（如保留高级向导，则统一标题栏样式并补齐模板/代理预设/标签能力）。
   - **验收**：双端工具清单均只有唯一入口与唯一实现；挂件/页内跳转无套娃窗口。
-  - **实施记录**：删除 `SystemMcpWindow`、`SystemControlSettingsWindow`、`MCPConfigurationView.swift` 和旧登录页，`ManagerView(s)`、`WidgetView`/`Views.swift`、`TrayApp`/`AppController`、`Entry.swift`、`WorkspaceDialog`、`ToolCatalogView`、`McpPage`、`SystemControlPage`、双端新建身份和 `CustomLaunchWizard`、`*ReviewCapture`、`*Verification` 统一主窗导航、清单及向导参数，Windows 编译通过、274 通过、21 跳过，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：删除 `SystemMcpWindow`、`SystemControlSettingsWindow`、`MCPConfigurationView.swift` 和旧登录页，`ManagerView(s)`、`WidgetView`/`Views.swift`、`TrayApp`/`AppController`、`Entry.swift`、`WorkspaceDialog`、`ToolCatalogView`、`McpPage`、`SystemControlPage`、双端新建身份和 `CustomLaunchWizard`、`*ReviewCapture`、`*Verification` 统一主窗导航、清单及向导参数，Windows 编译通过、274 通过、21 跳过，macOS 15 和 26 编译与单测通过。
 
 - [x] **P3-02｜解除 Windows Core → Views 反向依赖**
   - **位置**：`windows/src/Core/AppUpdateService.cs:251`、`windows/src/Core/NativeControlServer.cs:224`、`windows/src/Views/WorkspaceDialog.xaml.cs:24`
@@ -320,7 +323,7 @@
   - **验收**：无重复 generation-counter 模板代码；`ProxyLaunchPage` 仅通过 Store/Service 发起探测并展示统一缓存结果。
   - **实施记录**：`ManagerView`、`WorkspaceDialog` 共用蒙层，`TimedFeedback.cs` 替换主窗、挂件及 `Mcp/Runtime/Settings/InstancesPage` 重复提示逻辑，`InstanceStore`、`ProxyConnectivityChecker`、`ProxyLaunchPage` 统一探测与缓存，`WorkspaceVerification`、`ProxyDiagnosticTests` 验证层级和过期回包，Windows 编译通过，图标时序用例波动后全量重跑 276 通过、21 跳过。
 
-- [ ] **P3-04｜拆解 `ManagerViews.swift`、杂物箱 `ScreenshotService.swift` 与双端 `InstanceStore` 上帝类**
+- [x] **P3-04｜拆解 `ManagerViews.swift`、杂物箱 `ScreenshotService.swift` 与双端 `InstanceStore` 上帝类**
   - **位置**：
     - macOS：`darwin/Sources/YTray/ManagerViews.swift`（1,791 行）、`darwin/Sources/YTray/LibraryViews.swift`（含自动化页 `ActivityPage`）、`darwin/Sources/YTray/IdentityWorkspace.swift:647`（藏着共享 `.workspaceCard()`）、`darwin/Sources/YTray/ScreenshotService.swift`（547 行，含 `RawWebSocket` 与 `readEnvironment`）、`darwin/Sources/YTray/BrowserEnvironmentSession.swift:20-39`（每实例常驻阻塞 GCD 线程 + `poll()`）
     - 双端 Store：`windows/src/Core/InstanceStore.cs`（2,352 行）、`darwin/Sources/YTray/InstanceStore.swift`（1,595 行）
@@ -329,7 +332,7 @@
     2. 从 `ScreenshotService.swift` 抽离通用 CDP / WebSocket 客户端；评估将 `BrowserEnvironmentSession` 阻塞 `poll()` 线程改为异步连接。
     3. 从双端 `InstanceStore` 剥离挂件 UI 折叠态 `IsProxyAdvancedExpanded`；对高频活动/标题轮询做写盘防抖/合并持久化，并避免 Windows 每次 `Save()` 都广播 `OnPropertyChanged(string.Empty)`。
   - **验收**：文件边界与侧栏分组一致；微事件不再引起全量同步序列化卡顿与全局 UI 失效。
-  - **实施记录**：Windows `Core/InstanceStore*.cs` 按领域拆分、`Models.cs` 快照合并写盘、`WidgetView` 接管折叠态，各订阅页按属性刷新，`ActivityTests.cs` 等编译通过并通过 277 项（跳过 21），macOS `ManagerViews.swift` 与 `LibraryViews.swift` 拆入 `Shell/UpdateCenter/Library/Automation/Settings/SharedUI`，`InstanceStore*.swift`、`StateWriter.swift`、`AppController.swift`、`Views.swift` 拆分状态及写入，`BrowserDevTools.swift`、`CDPWebSocket.swift`、`BrowserEnvironmentSession.swift` 及截图调用与测试改为异步本机 CDP，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：Windows `Core/InstanceStore*.cs` 按领域拆分、`Models.cs` 快照合并写盘、`WidgetView` 接管折叠态，各订阅页按属性刷新，`ActivityTests.cs` 等编译通过并通过 277 项（跳过 21），macOS `ManagerViews.swift` 与 `LibraryViews.swift` 拆入 `Shell/UpdateCenter/Library/Automation/Settings/SharedUI`，`InstanceStore*.swift`、`StateWriter.swift`、`AppController.swift`、`Views.swift` 拆分状态及写入，`BrowserDevTools.swift`、`CDPWebSocket.swift`、`BrowserEnvironmentSession.swift` 及截图调用与测试改为异步本机 CDP，macOS 15 和 26 编译与单测通过。
 
 ---
 
@@ -347,7 +350,7 @@
   - **验收**：逐页对照原型自检，浅色与深色模式均无硬编码违和色、无假检查项、无明显交互断层。
   - **实施记录**：更新 `Views/Pages/{ProxyLaunch,Plugins,BrowserEnvironment,Mcp,SystemControl,Activity}Page.xaml(.cs)` 的诊断、编辑、权限、接入、真实桌面探测及轨迹交互，`Models.cs`、`InstanceStore*.cs`、`SystemControl/{ComputerUseFeedback,SystemControlController}.cs`、`Native/Windows{ActionOverlay,ControlEngine,OperationFeedback}.cs` 落地开关与撤销，更新 `AppearanceTests`、`ControlUiVerification`、`Workspace{,Theme}Verification`，六页深浅色离屏检查完成，编译通过、277 通过、21 跳过。
 
-- [ ] **P4-02｜补齐 macOS 6 页双端一致性、性能与健壮性**
+- [x] **P4-02｜补齐 macOS 6 页双端一致性、性能与健壮性**
   - **位置**：`darwin/Sources/YTray/` 相关页面与核心文件
   - **分项清单**：
     - 侧栏补齐 `.network` 异常数、`.plugins`/`.templates` 数量、`.system` 运行绿点；修复 `ManagerSection.shortcut` `(index + 1) % 10` 取模冲突。
@@ -358,7 +361,7 @@
     - 统一页面内边距与深浅色语义 token（清理 `ManagerViews.swift:278, 859`、`SystemControlViews.swift:306-307` 硬编码）。
     - 清理剩余 force unwrap / 静默 `try?`：`LibraryViews.swift:417`（批量检测不再静默跳过非法代理）、`InstanceStore.swift:1357`、`ScreenshotService.swift:107-108`、`SystemControlViews.swift:138`、`ProxyConnectivityChecker.swift:41, 172`、`Entry.swift:198, 245`。
   - **验收**：macOS 与 Windows 6 个页面结构与核心行为对齐，无主线程读图与吞错逻辑。
-  - **实施记录**：`Shell/ManagerView.swift`、`Library`、`Automation`、`SharedUI`、`IdentityWorkspace.swift` 统一侧栏、模板双栏、令牌、权限标签和异步预览，`InstanceStore*.swift`、`MCPServer.swift`、`NativeControlServer.swift`、`BrowserUse.swift`、`YTrayMCPService.swift`、`MCPToolTitles.swift` 接入环境模板并校验引用，更新 `SystemControlController.swift`、`PluginIconSource.swift`、`ProxyConnectivityChecker.swift`、`Entry.swift` 及 `WorkspaceTests`、`DesktopFeedbackTests`、`MCPServerTests`，Swift 语法解析通过，**待 macOS 环境编译/验证**。
+  - **实施记录**：`Shell/ManagerView.swift`、`Library`、`Automation`、`SharedUI`、`IdentityWorkspace.swift` 统一侧栏、模板双栏、令牌、权限标签和异步预览，`InstanceStore*.swift`、`MCPServer.swift`、`NativeControlServer.swift`、`BrowserUse.swift`、`YTrayMCPService.swift`、`MCPToolTitles.swift` 接入环境模板并校验引用，更新 `SystemControlController.swift`、`PluginIconSource.swift`、`ProxyConnectivityChecker.swift`、`Entry.swift` 及 `WorkspaceTests`、`DesktopFeedbackTests`、`MCPServerTests`，macOS 15 和 26 编译与单测通过。
 
 - [x] **P4-03｜清理 Windows 补丁式布局与加固测试套件**
   - **位置**：
@@ -380,4 +383,4 @@
 - Windows 在 `Models/Models.cs`、`Views/Pages/{Instances,Activity}Page.xaml(.cs)` 保留本机隐私约定。客户端 ID、名称与步骤仅在内存中使用，重启后历史事件不展示失效轨迹。手动导出包含 `Client` 与 `Summary`。身份页合并活动刷新、丢弃过期出口回包并移除无效按钮。
 - Windows 在 `Views/Pages/BrowserEnvironmentPage.xaml(.cs)` 和 `ProxyLaunchPage.xaml.cs` 恢复摘要错误高亮，合并地区卡片，统一单列间距并保留无需认证的检测结果。
 - Windows 更新 `ActivityTests.cs`、`BrowserEnvironmentTests.cs`、`WorkspaceIdentityTests.cs`、`WorkspaceLibraryTests.cs`。最后一次编译 0 警告、0 错误，全量测试 316 通过、21 跳过、0 失败，四组定向复跑 38 项通过。
-- macOS 在 `WorkspaceActions.swift`、`MCPServer.swift`、`YTrayMCPService.swift`、`ProxyConnectivityChecker.swift`、`Library/{NetworkPage,PluginsPage}.swift`、`Views.swift`、`SharedUI/CachedThumbnail.swift`、`Automation/SystemControlViews.swift` 补齐 AppKit 导入，修正身份关联、失败判定、状态码、拒连、认证显示和插件开关，统一异步预览并移除已无调用的检查模型。更新 `MCPServerTests.swift`、`BrowserUseTests.swift`、`BrowserLauncherTests.swift` 及 `DesktopFeedbackTests.swift`。98 个 Swift 文件语法解析通过，**待 macOS 环境编译/验证**。
+- macOS 在 `WorkspaceActions.swift`、`MCPServer.swift`、`YTrayMCPService.swift`、`ProxyConnectivityChecker.swift`、`Library/{NetworkPage,PluginsPage}.swift`、`Views.swift`、`SharedUI/CachedThumbnail.swift`、`Automation/SystemControlViews.swift` 补齐 AppKit 导入，修正身份关联、失败判定、状态码、拒连、认证显示和插件开关，统一异步预览并移除已无调用的检查模型。更新 `MCPServerTests.swift`、`BrowserUseTests.swift`、`BrowserLauncherTests.swift` 及 `DesktopFeedbackTests.swift`。macOS 15 和 26 编译与单测通过。
