@@ -26,7 +26,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$DEVELOPMENT_BUILD" -eq 1 && "$VERSION_WAS_REQUESTED" -eq 0 ]]; then
+if [[ "$VERSION" == *-dev ]]; then
+    DEVELOPMENT_BUILD=1
+elif [[ "$DEVELOPMENT_BUILD" -eq 1 && "$VERSION_WAS_REQUESTED" -eq 0 ]]; then
     VERSION="${VERSION}-dev"
 fi
 

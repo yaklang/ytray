@@ -216,6 +216,8 @@ open dist/darwin-arm64-dev/YTrayDev.app
 
 将 `-Architecture` 改为 `386` 可构建 32 位版本。`-Package` 会先从 `browser-extension/` 构建企业版插件，校验并嵌入 EXE。
 
+本地测试请去掉 `-Installer`。开发包位于 `windows/artifacts/dev/amd64/`，使用独立的 `%LOCALAPPDATA%\YTrayDev`。带 `-Installer` 的安装包及配套 EXE 使用正式版数据。
+
 ### 官方网站
 
 官网位于 `site/`，使用 Next.js、React、Tailwind CSS v4 与 shadcn/ui，构建时静态导出到 `site/out/`：

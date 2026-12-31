@@ -6,6 +6,13 @@ namespace YTray.Core
 {
     internal static class YTrayBuildInfo
     {
+#if YTRAY_PRODUCTION
+        internal static bool IsDevelopment => false;
+#else
+        internal static bool IsDevelopment => true;
+#endif
+        internal static string ApplicationName => IsDevelopment ? "YTrayDev" : "YTray";
+
         internal static string BuildId => typeof(YTrayBuildInfo).Assembly.ManifestModule.ModuleVersionId.ToString("N").Substring(0, 12);
         internal static string Version
         {

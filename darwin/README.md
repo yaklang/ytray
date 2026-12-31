@@ -335,7 +335,7 @@ macOS 与 Windows 使用同一套陶土红 `#C96B50` 视觉反馈：
 
 正式安装版支持应用内检查、下载和安装更新，使用 Sparkle 与签名更新元数据。开发包禁用正式版本自动更新；发布签名、公证和构建流程见[仓库首页](../README.md)。
 
-正式版数据位于 `~/Library/Application Support/YTray/`；开发包使用独立的 `YTrayDev/`：
+正式版数据位于 `~/Library/Application Support/YTray/`。通过 `--dev` 构建的应用、版本号以 `-dev` 结尾的应用和 `swift run` 使用独立的 `YTrayDev/`。开发进程不迁移旧目录，也不会自动安装正式版插件。下面以正式版为例。
 
 ```text
 Profiles/       独立浏览器用户目录

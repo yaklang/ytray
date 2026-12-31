@@ -22,6 +22,11 @@
     <WinSparkleArchitecture Condition="'$(WinSparkleArchitecture)' == ''">x64</WinSparkleArchitecture>
     <YTrayBundledExtensionDirectory Condition="'$(YTrayBundledExtensionDirectory)' == ''">Assets\BundledExtension</YTrayBundledExtensionDirectory>
   </PropertyGroup>
+  <!-- A locally optimized build must not inherit the installed app's storage. -->
+  <PropertyGroup Condition="'$(YTrayProductionBuild)' == 'true' and '$(Configuration)' == 'Release'">
+    <DefineConstants>$(DefineConstants);YTRAY_PRODUCTION</DefineConstants>
+    <OutputPath>bin\Production\$(PlatformTarget)\</OutputPath>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net472" Version="1.0.3" PrivateAssets="all" />

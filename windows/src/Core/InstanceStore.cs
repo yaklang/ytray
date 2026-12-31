@@ -326,7 +326,7 @@ namespace YTray.Core
             _browserUseAccess = new ControlAccessStore(ApplicationDirectory, "BrowserUse",
                 corruptMessage: "浏览器控制配置已损坏，请关闭后重新开启。");
             // Best-effort migration from the private pre-rebrand persistence directory to YTray.
-            if (usesDefaultApplicationDirectory) MigrateLegacyDirectoryIfNeeded();
+            if (usesDefaultApplicationDirectory && !YTrayBuildInfo.IsDevelopment) MigrateLegacyDirectoryIfNeeded();
             try { Directory.CreateDirectory(ApplicationDirectory); } catch { }
 
             Load();
@@ -658,7 +658,7 @@ namespace YTray.Core
             OnPropertyChanged(nameof(Instances));
             try
             {
-                var pictures = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "YTray");
+                var pictures = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), YTrayBuildInfo.ApplicationName);
                 Directory.CreateDirectory(pictures);
                 var port = targetId == null ? current.DebugPort : ResolveBrowserUseDebugPort(current.Id);
                 var output = await ScreenshotService.CaptureAsync(port, current.Id, pictures, targetId);

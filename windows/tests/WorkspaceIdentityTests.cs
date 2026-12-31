@@ -31,7 +31,10 @@ namespace YTray.Tests
             Assert.AreEqual(store.Instances.Count, identities.Identities.Items.Count);
             Assert.AreEqual("G", store.NextAvailableDockBadge());
             Assert.IsNotNull(System.Windows.Shell.WindowChrome.GetWindowChrome(manager));
+            Assert.AreEqual(YTrayBuildInfo.ApplicationName, manager.Title);
+            Assert.IsTrue(manager.ToolbarTitle.IsVisible && manager.SearchButton.IsVisible);
             Assert.IsTrue(manager.VersionButton.IsVisible);
+            StringAssert.StartsWith(manager.UpdatePopupTitle.Text, manager.Title + " ");
             Assert.AreSame(manager.VersionButton, manager.UpdatePopup.PlacementTarget);
             manager.NavigateTo("instances");
             Layout();

@@ -185,7 +185,7 @@ namespace YTray
         private void UpdateStatusTitle()
         {
             var count = _store.RunningInstances.Count;
-            _notify.Text = $"YTray · {count} 个实例 · {_store.SystemControl.StatusText}";
+            _notify.Text = $"{YTrayBuildInfo.ApplicationName} · {count} 个实例 · {_store.SystemControl.StatusText}";
         }
 
         private void OnControlChanged(object? sender, PropertyChangedEventArgs e)

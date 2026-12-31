@@ -2,10 +2,9 @@ import Foundation
 import Security
 
 enum AppEnvironment {
-    static let developmentBundleIdentifier = "io.yaklang.ytray.dev"
-
     static var isDevelopmentBuild: Bool {
-        Bundle.main.bundleIdentifier == developmentBundleIdentifier
+        // SwiftPM executables have no app bundle. Only the packaged YTray.app owns production data.
+        Bundle.main.bundleIdentifier != "io.yaklang.ytray" || Bundle.main.bundleURL.pathExtension != "app"
     }
 
     static var displayName: String {
@@ -26,15 +25,14 @@ enum AppEnvironment {
     }
 
     static var instanceColorThemesEnabled: Bool {
-        if isDevelopmentBuild {
+        if Bundle.main.bundleIdentifier == "io.yaklang.ytray.dev" {
             return Bundle.main.object(forInfoDictionaryKey: "YTrayInstanceColorThemes") as? Bool ?? false
         }
         return true
     }
 
     static var appUpdatesEnabled: Bool {
-        Bundle.main.bundleIdentifier == "io.yaklang.ytray"
-            && Bundle.main.bundleURL.pathExtension == "app"
+        !isDevelopmentBuild
             && !CommandLine.arguments.contains { $0.hasPrefix("--smoke-") || $0.hasPrefix("--render-") || $0.hasPrefix("--verify-") }
     }
     static var launchAtLoginEnabled: Bool { !isDevelopmentBuild }

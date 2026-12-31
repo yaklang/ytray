@@ -70,6 +70,8 @@ jobs:
         run: |
           swift --version
           swift build --package-path darwin --configuration release
+          bin_path="$(swift build --package-path darwin --configuration release --show-bin-path)"
+          "$bin_path/YTray" --diagnose-environment | grep -Fx 'application_directory=YTrayDev'
           swift test --package-path darwin
 
       - name: Verify native Sparkle rejection, replacement and relaunch
@@ -98,7 +100,9 @@ jobs:
       - uses: ./.github/actions/setup-browser-extension
 
       - name: Exercise universal package with the bundled plugin
-        run: ./script/package-macos.sh --arch universal --dmg
+        run: |
+          ./script/package-macos.sh --arch universal --dmg
+          dist/darwin-universal/YTray.app/Contents/MacOS/YTray --diagnose-environment | grep -Fx 'application_directory=YTray'
 
       - name: Test packaged application startup
         run: python3 script/test-macos-startup.py dist/darwin-universal/YTray.app --disposable-account --expect-foreground --output "$RUNNER_TEMP/startup-evidence"

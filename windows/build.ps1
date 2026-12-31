@@ -17,10 +17,11 @@ try {
     if ([string]::IsNullOrWhiteSpace($Version)) { $Version = (Get-Content (Join-Path $root 'VERSION') -Raw).Trim() }
     if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z][0-9A-Za-z.-]*)?$') { throw "Invalid version: $Version" }
     if ($Installer -and -not $Package) { throw '-Installer requires -Package.' }
+    if ($Installer -and $Version.EndsWith('-dev')) { throw 'Development builds cannot replace the installed YTray. Use -Package without -Installer.' }
     if ($Package -and -not $Release) { throw '-Package requires -Release.' }
     if ($Package) { & (Join-Path $windowsDir 'prepare-yakit-browser-agent.ps1') -OutputDirectory (Join-Path $windowsDir 'src/Assets/BundledExtension') }
     & (Join-Path $windowsDir 'fetch-winsparkle.ps1') -Architecture $Architecture
-    & $dotnet build (Join-Path $windowsDir 'src/YTray.csproj') -c $config -p:PlatformTarget=$platformTarget -p:YTrayVersion=$Version -p:UseSharedCompilation=false -m:1 --nologo -v:quiet
+    & $dotnet build (Join-Path $windowsDir 'src/YTray.csproj') -c $config -p:PlatformTarget=$platformTarget -p:YTrayVersion=$Version -p:YTrayProductionBuild=$($Installer.IsPresent) -p:UseSharedCompilation=false -m:1 --nologo -v:quiet
     if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
     if ($Test) {
         & $dotnet build (Join-Path $windowsDir 'tests/ControlWorkerFixture/ControlWorkerFixture.csproj') -p:PlatformTarget=x64 -p:UseSharedCompilation=false -m:1 --nologo -v:quiet
@@ -36,12 +37,14 @@ try {
         if ([int]$report.TestRun.ResultSummary.Counters.executed -eq 0) { throw 'No tests were executed.' }
     }
     if ($Package) {
-        $sourceExe = Join-Path $windowsDir "src/bin/$config/YTray.exe"
+        $output = if ($Installer) { "Production/$platformTarget" } else { $config }
+        $sourceExe = Join-Path $windowsDir "src/bin/$output/YTray.exe"
         $sourceConfig = $sourceExe + '.config'
         if (-not (Test-Path -LiteralPath $sourceExe) -or -not (Test-Path -LiteralPath $sourceConfig)) { throw 'Native application output is incomplete.' }
         $size = (Get-Item -LiteralPath $sourceExe).Length
         if ($size -gt 20MB) { throw 'YTray exceeds the 20 MiB release budget; check embedded dependencies.' }
-        $artifactDir = Join-Path $windowsDir "artifacts/$Architecture"
+        $artifactRoot = if ($Installer) { 'artifacts' } else { 'artifacts/dev' }
+        $artifactDir = Join-Path $windowsDir "$artifactRoot/$Architecture"
         New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
         $artifactExe = Join-Path $artifactDir "YTray-$Version-windows-$Architecture.exe"
         Copy-Item -LiteralPath $sourceExe -Destination $artifactExe -Force

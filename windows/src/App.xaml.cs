@@ -40,7 +40,7 @@ namespace YTray
             if (!_initializeServices) return;
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             // Install diagnostics before argument parsing and store construction so even an early
-            // startup failure leaves an actionable log under %LOCALAPPDATA%\YTray\Logs.
+            // startup failure is logged in the correct build's data directory.
             CrashGuard.Install(this, StatePersistence.DefaultApplicationDirectory);
 
             var args = Environment.GetCommandLineArgs();
@@ -184,10 +184,9 @@ namespace YTray
             _launchAtLogin = new LaunchAtLoginManager();
             _tray = new TrayApp(_store, _launchAtLogin);
             _trayInstance.Listen(Dispatcher, ShowTrayTarget);
-            var firstLaunchOutcome = _launchAtLogin.EnableOnFirstLaunchIfNeeded(
-                _store.Settings,
-                _store.SaveSettings
-            );
+            var firstLaunchOutcome = YTrayBuildInfo.IsDevelopment
+                ? FirstLaunchAtLoginOutcome.None
+                : _launchAtLogin.EnableOnFirstLaunchIfNeeded(_store.Settings, _store.SaveSettings);
             if (firstLaunchOutcome == FirstLaunchAtLoginOutcome.Enabled)
             {
                 Views.WorkspaceDialog.Alert(null, "已默认开启开机启动。以后登录 Windows 时，YTray 会自动进入系统托盘；不会自动打开浏览器。你可以在“设置 → 通用”中随时管理。",
@@ -255,6 +254,7 @@ namespace YTray
             var payload = JsonConvert.SerializeObject(new
             {
                 application = "YTray",
+                applicationDirectory = StatePersistence.DefaultApplicationDirectory,
                 updateEngineSha256 = NativeAppUpdater.EngineHash,
                 version = YTrayBuildInfo.Version,
                 framework = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,

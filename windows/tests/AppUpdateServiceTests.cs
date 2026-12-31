@@ -17,6 +17,17 @@ namespace YTray.Tests
     public class AppUpdateServiceTests
     {
         [TestMethod]
+        public void DevelopmentBuildKeepsManagedExtensionsAndStartupOutsideProduction()
+        {
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var development = Path.Combine(local, "YTrayDev");
+            Assert.AreEqual(development, StatePersistence.DefaultApplicationDirectory);
+            Assert.AreEqual(Path.Combine(development, "Plugins", "yakit-browser-agent", "0.2.31"),
+                ExtensionInstaller.PluginDirectory(StatePersistence.DefaultApplicationDirectory, "0.2.31"));
+            Assert.AreEqual("YTrayDev", WindowsLaunchAtLoginBackend.ValueName);
+        }
+
+        [TestMethod]
         public void VersionComparisonHandlesStableAndPrereleaseBuilds()
         {
             Assert.IsTrue(AppUpdateService.CompareVersions("0.1.3", "0.1.2") > 0);
