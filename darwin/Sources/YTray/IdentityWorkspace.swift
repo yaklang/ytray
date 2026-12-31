@@ -380,9 +380,12 @@ private struct IdentityDetail: View {
     @ViewBuilder private var overview: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .top, spacing: 12) {
-                preview.frame(minWidth: 255)
-                information.frame(minWidth: 260)
+                preview.frame(minWidth: 400, maxWidth: .infinity)
+                information.frame(minWidth: 310, maxWidth: .infinity)
             }
+            // Measure the two columns by their usable widths, independent of
+            // the untruncated profile path and the screenshot's pixel size.
+            .frame(idealWidth: 722, maxWidth: .infinity)
             VStack(spacing: 12) { preview; information }
         }
         networkPath
@@ -481,24 +484,35 @@ private struct IdentityDetail: View {
                     }
                 }
             }
-            ZStack {
-                RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.045))
+            Group {
                 if let path = instance.thumbnailPath ?? instance.lastScreenshotPath {
-                    CachedThumbnail(path: path, updated: instance.thumbnailUpdatedAt).opacity(running ? 1 : 0.55)
-                } else if running {
-                    VStack(spacing: 10) {
-                        if let runtime { RuntimeArtwork(runtime: runtime, size: 44) }
-                        Text("等待页面预览").foregroundStyle(.secondary)
-                    }
+                    CachedThumbnail(path: path, updated: instance.thumbnailUpdatedAt)
+                        .opacity(running ? 1 : 0.55)
+                } else {
+                    RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.045))
+                        .aspectRatio(16.0 / 9, contentMode: .fit)
+                        .overlay {
+                            if running {
+                                VStack(spacing: 10) {
+                                    if let runtime { RuntimeArtwork(runtime: runtime, size: 44) }
+                                    Text("等待页面预览").foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                 }
+            }
+            .frame(maxHeight: 480)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .frame(maxWidth: .infinity)
+            .overlay {
                 if !running {
                     Button { store.restoreHistory(instance) } label: { Label("启动身份", systemImage: "play") }
                         .disabled(store.isLaunching)
                 }
-            }.frame(height: 172).clipShape(RoundedRectangle(cornerRadius: 8))
+            }
             Text(instance.pageSummary).lineLimit(1).fontWeight(.semibold)
             Text(instance.pageAddress).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
-        }.frame(minHeight: 272, alignment: .top).workspaceCard()
+        }.workspaceCard()
     }
 
     private func field<Value: View>(_ name: String, @ViewBuilder value: () -> Value) -> some View {

@@ -23,7 +23,7 @@ for page in instances runtimes network plugins templates mcp system activity set
     render_preview --render-manager "$OUTPUT_DIR/ytray-console-light-$page.png" "$page" --sample-data --light
     render_preview --render-manager "$OUTPUT_DIR/ytray-console-compact-$page.png" "$page" --sample-data --light --compact
 done
-for page in settings runtimes; do
+for page in settings runtimes instances network plugins mcp; do
     render_preview --render-manager "$OUTPUT_DIR/ytray-console-dark-$page.png" "$page" --sample-data
 done
 for step in 0 1 2 3; do

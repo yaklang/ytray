@@ -37,30 +37,26 @@ struct NetworkPage: View {
     }
 
     var body: some View {
-        GeometryReader { bounds in
-            ScrollView {
-                VStack(spacing: 14) {
-                    HStack {
-                        LibraryHeading(title: "网络与代理", note: "设置新身份使用的网络。环境模板指定的网络优先，运行中的身份不受影响。")
-                        Button(checking ? "检测中…" : "全部检测") { Task { await check(proxies) } }
-                            .disabled(checking || proxies.isEmpty)
-                        Button("＋ 添加代理") { select(ProxyPreset(server: "", remark: "")) }
-                            .buttonStyle(ManagerButtonStyle(emphasis: .primary))
-                    }
-                    policy(compact: bounds.size.width < 810)
-                    if bounds.size.width >= 810 {
-                        HStack(alignment: .top, spacing: 14) {
-                            library.frame(width: 264)
-                            editor
-                        }
-                    } else {
-                        Menu(compactTitle(selected)) {
-                            Button(compactTitle(nil)) { select(nil) }
-                            ForEach(proxies) { proxy in Button(compactTitle(proxy)) { select(proxy) } }
-                        }
-                        editor
-                    }
-                }.padding(WorkspaceStyle.inset)
+        WorkspacePage(layout: .network) { _, split in
+            HStack {
+                LibraryHeading(title: "网络与代理", note: "设置新身份使用的网络。环境模板指定的网络优先，运行中的身份不受影响。")
+                Button(checking ? "检测中…" : "全部检测") { Task { await check(proxies) } }
+                    .disabled(checking || proxies.isEmpty)
+                Button("＋ 添加代理") { select(ProxyPreset(server: "", remark: "")) }
+                    .buttonStyle(ManagerButtonStyle(emphasis: .primary))
+            }
+            policy(compact: !split).fixedSize(horizontal: false, vertical: true)
+            if split {
+                HStack(alignment: .top, spacing: 14) {
+                    library.frame(width: 264)
+                    editor.workspaceScroll(true).workspaceCard().id(selected?.id)
+                }
+            } else {
+                Menu(compactTitle(selected)) {
+                    Button(compactTitle(nil)) { select(nil) }
+                    ForEach(proxies) { proxy in Button(compactTitle(proxy)) { select(proxy) } }
+                }
+                editor.workspaceCard()
             }
         }
         .onAppear { if !dirty { select(current, force: true) } }
@@ -92,17 +88,19 @@ struct NetworkPage: View {
     private var defaultNetwork: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("新身份默认网络").foregroundStyle(.secondary)
-            Picker("默认网络", selection: Binding(get: { store.settings.newIdentityNetwork }, set: { mode in
+            ManagerSegments(title: "默认网络", selection: Binding(get: { store.settings.newIdentityNetwork }, set: { mode in
                 if mode == .proxy {
                     if let proxy = current ?? proxies.first(where: { $0.id == selected?.id }) ?? proxies.first {
                         applyDefault(.proxy, proxy: proxy)
                     } else { addingDefault = true }
                 } else { applyDefault(mode) }
-            })) {
-                Text("直连").tag(IdentityNetwork.direct)
-                Text("使用代理").tag(IdentityNetwork.proxy)
-                Text("每次询问").tag(IdentityNetwork.ask)
-            }.labelsHidden().pickerStyle(.segmented)
+            }), options: [.direct, .proxy, .ask]) { mode in
+                switch mode {
+                case .direct: return "直连"
+                case .proxy: return "使用代理"
+                case .ask: return "每次询问"
+                }
+            }
             if let current {
                 ManagerPicker(title: "新身份使用的代理", selectedTitle: current.menuTitle,
                               selection: Binding(get: { current.id }, set: { id in
@@ -140,7 +138,7 @@ struct NetworkPage: View {
             }.workspaceCard()
         } else {
             HStack(spacing: 18) {
-                defaultNetwork
+                defaultNetwork.frame(maxWidth: .infinity, alignment: .leading)
                 Divider()
                 networkStatus
             }.workspaceCard()
@@ -150,12 +148,16 @@ struct NetworkPage: View {
     private var library: some View {
         VStack(alignment: .leading, spacing: 8) {
             TextField("搜索名称、主机或备注", text: $query).textFieldStyle(ManagerTextFieldStyle())
-            networkRow(nil)
-            Divider()
-            Text("代理 · \(proxies.count)").font(.caption).foregroundStyle(.secondary)
-            ForEach(proxies.filter { query.isEmpty || $0.menuTitle.localizedCaseInsensitiveContains(query) }) { proxy in
-                networkRow(proxy)
-            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    networkRow(nil)
+                    Divider()
+                    Text("代理 · \(proxies.count)").font(.caption).foregroundStyle(.secondary)
+                    ForEach(proxies.filter { query.isEmpty || $0.menuTitle.localizedCaseInsensitiveContains(query) }) { proxy in
+                        networkRow(proxy)
+                    }
+                }
+            }.scrollBounceBehavior(.basedOnSize)
         }.workspaceCard()
     }
 
@@ -220,22 +222,24 @@ struct NetworkPage: View {
             }
             Divider()
             usage
-            Divider()
-            HStack {
-                if dirty { Text("有未保存的更改").foregroundStyle(Brand.orange) }
-                Spacer()
-                if !isDefault(selected) {
-                    Button(dirty ? "保存并设为默认" : "设为默认") {
-                        if dirty { save(makeDefault: true) }
-                        else { applyDefault(selected == nil ? .direct : .proxy, proxy: selected) }
+            if selected != nil || !isDefault(selected) {
+                Divider()
+                HStack {
+                    if dirty { Text("有未保存的更改").foregroundStyle(Brand.orange) }
+                    Spacer()
+                    if !isDefault(selected) {
+                        Button(dirty ? "保存并设为默认" : "设为默认") {
+                            if dirty { save(makeDefault: true) }
+                            else { applyDefault(selected == nil ? .direct : .proxy, proxy: selected) }
+                        }
+                    }
+                    if selected != nil {
+                        Button("放弃更改") { select(isNew ? current : selected, force: true) }.disabled(!dirty)
+                        Button("保存") { save() }.buttonStyle(ManagerButtonStyle(emphasis: .primary)).disabled(!dirty)
                     }
                 }
-                if selected != nil {
-                    Button("放弃更改") { select(isNew ? current : selected, force: true) }.disabled(!dirty)
-                    Button("保存") { save() }.buttonStyle(ManagerButtonStyle(emphasis: .primary)).disabled(!dirty)
-                }
             }
-        }.textFieldStyle(ManagerTextFieldStyle()).workspaceCard()
+        }.textFieldStyle(ManagerTextFieldStyle())
     }
 
     private var connection: some View {

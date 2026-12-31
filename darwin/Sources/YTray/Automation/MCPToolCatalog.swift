@@ -59,12 +59,11 @@ struct MCPToolCatalog: View {
                         .buttonStyle(.plain).keyboardShortcut(.cancelAction).help("关闭")
                 }
                 HStack(spacing: 20) {
-                    Picker("服务", selection: $service) {
-                        ForEach(services, id: \.self) { group in
-                            let count = tools.filter { group == nil || group == $0.service }.count
-                            Text("\(group?.title ?? "全部")  \(count)").tag(group)
-                        }
-                    }.pickerStyle(.segmented).labelsHidden()
+                    ManagerSegments(title: "服务", selection: $service, options: services) { group in
+                        let count = tools.filter { group == nil || group == $0.service }.count
+                        return "\(group?.title ?? "全部")  \(count)"
+                    }
+                    Spacer(minLength: 0)
                     TextField("搜索工具名或说明", text: $query).focused($searching)
                         .textFieldStyle(ManagerTextFieldStyle()).frame(width: 230)
                 }

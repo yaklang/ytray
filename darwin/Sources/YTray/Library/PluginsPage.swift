@@ -37,40 +37,37 @@ struct PluginsPage: View {
     }
 
     var body: some View {
-        GeometryReader { bounds in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        LibraryHeading(title: "插件", note: "管理已解压的 Chrome 扩展。加载与固定将在下次启动时生效。")
-                        Button("添加或扫描目录…", action: choosePlugin).buttonStyle(ManagerButtonStyle(emphasis: .primary))
+        WorkspacePage(layout: .plugins) { _, split in
+            HStack {
+                LibraryHeading(title: "插件", note: "管理已解压的 Chrome 扩展。加载与固定将在下次启动时生效。")
+                Button("添加或扫描目录…", action: choosePlugin).buttonStyle(ManagerButtonStyle(emphasis: .primary))
+            }
+            HStack {
+                TextField("搜索插件", text: $query).textFieldStyle(ManagerTextFieldStyle()).frame(maxWidth: 190)
+                ManagerSegments(title: "筛选", selection: $filter, options: Filter.allCases) { key in
+                    "\(key.rawValue) \(store.plugins.filter { matches($0, key) }.count)"
+                }
+                Spacer(minLength: 0)
+                Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.2x2") }
+            }
+            if !store.pluginUndo.isEmpty {
+                HStack {
+                    Label("\(store.pluginUndo.count) 个插件已保存，下次启动生效", systemImage: "clock")
+                    Spacer()
+                    Button("撤销", action: store.undoPluginOptions)
+                }.padding(10).background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+            }
+            let selection = visible.first { $0.id == selectedID } ?? visible.first
+            if split {
+                HStack(alignment: .top, spacing: 14) {
+                    pluginList(selection, split: true)
+                    if let selection {
+                        details(selection).workspaceScroll(true).workspaceCard().frame(width: 292).id(selection.id)
                     }
-                    HStack {
-                        TextField("搜索插件", text: $query).textFieldStyle(ManagerTextFieldStyle()).frame(maxWidth: 190)
-                        Picker("筛选", selection: $filter) {
-                            ForEach(Filter.allCases, id: \.self) { key in
-                                Text("\(key.rawValue) \(store.plugins.filter { matches($0, key) }.count)").tag(key)
-                            }
-                        }.labelsHidden().pickerStyle(.segmented)
-                        Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.2x2") }
-                    }
-                    if !store.pluginUndo.isEmpty {
-                        HStack {
-                            Label("\(store.pluginUndo.count) 个插件已保存，下次启动生效", systemImage: "clock")
-                            Spacer()
-                            Button("撤销", action: store.undoPluginOptions)
-                        }.padding(10).background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
-                    }
-                    let selection = visible.first { $0.id == selectedID } ?? visible.first
-                    if bounds.size.width >= 840 {
-                        HStack(alignment: .top, spacing: 14) {
-                            pluginList(selection)
-                            if let selection { details(selection).frame(width: 292) }
-                        }
-                    } else {
-                        pluginList(selection)
-                        if let selection { details(selection) }
-                    }
-                }.padding(WorkspaceStyle.inset)
+                }
+            } else {
+                pluginList(selection, split: false)
+                if let selection { details(selection).workspaceCard() }
             }
         }
         .task(id: ManifestRequest(plugins: store.plugins, reload: reloadID)) {
@@ -95,7 +92,7 @@ struct PluginsPage: View {
         let reload: UUID
     }
 
-    private func pluginList(_ selection: BrowserPlugin?) -> some View {
+    private func pluginList(_ selection: BrowserPlugin?, split: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("工具栏预览").foregroundStyle(.secondary)
@@ -107,7 +104,7 @@ struct PluginsPage: View {
                             PluginArtwork(plugin: plugin).help(plugin.name)
                         }
                     }
-                }.frame(maxWidth: 155)
+                }.frame(maxWidth: 155).frame(height: ManagerMetrics.controlHeight)
                 Image(systemName: "puzzlepiece.extension")
             }
             Divider()
@@ -119,27 +116,29 @@ struct PluginsPage: View {
                     Text("固定").frame(width: 36)
                 }.font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.horizontal, 9)
             }
-            if visible.isEmpty { Text(store.plugins.isEmpty ? "尚未添加插件" : "没有匹配的插件").foregroundStyle(.secondary).padding() }
-            LazyVGrid(columns: grid ? [GridItem(.adaptive(minimum: 218))] : [GridItem(.flexible())], spacing: 6) {
-                ForEach(visible) { plugin in
-                    HStack {
-                        PluginArtwork(plugin: plugin)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(plugin.name).fontWeight(.semibold)
-                            Text(invalid(plugin) ? "清单读取失败" : "v\(plugin.version) · MV\(plugin.manifestVersion)")
-                                .foregroundStyle(matches(plugin, .issues) ? Color.orange : .secondary).font(.caption)
-                        }.lineLimit(1)
-                        Spacer()
-                        Toggle("默认加载", isOn: setting(plugin, pin: false)).labelsHidden().toggleStyle(.switch)
-                            .tint(Brand.orange).help("默认加载").disabled(!canEdit(plugin))
-                        Toggle(isOn: setting(plugin, pin: true)) {
-                            Image(systemName: plugin.pinToToolbar == true ? "pin.fill" : "pin")
-                        }.toggleStyle(.button).help("固定到工具栏").disabled(!canEdit(plugin))
-                    }.padding(9).background(Brand.orange.opacity(selection?.id == plugin.id ? 0.12 : 0),
-                                              in: RoundedRectangle(cornerRadius: 8))
-                        .contentShape(Rectangle()).onTapGesture { selectedID = plugin.id }
+            VStack(alignment: .leading) {
+                if visible.isEmpty { Text(store.plugins.isEmpty ? "尚未添加插件" : "没有匹配的插件").foregroundStyle(.secondary).padding() }
+                LazyVGrid(columns: grid ? [GridItem(.adaptive(minimum: 218))] : [GridItem(.flexible())], spacing: 6) {
+                    ForEach(visible) { plugin in
+                        HStack {
+                            PluginArtwork(plugin: plugin)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(plugin.name).fontWeight(.semibold)
+                                Text(invalid(plugin) ? "清单读取失败" : "v\(plugin.version) · MV\(plugin.manifestVersion)")
+                                    .foregroundStyle(matches(plugin, .issues) ? Color.orange : .secondary).font(.caption)
+                            }.lineLimit(1)
+                            Spacer()
+                            Toggle("默认加载", isOn: setting(plugin, pin: false)).labelsHidden().toggleStyle(.switch)
+                                .tint(Brand.orange).help("默认加载").disabled(!canEdit(plugin))
+                            Toggle(isOn: setting(plugin, pin: true)) {
+                                Image(systemName: plugin.pinToToolbar == true ? "pin.fill" : "pin")
+                            }.toggleStyle(.button).help("固定到工具栏").disabled(!canEdit(plugin))
+                        }.padding(9).background(Brand.orange.opacity(selection?.id == plugin.id ? 0.12 : 0),
+                                                  in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle()).onTapGesture { selectedID = plugin.id }
+                    }
                 }
-            }
+            }.workspaceScroll(split)
             Button(action: choosePlugin) {
                 Label("拖入已解压的扩展目录，或点击扫描根目录", systemImage: "arrow.down.to.line")
                     .frame(maxWidth: .infinity, minHeight: 62)
@@ -180,7 +179,7 @@ struct PluginsPage: View {
                     .font(.callout).foregroundStyle(.red)
             case .success(let values)?:
                 if values.isEmpty { Text("未声明权限").foregroundStyle(.secondary) }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), alignment: .leading)], alignment: .leading) {
+                PermissionTags {
                     ForEach(values, id: \.self) { name in
                         let sensitive = PluginPermissions.sensitive(name)
                         Text(name).font(.caption.monospaced()).lineLimit(2).help(name)
@@ -207,7 +206,7 @@ struct PluginsPage: View {
                     }.help("仅移除记录，保留本地目录")
                 }
             }.disabled(plugin.id == store.managedExtension?.id)
-        }.toggleStyle(.switch).tint(Brand.orange).workspaceCard()
+        }.toggleStyle(.switch).tint(Brand.orange)
     }
 
     private var sortedPlugins: [BrowserPlugin] {
@@ -228,6 +227,38 @@ struct PluginsPage: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK { store.addPlugins(directories: panel.urls) }
+    }
+}
+
+/// Keep a permission together whenever it fits on a fresh line.
+private struct PermissionTags: Layout {
+    private let spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? subviews.reduce(CGFloat.zero) { $0 + $1.sizeThatFits(.unspecified).width + spacing }
+        return CGSize(width: width, height: arrange(subviews, width: width))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        _ = arrange(subviews, width: bounds.width, origin: bounds.origin)
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat, origin: CGPoint? = nil) -> CGFloat {
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+        for tag in subviews {
+            let size = tag.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if x > 0 && x + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            if let origin {
+                tag.place(at: CGPoint(x: origin.x + x, y: origin.y + y), anchor: .topLeading, proposal: ProposedViewSize(size))
+            }
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return y + rowHeight
     }
 }
 

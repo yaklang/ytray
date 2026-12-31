@@ -30,59 +30,58 @@ struct MCPPage: View {
     }
 
     var body: some View {
-        GeometryReader { bounds in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        LibraryHeading(title: "MCP 接入", note: "让本机 AI 客户端管理身份、操作网页或控制电脑。")
-                        Text("\(services.count) / 3 项服务运行中").foregroundStyle(.secondary)
-                        Button("工具清单") { openCatalog(nil) }
-                        Button(copied == "all" ? "已复制" : "复制 MCP 配置") {
-                            copyConfig(services, key: "all")
-                        }.disabled(services.isEmpty).buttonStyle(ManagerButtonStyle(emphasis: .primary))
-                    }
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: bounds.size.width >= 805 ? 3 : 1), spacing: 12) {
-                        card(.identity, "person.2", MCPServer.endpoint, MCPServer.tools.count, store.isMCPAvailable) {
-                            Toggle("身份管理", isOn: Binding(get: { store.isMCPAvailable }, set: { enabled in
-                                if enabled { _ = store.startMCPService() } else { store.stopMCPService() }
-                            })).labelsHidden()
-                        }
-                        card(.browser, "globe", mcp.endpoint, mcp.toolDefinitions.count, browserOn) {
-                            Toggle("浏览器控制", isOn: Binding(get: { mcp.isEnabled }, set: { mcp.setEnabled($0) })).labelsHidden()
-                        }
-                        card(.computer, "desktopcomputer", "http://127.0.0.1:\(mcp.configuredPort)/system/mcp",
-                             computer.mcpToolDefinitions.count, computerOn) {
-                            ComputerControlSwitch(controller: computer)
-                        }
-                    }
-                    HStack {
-                        Toggle("随 YTray 启动身份管理服务", isOn: Binding(
-                            get: { store.settings.mcpAutoStart }, set: { store.setMCPAutoStart($0) }
-                        ))
-                        Spacer()
-                        Text(store.mcpStatusMessage).lineLimit(1)
-                        Text(mcp.statusText).lineLimit(1)
-                        Button("电脑控制设置") { navigation.open(.system) }
-                    }.font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Text("浏览器与电脑控制端口")
-                        Text(YTrayMCPController.host).font(.callout.monospaced())
-                        TextField("端口", text: $mcp.draftPort)
-                            .frame(width: 76).onSubmit { mcp.applyPort() }
-                        Button("应用端口") { mcp.applyPort() }
-                        if let message = mcp.validationMessage {
-                            Text(message).foregroundStyle(.red)
-                        } else {
-                            Text("修改后请重新复制连接配置").foregroundStyle(.secondary)
-                        }
-                    }.font(.callout)
-                    if bounds.size.width >= 870 {
-                        HStack(alignment: .top, spacing: 14) { connection; controls.frame(width: bounds.size.width * 0.36) }
-                    } else {
-                        connection
-                        controls
-                    }
-                }.padding(WorkspaceStyle.inset)
+        WorkspacePage(layout: .mcp) { size, split in
+            HStack {
+                LibraryHeading(title: "MCP 接入", note: "让本机 AI 客户端管理身份、操作网页或控制电脑。")
+                Text("\(services.count) / 3 项服务运行中").foregroundStyle(.secondary)
+                Button("工具清单") { openCatalog(nil) }
+                Button(copied == "all" ? "已复制" : "复制 MCP 配置") {
+                    copyConfig(services, key: "all")
+                }.disabled(services.isEmpty).buttonStyle(ManagerButtonStyle(emphasis: .primary))
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: size.width >= 805 ? 3 : 1), spacing: 12) {
+                card(.identity, "person.2", MCPServer.endpoint, MCPServer.tools.count, store.isMCPAvailable) {
+                    Toggle("身份管理", isOn: Binding(get: { store.isMCPAvailable }, set: { enabled in
+                        if enabled { _ = store.startMCPService() } else { store.stopMCPService() }
+                    })).labelsHidden()
+                }
+                card(.browser, "globe", mcp.endpoint, mcp.toolDefinitions.count, browserOn) {
+                    Toggle("浏览器控制", isOn: Binding(get: { mcp.isEnabled }, set: { mcp.setEnabled($0) })).labelsHidden()
+                }
+                card(.computer, "desktopcomputer", "http://127.0.0.1:\(mcp.configuredPort)/system/mcp",
+                     computer.mcpToolDefinitions.count, computerOn) {
+                    ComputerControlSwitch(controller: computer)
+                }
+            }
+            HStack {
+                Toggle("随 YTray 启动身份管理服务", isOn: Binding(
+                    get: { store.settings.mcpAutoStart }, set: { store.setMCPAutoStart($0) }
+                ))
+                Spacer()
+                Text(store.mcpStatusMessage).lineLimit(1)
+                Text(mcp.statusText).lineLimit(1)
+                Button("电脑控制设置") { navigation.open(.system) }
+            }.font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text("浏览器与电脑控制端口")
+                Text(YTrayMCPController.host).font(.callout.monospaced())
+                TextField("端口", text: $mcp.draftPort)
+                    .textFieldStyle(ManagerTextFieldStyle()).frame(width: 76).onSubmit { mcp.applyPort() }
+                Button("应用端口") { mcp.applyPort() }
+                if let message = mcp.validationMessage {
+                    Text(message).foregroundStyle(.red)
+                } else {
+                    Text("修改后请重新复制连接配置").foregroundStyle(.secondary)
+                }
+            }.font(.callout)
+            if split {
+                HStack(alignment: .top, spacing: 14) {
+                    connection(expanded: true)
+                    controls(expanded: true).frame(width: min(size.width * 0.36, 380))
+                }
+            } else {
+                connection(expanded: false)
+                controls(expanded: false)
             }
         }
         .sheet(isPresented: $catalogPresented) {
@@ -134,46 +133,49 @@ struct MCPPage: View {
         catch { NSAlert(error: error).runModal() }
     }
 
-    private var connection: some View {
+    private func connection(expanded: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("接入客户端").font(.headline)
-            Picker("客户端", selection: $client) {
-                ForEach(MCPClientConfig.Client.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented)
+            ManagerSegments(title: "客户端", selection: $client, options: MCPClientConfig.Client.allCases) { $0.rawValue }
             Text(guide).font(.callout).foregroundStyle(.secondary)
             ScrollView([.horizontal, .vertical]) {
                 Text(configurationPreview)
                     .font(.caption.monospaced()).foregroundStyle(.primary).padding(12)
-            }.frame(height: 150).background(WorkspaceStyle.insetSurface, in: RoundedRectangle(cornerRadius: 8))
+            }
+            .defaultScrollAnchor(.topLeading)
+            .frame(height: expanded ? nil : 180)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
             Text("预览已隐藏凭据。复制的配置包含完整授权信息，请仅导入可信客户端。").font(.caption).foregroundStyle(.secondary)
         }.workspaceCard()
     }
 
-    private var controls: some View {
+    private func controls(expanded: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("活跃会话").font(.headline)
-            TimelineView(.periodic(from: .now, by: 5)) { context in
-                let sessions = activeSessions(at: context.date)
-                if sessions.isEmpty {
-                    Text("最近一分钟没有身份操作").foregroundStyle(.secondary).frame(minHeight: 38)
-                }
-                ForEach(sessions) { event in
-                    if let instance = store.runningInstances.first(where: { $0.id == event.instanceID }) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Brand.orange)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(event.clientName).fontWeight(.semibold)
-                                Text("\(instance.name) · 第 \(event.step) 步 · \(event.action)").font(.caption).foregroundStyle(.secondary)
-                            }.lineLimit(1)
-                            Spacer()
-                            Button("轨迹") {
-                                navigation.open(.activity)
-                                navigation.activityIdentity = instance
-                            }
-                        }.padding(10).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 10) {
+                TimelineView(.periodic(from: .now, by: 5)) { context in
+                    let sessions = activeSessions(at: context.date)
+                    if sessions.isEmpty {
+                        Text("最近一分钟没有身份操作").foregroundStyle(.secondary).frame(minHeight: 38)
+                    }
+                    ForEach(sessions) { event in
+                        if let instance = store.runningInstances.first(where: { $0.id == event.instanceID }) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Brand.orange)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(event.clientName).fontWeight(.semibold)
+                                    Text("\(instance.name) · 第 \(event.step) 步 · \(event.action)").font(.caption).foregroundStyle(.secondary)
+                                }.lineLimit(1)
+                                Spacer()
+                                Button("轨迹") {
+                                    navigation.open(.activity)
+                                    navigation.activityIdentity = instance
+                                }
+                            }.padding(10).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+                        }
                     }
                 }
-            }
+            }.workspaceScroll(expanded)
             Button("查看全部活动") { navigation.open(.activity) }
         }.workspaceCard()
     }

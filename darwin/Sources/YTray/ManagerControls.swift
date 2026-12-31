@@ -100,6 +100,51 @@ struct ManagerPicker<Selection: Hashable, Content: View>: View {
     }
 }
 
+/// The labels determine the width of the group. Keep the same choices in a
+/// native menu when the group no longer fits beside its neighbouring controls.
+struct ManagerSegments<Selection: Hashable>: View {
+    let title: String
+    @Binding var selection: Selection
+    let options: [Selection]
+    let label: (Selection) -> String
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 2) {
+                ForEach(options, id: \.self) { option in
+                    let selected = selection == option
+                    Button { selection = option } label: {
+                        Text(label(option))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(selected ? Color.managerAccent(scheme) : .secondary)
+                            .padding(.horizontal, 10)
+                            .frame(height: ManagerMetrics.controlHeight - 6)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(scheme == .dark ? Color.white.opacity(0.12) : .white)
+                                        .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
+            .fixedSize()
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(title)
+            ManagerPicker(title: title, selectedTitle: label(selection), selection: $selection) {
+                ForEach(options, id: \.self) { Text(label($0)).tag($0) }
+            }
+        }
+    }
+}
+
 struct ManagerTextFieldStyle: TextFieldStyle {
     func _body(configuration: TextField<Self._Label>) -> some View {
         configuration

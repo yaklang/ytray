@@ -3,6 +3,37 @@ import SwiftUI
 @testable import YTray
 
 final class WorkspaceTests: XCTestCase {
+    func testWorkspacePanesUseAvailableSpaceAfterNavigationAndHeader() {
+        let preferred = CGSize(width: 1060, height: 752)
+        let compact = CGSize(width: 660, height: 548)
+        for layout in [WorkspaceLayout.network, .plugins, .mcp] {
+            XCTAssertTrue(layout.usesColumns(in: preferred))
+            XCTAssertFalse(layout.usesColumns(in: compact))
+            XCTAssertFalse(layout.usesColumns(in: CGSize(width: compact.width, height: preferred.height)))
+        }
+        let short = CGSize(width: preferred.width, height: compact.height)
+        XCTAssertTrue(WorkspaceLayout.plugins.usesColumns(in: short))
+        XCTAssertTrue(WorkspaceLayout.network.usesColumns(in: short))
+        XCTAssertFalse(WorkspaceLayout.mcp.usesColumns(in: short))
+    }
+
+    @MainActor
+    func testManagerSegmentsKeepIntrinsicWidthAndFitNarrowToolbars() {
+        let segments = ManagerSegments(title: "Mode", selection: .constant(0), options: [0, 1, 2]) {
+            ["Direct", "Use proxy", "Ask each time"][$0]
+        }
+        let host = NSHostingController(rootView: segments)
+        let normal = host.sizeThatFits(in: CGSize(width: 500, height: 60))
+        let wide = host.sizeThatFits(in: CGSize(width: 900, height: 60))
+        let narrow = host.sizeThatFits(in: CGSize(width: 140, height: 60))
+        XCTAssertEqual(normal.width, wide.width, accuracy: 1)
+        XCTAssertGreaterThan(normal.width, 140)
+        XCTAssertLessThanOrEqual(narrow.width, 140)
+        for size in [wide, normal, narrow] {
+            XCTAssertEqual(size.height, ManagerMetrics.controlHeight, accuracy: 1)
+        }
+    }
+
     @MainActor
     func testEnvironmentResolutionRejectsConflictsAndDoesNotExposeFlags() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
