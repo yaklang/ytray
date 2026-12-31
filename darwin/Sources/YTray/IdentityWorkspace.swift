@@ -199,6 +199,51 @@ private struct IdentityRow: View {
     }
 }
 
+/// Size the two overview cards from the scroll viewport. The screenshot's
+/// pixel size and the ideal width of the profile path must not decide wrapping.
+struct IdentityOverviewLayout: Layout {
+    private let spacing: CGFloat = 12
+
+    func frames(width: CGFloat, measure: (Int, CGFloat) -> CGFloat) -> [CGRect] {
+        // Windows reserves 1.15* for the preview and 1* including the gutter
+        // for details. Keep enough room for the field label, address and copy button.
+        let previewWidth = (width * 1.15 / 2.15).rounded(.down)
+        let infoWidth = width - previewWidth - spacing
+        if infoWidth >= 264 {
+            let height = max(measure(0, previewWidth), measure(1, infoWidth))
+            return [
+                CGRect(x: 0, y: 0, width: previewWidth, height: height),
+                CGRect(x: previewWidth + spacing, y: 0, width: infoWidth, height: height),
+            ]
+        }
+        let height = measure(0, width)
+        return [
+            CGRect(x: 0, y: 0, width: width, height: height),
+            CGRect(x: 0, y: height + spacing, width: width, height: measure(1, width)),
+        ]
+    }
+
+    private func frames(width: CGFloat, subviews: Subviews) -> [CGRect] {
+        frames(width: width) { index, columnWidth in
+            subviews[index].sizeThatFits(ProposedViewSize(width: columnWidth, height: nil)).height
+        }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 600
+        let cards = frames(width: width, subviews: subviews)
+        return CGSize(width: width, height: cards[1].maxY)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let cards = frames(width: bounds.width, subviews: subviews)
+        for (card, frame) in zip(subviews, cards) {
+            card.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+}
+
 @MainActor
 private struct IdentityDetail: View {
     @ObservedObject var store: InstanceStore
@@ -378,15 +423,9 @@ private struct IdentityDetail: View {
     }
 
     @ViewBuilder private var overview: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 12) {
-                preview.frame(minWidth: 400, maxWidth: .infinity)
-                information.frame(minWidth: 310, maxWidth: .infinity)
-            }
-            // Measure the two columns by their usable widths, independent of
-            // the untruncated profile path and the screenshot's pixel size.
-            .frame(idealWidth: 722, maxWidth: .infinity)
-            VStack(spacing: 12) { preview; information }
+        IdentityOverviewLayout {
+            preview
+            information
         }
         networkPath
     }
@@ -512,7 +551,7 @@ private struct IdentityDetail: View {
             }
             Text(instance.pageSummary).lineLimit(1).fontWeight(.semibold)
             Text(instance.pageAddress).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
-        }.workspaceCard()
+        }.frame(maxHeight: .infinity, alignment: .top).workspaceCard()
     }
 
     private func field<Value: View>(_ name: String, @ViewBuilder value: () -> Value) -> some View {
@@ -587,7 +626,7 @@ private struct IdentityDetail: View {
                     Text(event.action).lineLimit(1)
                 }.font(.callout)
             }
-        }.frame(minHeight: 62, alignment: .top).workspaceCard()
+        }.frame(minHeight: 62, maxHeight: .infinity, alignment: .top).workspaceCard()
     }
 
     private func readPages() async {

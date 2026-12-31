@@ -3,6 +3,30 @@ import SwiftUI
 @testable import YTray
 
 final class WorkspaceTests: XCTestCase {
+    func testIdentityOverviewKeepsPreviewBesideDetailsAtDefaultWindowSize() {
+        // Both scrollbar styles, plus the full-width inspector opened from the compact list.
+        let layout = IdentityOverviewLayout()
+        for width: CGFloat in [682, 667, 609] {
+            let frames = layout.frames(width: width) { index, _ in index == 0 ? 286 : 304 }
+            let preview = frames[0], info = frames[1]
+            XCTAssertEqual(preview.minY, info.minY)
+            XCTAssertEqual(preview.maxY, info.maxY)
+            XCTAssertEqual(preview.height, 304)
+            XCTAssertEqual(preview.maxX + 12, info.minX)
+            XCTAssertEqual(info.maxX, width)
+            XCTAssertEqual(preview.width / (info.width + 12), 1.15, accuracy: 0.01)
+        }
+    }
+
+    func testIdentityOverviewStacksOnlyWhenTheInspectorIsTooNarrow() {
+        let frames = IdentityOverviewLayout().frames(width: 460) { index, width in
+            XCTAssertEqual(width, 460)
+            return index == 0 ? 310 : 304
+        }
+        XCTAssertEqual(frames[0], CGRect(x: 0, y: 0, width: 460, height: 310))
+        XCTAssertEqual(frames[1], CGRect(x: 0, y: 322, width: 460, height: 304))
+    }
+
     func testWorkspacePanesUseAvailableSpaceAfterNavigationAndHeader() {
         let preferred = CGSize(width: 1060, height: 752)
         let compact = CGSize(width: 660, height: 548)

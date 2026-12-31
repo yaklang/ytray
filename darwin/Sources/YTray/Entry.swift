@@ -435,6 +435,9 @@ enum YTrayMain {
         let store = renderStore(in: scratch)
         let navigation = ManagerNavigation()
         if destination != .settings { navigation.open(destination) }
+        if destination == .instances, CommandLine.arguments.contains("--show-detail"), let first = store.instances.first {
+            navigation.reveal(first.id)
+        }
         let launchAtLogin = LaunchAtLoginManager(
             backend: PreviewLaunchAtLoginBackend(),
             packagedApplication: true
