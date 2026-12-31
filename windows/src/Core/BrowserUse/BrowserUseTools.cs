@@ -75,7 +75,7 @@ namespace YTray.Core.BrowserUse
         };
         private static readonly JObject Click = new JObject(Node)
         {
-            ["draft_only"] = new JObject { ["type"] = "boolean", ["description"] = "Reject publishing, deletion and submission controls when preparing a draft." },
+            ["draft_only"] = new JObject { ["type"] = "boolean", ["description"] = "Draft editing only. Block publishing, deletion and resets. Native submit buttons must explicitly say Save draft. Stop if the action is unclear." },
             ["expect"] = new JObject
             {
                 ["type"] = "object", ["additionalProperties"] = false, ["properties"] = ExpectedOutcome.DeepClone(),

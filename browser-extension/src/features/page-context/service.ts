@@ -317,14 +317,6 @@ async function collectDocumentContext(input: {
     if (row) {
       const title = headingText(row.querySelector('h1,h2,h3,h4,h5,h6,[role="heading"],.title,[class$="-title"]'))
       if (title) return title
-      const header = headingText(row.querySelector('[role="rowheader"],th[scope="row"]'));
-      if (header) return header;
-      // Skip selection columns and the target's own cell in recycled grids.
-      const cells = row.querySelectorAll('th,[role="heading"],td,[role="cell"],[role="gridcell"]');
-      for (let i = 0; i < Math.min(8, cells.length); i++) {
-        const text = headingText(cells[i]);
-        if (text) return text;
-      }
     }
     if ((row || el.parentElement && Element.prototype.matches.call(el.parentElement, 'section,article'))
       && sibling?.matches('span,strong,h1,h2,h3,h4,h5,h6')) {
@@ -345,13 +337,27 @@ async function collectDocumentContext(input: {
   const targetContext = (element: Element, row: Element | null) => {
     const group = element.closest('fieldset,[role="group"],[role="radiogroup"],[role="listbox"],[role="tree"]');
     const label = row && (labelledByText(row) || trim(row.getAttribute('aria-label')));
-    const heading = rowHeading(element, row);
-    if (label && heading && label !== heading) return trim(label, 120) + ' · ' + trim(heading, 120);
-    return label || heading
-      || (group && (labelledByText(group) || trim(group.getAttribute('aria-label')
-        || group.querySelector(':scope > legend')?.textContent))) || '';
+    // Keep cell boundaries and the full comparison separate from the short
+    // context shown to the caller. A virtual grid can reuse the entire row.
+    const parts = [label || '', rowHeading(element, row)];
+    if (row) {
+      const cells = row.querySelectorAll('th,td,[role="rowheader"],[role="cell"],[role="gridcell"]');
+      const list = !cells.length && row.matches('li,[role="listitem"],[role="row"],[data-row-key],[data-row-id]');
+      for (const cell of list ? row.children : cells) {
+        if (!(cell instanceof HTMLElement) || cell.contains(element) || cell.closest(rowSelector) !== row
+          || cell.isContentEditable || cell.closest('[aria-hidden="true"]') || !isVisible(cell)
+          || cell.matches('button,input,textarea,select,[role="button"],[role="textbox"]')
+          || cell.querySelector('input,textarea,select,[contenteditable],[role="textbox"]')) continue;
+        parts.push(cell.innerText.replace(/\s+/g, ' ').trim());
+      }
+    }
+    if (!parts.some(Boolean) && group) {
+      parts.push(labelledByText(group) || trim(group.getAttribute('aria-label')
+        || group.querySelector(':scope > legend')?.textContent));
+    }
+    return parts;
   };
-  const identity = (el: Element, name: string, row: Element | null, context: string) => {
+  const identity = (el: Element, name: string, row: Element | null, context: string[]) => {
     const editableText = el instanceof HTMLElement && el.isContentEditable
       && !el.hasAttribute('aria-label') && !el.hasAttribute('aria-labelledby');
     const link = el.closest('a[href]');
@@ -592,7 +598,8 @@ async function collectDocumentContext(input: {
       }
       const context = targetContext(element, row);
       const original = identity(element, name, row, context);
-      if (context) summary.context = trim(context, 100);
+      const hint = [...new Set(context.filter(Boolean))].join(' · ');
+      if (hint) summary.context = trim(hint, 100);
       const expanded = element.getAttribute('aria-expanded');
       const selected = element.getAttribute('aria-selected');
       const checked = element.getAttribute('aria-checked');
@@ -1834,6 +1841,23 @@ async function operateRegisteredNode(input: {
     const focusEditor = shared && input.draftOnly && element instanceof HTMLElement && element.isContentEditable
       && element.matches('[contenteditable]:is(div,p,body):is(:not([role]),[role="textbox"])')
       && !element.closest('button,a,[role="button"],[role="link"]')
+    // Native buttons may submit by default, including through form="...".
+    // Recheck after pointer handlers, which can change the visible action
+    // without changing its accessible name.
+    const blockedDraftSubmit = () => {
+      if (!shared || !input.draftOnly) return false;
+      const control = element.closest('button,input') ?? element.closest('label')?.control;
+      if (!(control instanceof HTMLButtonElement || control instanceof HTMLInputElement)) return false;
+      if (control.type === 'reset') return true;
+      if (control.type !== 'submit' && control.type !== 'image') return false;
+      if (control instanceof HTMLButtonElement && !control.form && !control.hasAttribute('type')
+        && !control.hasAttribute('form')) return false;
+      const names = [node.accessibleName, control.getAttribute('aria-label'), control.title,
+        control instanceof HTMLButtonElement ? control.textContent : control.type === 'image' ? control.alt : control.value]
+        .map(name => (name || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+      return !names.length || names.some(name =>
+        !/^(?:save (?:as (?:a )?draft|draft|to drafts)|(?:保存|暂存|暫存|存)(?:为|為|入|至|到)?草稿(?:箱)?)$/i.test(name));
+    };
     if (shared && input.draftOnly) {
       const candidate = element.closest('button,a,[role="button"],[role="link"],input[type="submit"]') ?? element;
       const labels = [focusEditor ? '' : node.accessibleName, focusEditor ? '' : candidate.textContent, candidate.getAttribute('title'),
@@ -1864,7 +1888,10 @@ async function operateRegisteredNode(input: {
           && (registry.editorText(editor).trim() || registry.hasEditorMedia(editor)))) {
         return { ok: false as const, code: 'draft_only', message: '源码编辑器有内容，已保留当前页。请在同一实例另开已核实的入口。' }
       }
-      if (labels.some((label) => /发布|发表|提交审核|删除|清空|丢弃|覆盖草稿|publish|submitforreview|discard|delete/i.test((label || '').replace(/\s/g, '')))) {
+      if (blockedDraftSubmit()) {
+        return { ok: false as const, code: 'draft_only', message: '仅保存草稿，未点击用途不明确的表单提交或重置控件。' };
+      }
+      if (labels.some((label) => /发布|发表|提交|删除|清空|丢弃|覆盖草稿|publish|submit|discard|delete/i.test((label || '').replace(/\s/g, '')))) {
         return { ok: false as const, code: 'draft_only', message: '仅保存草稿，已阻止发布或破坏性操作' };
       }
     }
@@ -1884,7 +1911,7 @@ async function operateRegisteredNode(input: {
     if (shared) {
       // Feedback is optional. A tab switch must not cancel an authorized click.
       if (feedbackVisible && input.observing) await new Promise<void>((resolve) => setTimeout(resolve, 180));
-      if (!currentTarget()) return { ok: false as const, code: 'stale_node', message: '目标已变化，请重新观察后操作' };
+      if (!currentTarget() || blockedDraftSubmit()) return { ok: false as const, code: 'stale_node', message: '目标已变化，请重新观察后操作' };
       if (!isClickable()) return { ok: false as const, code: 'node_not_actionable', message: '页面元素当前不可点击' };
       const bounds = element.getBoundingClientRect();
       const left = Math.max(0, bounds.left);
@@ -1978,7 +2005,7 @@ async function operateRegisteredNode(input: {
       };
       // A synchronous handler can recycle this very node. Once down has fired,
       // never enter the pre-dispatch retry path or activate the new target.
-      const canContinue = () => currentTarget() && isClickable() && targetReceivesClick();
+      const canContinue = () => currentTarget() && !blockedDraftSubmit() && isClickable() && targetReceivesClick();
       const interrupted = { ok: false as const, code: 'action_unconfirmed', message: '按下后目标已变化，请核对结果，不要重复点击' };
       dispatchedAt = Date.now();
       const mouseEvents = element.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));

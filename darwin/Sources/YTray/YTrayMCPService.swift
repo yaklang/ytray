@@ -365,7 +365,7 @@ final class YTrayMCPRouter {
             tool(name: "browser_probe_toolbar", description: "Hover over unnamed editor toolbar buttons to find a visible tooltip such as 图片. No clicks. Use only when a normal query cannot find a named tool.",
                  schema: objectSchema(properties: ["page_id": string, "query": string], required: ["page_id", "query"]), readOnly: false),
             tool(name: "browser_click", description: "Click once. For an editor switch or draft, check the site and any draft ID. If switch_target is present, pass it unchanged to browser_open once. Opening just the URL duplicates the tab. Check the new page for editor_mode or saved content. For other links check observation.page_id. Never replay an uncertain click.",
-                 schema: actionSchema(properties: node.merging(["draft_only": ["type": "boolean"]]) { current, _ in current }, required: nodeFields), readOnly: false),
+                 schema: actionSchema(properties: node.merging(["draft_only": ["type": "boolean", "description": "Draft editing only. Block publishing, deletion and resets. Native submit buttons must explicitly say Save draft. Stop if the action is unclear."]]) { current, _ in current }, required: nodeFields), readOnly: false),
             tool(name: "browser_fill", description: "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and select by unique label. For multiple=true replace all choices with one label per line. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.",
                  schema: actionSchema(properties: [
                     "page_id": string, "capture_id": string,
