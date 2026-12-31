@@ -120,9 +120,13 @@ namespace YTray.Tests
         }
 
         [TestMethod]
-        public async Task CurrentReleaseKeepsItsNotesForTheVersionPopover()
+        public async Task StableReleaseKeepsItsNotesForTheVersionPopover()
         {
-            var version = YTrayBuildInfo.Version;
+            // The catalog publishes only stable versions. A preview can upgrade
+            // to the final release with the same major, minor and patch numbers.
+            var currentVersion = YTrayBuildInfo.Version;
+            var version = currentVersion.Split('-')[0];
+            var upgradeFromPreview = version != currentVersion;
             var architecture = Environment.Is64BitProcess ? "amd64" : "386";
             var filename = $"YTray-{version}-windows-{architecture}-setup.exe";
             var notesUrl = $"https://github.com/yaklang/ytray/releases/tag/v{version}";
@@ -139,8 +143,9 @@ namespace YTray.Tests
             {
                 await service.CheckAsync();
 
-                Assert.AreEqual(AppUpdatePhase.UpToDate, service.Phase);
-                Assert.IsFalse(service.IsUpdateAvailable);
+                Assert.AreEqual(upgradeFromPreview ? AppUpdatePhase.Available : AppUpdatePhase.UpToDate, service.Phase);
+                Assert.AreEqual(upgradeFromPreview, service.IsUpdateAvailable);
+                Assert.AreEqual(version, service.AvailableVersion);
                 Assert.AreEqual("本版本说明", service.ReleaseNotesText);
                 Assert.AreEqual(notesUrl, service.ReleaseNotesUrl);
             }
@@ -294,6 +299,7 @@ namespace YTray.Tests
                 valid.Replace("aliyun-oss.yaklang.com", "example.com"),
                 valid.Replace("\"ytray\"", "\"yconnect\""),
                 valid.Replace("99.0.0", "099.0.0"),
+                valid.Replace("99.0.0", "99.0.0-pre.1"),
                 valid.Replace("[" + asset + "]", "[" + asset + "," + asset + "]"),
                 valid.Replace("123}", "-1}"),
                 new string(' ', AppUpdateService.MaximumManifestBytes + 1),
