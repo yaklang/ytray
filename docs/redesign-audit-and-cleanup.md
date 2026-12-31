@@ -55,6 +55,7 @@
   - **修复要求**：强制维护 `PinToToolbar => Enabled` 不变量；`Error` 非空时禁用切换与固定开关；将 `manifest.json` 读取移出 UI 线程（先做最小异步缓存，P2-03 再统一收口到 Core）。
   - **验收**：切换“固定”自动联动“默认加载”；关闭“默认加载”自动取消“固定”；错误插件不可操作；大目录或慢盘下切换插件页不阻塞 UI。
   - **实施记录**：`windows/src/Models/Models.cs`、`windows/src/Views/Pages/PluginsPage.xaml(.cs)` 实现固定与启用联动、异常行禁用和后台缓存，`windows/tests/WorkspaceVerification.cs` 验证详情开关与预览，Windows 编译通过，图标超时用例单测及全量重跑通过（253 通过、21 跳过）。
+  - **#70 回归验证**：`windows/src/Core/InstanceStore.Plugins.cs` 保留原插件对象，`windows/src/Views/Pages/PluginsPage.xaml(.cs)` 复用行控件并增量同步列表与工具栏预览，`windows/tests/PluginListTests.cs` 新增 7 个用例覆盖列表、网格、筛选、撤销和重新导入，Windows Release x64、x86 各通过 327 项、跳过 21 项、失败 0 项。
 
 - [x] **P0-03｜Windows `ProxyConnectivityChecker` Keep-Alive 挂死、chunked 解析缺陷 & `Equals`/`GetHashCode` 失配**
   - **位置**：`windows/src/Core/ProxyConnectivityChecker.cs:17-59, 80-81, 154, 175-186, 206-258`

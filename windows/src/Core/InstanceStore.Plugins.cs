@@ -64,8 +64,9 @@ namespace YTray.Core
         public void UpdatePlugin(BrowserPlugin plugin)
         {
             if (plugin == null) return;
-            var idx = Plugins.ToList().FindIndex(p => p.Id == plugin.Id);
-            if (idx >= 0) Plugins[idx] = plugin;
+            // BrowserPlugin compares by ID and notifies bound switches in place.
+            var index = Plugins.IndexOf(plugin);
+            if (index >= 0 && !ReferenceEquals(Plugins[index], plugin)) Plugins[index] = plugin;
             SynchronizeDefaultPluginIDs();
             Save(nameof(Plugins));
         }
