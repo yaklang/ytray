@@ -21,7 +21,7 @@ namespace YTray.Core
         private static readonly Dictionary<string, ImageSource> Cache =
             new Dictionary<string, ImageSource>(StringComparer.OrdinalIgnoreCase);
 
-        public static string ResolveIconPath(string pluginDirectory)
+        public static string ResolveIconPath(string pluginDirectory, JObject? parsed = null)
         {
             if (string.IsNullOrWhiteSpace(pluginDirectory) || !Directory.Exists(pluginDirectory))
                 return "";
@@ -33,7 +33,7 @@ namespace YTray.Core
                 var manifestPath = Path.Combine(root, "manifest.json");
                 if (!File.Exists(manifestPath)) return "";
 
-                var manifest = JObject.Parse(File.ReadAllText(manifestPath));
+                var manifest = parsed ?? JObject.Parse(File.ReadAllText(manifestPath));
                 foreach (var relativePath in IconCandidates(manifest))
                 {
                     var normalized = (relativePath ?? "").Trim()
@@ -57,6 +57,9 @@ namespace YTray.Core
 
         public static ImageSource? FromPlugin(BrowserPlugin? plugin) =>
             plugin == null ? null : FromPath(plugin.IconPath, plugin.Path);
+
+        internal static ImageSource? FromResolvedPath(string path, string directory) =>
+            string.IsNullOrEmpty(path) ? null : FromPath(path, directory);
 
         public static ImageSource? FromDirectory(string pluginDirectory) =>
             FromPath("", pluginDirectory);

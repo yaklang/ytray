@@ -108,6 +108,36 @@ namespace YTray.Tests
         }
 
         [TestMethod]
+        public void SleepingIdentitiesSurviveLegacyDuplicateBadgesAndReserveTheirLetters()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "ytray-badges-" + Guid.NewGuid());
+            try
+            {
+                var first = new BrowserInstance { DockBadge = "A", ProfilePath = "older", Status = InstanceStatus.Stopped };
+                var second = new BrowserInstance { DockBadge = "A", ProfilePath = "newer", Status = InstanceStatus.Stopped };
+                using (var store = new InstanceStore(directory, false, false))
+                {
+                    store.Instances.Add(first);
+                    store.Instances.Add(second);
+                    store.SaveSettings();
+                }
+
+                using var restored = new InstanceStore(directory, false, false);
+                Assert.AreEqual("older", restored.Instances.Single(i => i.Id == first.Id).ProfilePath);
+                Assert.AreEqual("newer", restored.Instances.Single(i => i.Id == second.Id).ProfilePath);
+                Assert.AreEqual("B", restored.NextAvailableDockBadge());
+                restored.RemoveHistory(restored.Instances.Single(i => i.Id == first.Id));
+                Assert.AreEqual("B", restored.NextAvailableDockBadge());
+                restored.RemoveAllHistory();
+                Assert.AreEqual("A", restored.NextAvailableDockBadge());
+                for (var index = 1; index <= 702; index++)
+                    restored.Instances.Add(new BrowserInstance { DockBadge = DockBadgeLabel.DefaultLabel(index) });
+                Assert.IsNull(restored.NextAvailableDockBadge());
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        [TestMethod]
         public void StoppedAndMissingRuntimeProfilesKeepTheirIdentity()
         {
             var instance = new BrowserInstance { DockBadge = "B", Status = InstanceStatus.Stopped };

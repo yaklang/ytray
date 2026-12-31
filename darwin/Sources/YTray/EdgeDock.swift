@@ -5,8 +5,8 @@ import QuartzCore
 enum EdgeDockPreferences {
     static let defaultYPercent = 58
 
-    private static let enabledKey = "ytray.edge-dock.enabled"
-    private static let leftKey = "ytray.edge-dock.left"
+    static let enabledKey = "ytray.edge-dock.enabled"
+    static let leftKey = "ytray.edge-dock.left"
     private static let yPercentKey = "ytray.edge-dock.y-percent"
     private static let migrationKey = "ytray.edge-dock.preferences-migrated"
 

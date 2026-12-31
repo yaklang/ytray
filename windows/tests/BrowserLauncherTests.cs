@@ -78,11 +78,12 @@ namespace YTray.Tests
             StringAssert.Contains(BrowserLauncher.ManagedBrowserBootstrapURL("extension", Guid.NewGuid(), "A", "chrome://newtab/", true), "startupProxy=direct");
             var instance = new BrowserInstance { Mode = LaunchMode.Quick, SettingsSnapshot = new LaunchSettings { ProxyServer = "http://127.0.0.1:8083" } };
             var view = new BrowserInstancePresentation(instance);
-            Assert.AreEqual("启动代理", view.NetworkMode);
+            Assert.IsTrue(view.UsesProxy);
             instance.SettingsSnapshot.ProxyServer = "";
-            Assert.AreEqual("启动配置：直连", view.NetworkMode);
+            Assert.IsFalse(view.UsesProxy);
+            instance.SettingsSnapshot.ProxyServer = "http://127.0.0.1:8083";
             instance.Mode = LaunchMode.Isolated;
-            Assert.AreEqual("启动网络：默认", view.NetworkMode);
+            Assert.IsFalse(view.UsesProxy);
         }
 
         [TestMethod]
@@ -320,28 +321,6 @@ namespace YTray.Tests
             {
                 if (Directory.Exists(directory)) Directory.Delete(directory, true);
             }
-        }
-
-        [TestMethod]
-        public void CachedRuntimeSelectorCannotOverwriteANewerPersistedDefault()
-        {
-            var testingId = Guid.NewGuid();
-            var staleChromeId = Guid.NewGuid();
-
-            Assert.AreEqual(
-                testingId,
-                RuntimeSelectionPolicy.TargetRuntimeId(testingId, staleChromeId),
-                "A page refresh must use the default selected on the browser page, not its cached ComboBox value.");
-            Assert.IsFalse(RuntimeSelectionPolicy.ShouldPersistUserSelection(
-                isRebinding: true,
-                selectedRuntimeId: staleChromeId,
-                configuredDefaultId: testingId),
-                "Programmatic ComboBox changes while rebinding must not be treated as user input.");
-            Assert.IsTrue(RuntimeSelectionPolicy.ShouldPersistUserSelection(
-                isRebinding: false,
-                selectedRuntimeId: staleChromeId,
-                configuredDefaultId: testingId),
-                "A real user selection must still be persisted.");
         }
 
         [TestMethod]
@@ -602,7 +581,7 @@ namespace YTray.Tests
         }
 
         [TestMethod]
-        public void ManagedBrowserPreservesConfiguredFeaturesWhenEnablingBackgroundPreviews()
+        public void ManagedBrowserPreservesFeaturesAndRestoresWithoutAnExtraBlankTab()
         {
             var extension = Path.Combine(Path.GetTempPath(), "ytray-preview-flags-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(extension);
@@ -617,6 +596,14 @@ namespace YTray.Tests
                 var instanceId = Guid.NewGuid();
                 List<string> Arguments(LaunchMode mode) => BrowserLauncher.BuildArguments(mode, settings, "/tmp/profile", 9667,
                     plugins, BrowserKind.ChromeForTesting, managedInstanceId: instanceId, deferExtensionStartup: true);
+
+                var restored = BrowserLauncher.BuildArguments(LaunchMode.Quick, settings, "/tmp/profile", 9667,
+                    plugins, BrowserKind.ChromeForTesting, restoreLastSession: true, managedInstanceId: instanceId,
+                    instanceBadge: "A", isNewProfile: false, deferExtensionStartup: true);
+                Assert.IsTrue(restored.Contains("--restore-last-session"));
+                Assert.IsFalse(restored.Contains("about:blank"));
+                Assert.IsFalse(restored.Any(arg => arg.StartsWith("chrome-extension://", StringComparison.Ordinal)));
+                Assert.IsTrue(Arguments(LaunchMode.Quick).Contains("about:blank"));
 
                 var args = Arguments(LaunchMode.Quick);
                 Assert.AreEqual("--enable-features=ExistingFeature<Trial,CDPScreenshotNewSurface",
@@ -1070,7 +1057,7 @@ namespace YTray.Tests
             ThemeManager.ApplyPalette(resources, dark: true);
 
             Assert.AreSame(background, resources["AppBackgroundBrush"]);
-            Assert.AreEqual((Color)ColorConverter.ConvertFromString("#121417"), background.Color);
+            Assert.AreEqual((Color)ColorConverter.ConvertFromString("#101215"), background.Color);
             Assert.AreEqual((Color)ColorConverter.ConvertFromString("#2A3038"), hairline.Color);
             Assert.AreEqual((Color)ColorConverter.ConvertFromString("#363D47"), windowBorder.Color);
             Assert.IsTrue(hairline.Color.R < 64 && hairline.Color.G < 64 && hairline.Color.B < 64,
@@ -1095,7 +1082,7 @@ namespace YTray.Tests
             ThemeManager.ApplyLocalPalette(floatingResources, dark: false);
 
             Assert.AreSame(background, resources["AppBackgroundBrush"]);
-            Assert.AreEqual((Color)ColorConverter.ConvertFromString("#F5F6F8"), background.Color);
+            Assert.AreEqual((Color)ColorConverter.ConvertFromString("#F6F7F9"), background.Color);
             Assert.AreEqual((Color)ColorConverter.ConvertFromString("#E3E6EB"), hairline.Color);
             Assert.AreEqual((Color)ColorConverter.ConvertFromString("#D0D5DD"), windowBorder.Color);
             Assert.AreEqual((Color)ColorConverter.ConvertFromString("#FFD4D8E0"), floatingBorder.Color);

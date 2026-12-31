@@ -26,7 +26,9 @@ namespace YTray.Core
         private TcpListener? _listener;
         private bool _disposed;
 
-        private static readonly JArray Tools = JArray.Parse(@"[
+        internal static JArray ToolDescriptions => (JArray)Tools.DeepClone();
+
+        private static readonly JArray Tools = new JArray(JArray.Parse(@"[
           {
             'name':'list_browser_runtimes',
             'description':'List browser runtimes available to YTray. Use a runtime id with open_browser_instance.',
@@ -51,7 +53,7 @@ namespace YTray.Core
                 'instance_id':{'type':'string','description':'Optional stopped history instance id to restore.'},
                 'url':{'type':'string','description':'Optional http, https, chrome, or about URL to open.'},
                 'runtime_id':{'type':'string','description':'Optional runtime id from list_browser_runtimes.'},
-                'use_proxy':{'type':'boolean','default':false,'description':'Use the proxy preset currently configured in YTray.'}
+                'use_proxy':{'type':'boolean','default':false,'description':'Use the proxy configured in the YTray quick launch widget.'}
               }
             },
             'annotations':{'readOnlyHint':false,'destructiveHint':false,'idempotentHint':false}
@@ -74,7 +76,7 @@ namespace YTray.Core
             },
             'annotations':{'readOnlyHint':false,'destructiveHint':true,'idempotentHint':true}
           }
-        ]");
+        ]").OfType<JObject>().Select(McpToolTitles.AddTo));
 
         internal static IReadOnlyList<string> ToolNames =>
             Tools.Select(tool => (string?)tool["name"] ?? "").ToList();
@@ -255,9 +257,18 @@ namespace YTray.Core
         {
             var parameters = message["params"] as JObject ?? throw new ArgumentException("params must be an object");
             var name = (string?)parameters["name"] ?? throw new ArgumentException("tool name is required");
+            var result = ExecuteTool(parameters, name);
+            var value = (parameters["arguments"] as JObject)?["instance_id"] ?? (result["structuredContent"] as JObject)?["instance_id"];
+            Guid? identity = Guid.TryParse(value?.ToString(), out var parsed) ? parsed : null;
+            OnUI(() => { _store.RecordIdentityTool(identity, name, result["isError"]?.Value<bool>() != true); return true; });
+            return result;
+        }
+
+        private JObject ExecuteTool(JObject parameters, string name)
+        {
             var argumentToken = parameters["arguments"];
             if (argumentToken != null && argumentToken.Type != JTokenType.Object)
-                throw new ArgumentException("arguments must be an object");
+                return ToolError("arguments must be an object");
             var arguments = argumentToken as JObject ?? new JObject();
             try
             {

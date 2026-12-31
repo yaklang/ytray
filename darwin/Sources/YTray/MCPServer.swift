@@ -14,16 +14,23 @@ final class MCPServer {
 
     static let toolNames = [
         "list_browser_runtimes",
+        "list_browser_environments",
         "list_browser_instances",
         "open_browser_instance",
         "focus_browser_instance",
         "stop_browser_instance",
     ]
 
-    private static let tools: [[String: Any]] = [
+    static let tools: [[String: Any]] = [
         [
             "name": "list_browser_runtimes",
             "description": "List browser runtimes available to YTray. Use a runtime id with open_browser_instance.",
+            "inputSchema": ["type": "object", "additionalProperties": false],
+            "annotations": ["readOnlyHint": true, "idempotentHint": true],
+        ],
+        [
+            "name": "list_browser_environments",
+            "description": "List saved environment templates without credentials or launch flags.",
             "inputSchema": ["type": "object", "additionalProperties": false],
             "annotations": ["readOnlyHint": true, "idempotentHint": true],
         ],
@@ -49,10 +56,11 @@ final class MCPServer {
                 "properties": [
                     "instance_id": ["type": "string", "description": "Optional stopped history instance id to restore."],
                     "url": ["type": "string", "description": "Optional http, https, chrome, or about URL to open."],
+                    "environment_id": ["type": "string", "description": "Saved template from list_browser_environments for a new identity."],
                     "runtime_id": ["type": "string", "description": "Optional runtime id from list_browser_runtimes."],
                     "use_proxy": [
                         "type": "boolean", "default": false,
-                        "description": "Use the proxy preset currently configured in YTray.",
+                        "description": "Use the proxy configured in the YTray quick launch widget.",
                     ],
                 ],
             ],
@@ -76,7 +84,7 @@ final class MCPServer {
             ],
             "annotations": ["readOnlyHint": false, "destructiveHint": true, "idempotentHint": true],
         ],
-    ]
+    ].map(MCPToolTitles.localized)
 
     @MainActor
     init(store: InstanceStore) {
@@ -258,6 +266,25 @@ final class MCPServer {
               let name = parameters["name"] as? String else {
             return Self.toolError("params and tool name are required")
         }
+        let result = executeTool(name, parameters: parameters, store: store)
+        let arguments = parameters["arguments"] as? [String: Any]
+        let content = result["structuredContent"] as? [String: Any]
+        let instance = Self.activityInstanceID(arguments: arguments, content: content)
+        store.recordIdentityTool(instanceID: instance, name: name,
+                                 succeeded: result["isError"] as? Bool != true)
+        return result
+    }
+
+    static func activityInstanceID(arguments: [String: Any]?, content: [String: Any]?) -> UUID? {
+        // Newly created identities use the same "id" field as the instance list.
+        let rawID = arguments?["instance_id"] as? String
+            ?? content?["instance_id"] as? String
+            ?? content?["id"] as? String
+        return rawID.flatMap(UUID.init(uuidString:))
+    }
+
+    @MainActor
+    private func executeTool(_ name: String, parameters: [String: Any], store: InstanceStore) -> [String: Any] {
         if let arguments = parameters["arguments"], !(arguments is [String: Any]) {
             return Self.toolError("arguments must be an object")
         }
@@ -266,6 +293,9 @@ final class MCPServer {
         case "list_browser_runtimes":
             if let error = Self.validate(arguments, allowed: []) { return Self.toolError(error) }
             return Self.toolResult(["runtimes": store.runtimes.map(runtimeJSON)])
+        case "list_browser_environments":
+            if let error = Self.validate(arguments, allowed: []) { return Self.toolError(error) }
+            return Self.toolResult(["environments": store.environmentSummaries])
         case "list_browser_instances":
             if let error = Self.validate(arguments, allowed: ["include_history"]) { return Self.toolError(error) }
             guard let includeHistory = Self.optionalBool(arguments, "include_history") else {
@@ -277,7 +307,7 @@ final class MCPServer {
                     .map(Self.instanceJSON),
             ])
         case "open_browser_instance":
-            if let error = Self.validate(arguments, allowed: ["instance_id", "url", "runtime_id", "use_proxy"]) {
+            if let error = Self.validate(arguments, allowed: ["instance_id", "url", "runtime_id", "use_proxy", "environment_id"]) {
                 return Self.toolError(error)
             }
             return openBrowser(arguments)
@@ -342,19 +372,17 @@ final class MCPServer {
         case .success(let value): runtimeText = value
         case .failure(let error): return Self.toolError(error.message)
         }
-        let runtimeID = runtimeText.flatMap(UUID.init(uuidString:))
-        if runtimeText != nil, runtimeID == nil { return Self.toolError("runtime_id is not a valid id") }
+        let environment: String?
+        switch Self.optionalString(arguments, "environment_id") {
+        case .success(let value): environment = value
+        case .failure(let error): return Self.toolError(error.message)
+        }
         if store.isLaunching { return Self.toolError("YTray is already starting a browser instance") }
-        guard var configuration = store.quickLaunchConfiguration(usePresetProxy: useProxy) else {
-            return Self.toolError(store.errorMessage ?? "The configured proxy is invalid")
-        }
-        if let runtimeID {
-            guard store.runtimes.contains(where: { $0.id == runtimeID }) else {
-                return Self.toolError("runtime_id was not found")
-            }
-            configuration.defaultRuntimeID = runtimeID
-        }
-        if let url { configuration.homeURL = url }
+        let configuration: LaunchSettings
+        do {
+            configuration = try store.automationConfiguration(environmentID: environment, runtimeID: runtimeText,
+                                                              useProxy: useProxy, url: url)
+        } catch { return Self.toolError(error.localizedDescription) }
         let before = Set(store.instances.map(\.id))
         store.launch(mode: .quick, customSettings: configuration)
         guard let opened = store.instances.first(where: { !before.contains($0.id) }) else {

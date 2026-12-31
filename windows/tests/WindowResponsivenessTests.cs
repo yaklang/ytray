@@ -122,6 +122,11 @@ namespace YTray.Tests
 
                 // A message already in the window procedure can apply the icon after the sender times out.
                 finishMessage.Set();
+                // WM_GETICON sent from this thread can be dispatched before DefWindowProc
+                // has installed the icon. Wait for the owner to finish that message first.
+                var barrier = dispatcher.InvokeAsync(() => windowHandle, DispatcherPriority.Background).Task;
+                Assert.AreSame(barrier, await Task.WhenAny(barrier, Task.Delay(3000)));
+                Assert.AreEqual(windowHandle, await barrier);
                 Assert.IsTrue(Win32.TrySendMessage(windowHandle, Win32.WM_GETICON, (IntPtr)Win32.ICON_BIG,
                     IntPtr.Zero, 3000, out var installed));
                 Assert.AreEqual(await entered.Task, installed);

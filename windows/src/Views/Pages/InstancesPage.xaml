@@ -1,372 +1,487 @@
 <Page x:Class="YTray.Views.Pages.InstancesPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:model="clr-namespace:YTray.Models"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:views="clr-namespace:YTray.Views"
-      Background="{DynamicResource AppBackgroundBrush}">
-    <Page.Resources>
-        <Style x:Key="InstanceSectionTitle" TargetType="TextBlock" BasedOn="{StaticResource SectionTitle}">
-            <Setter Property="FontSize" Value="14.5"/>
-        </Style>
-        <Style x:Key="InstanceSegmentedTab" TargetType="Button" BasedOn="{StaticResource YTrayGhostButton}">
-            <Setter Property="Height" Value="30"/>
-            <Setter Property="MinHeight" Value="0"/>
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Margin" Value="2"/>
-        </Style>
-        <Style x:Key="InstanceCardItem" TargetType="ListBoxItem">
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Margin" Value="0,0,0,8"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="ListBoxItem">
-                        <Border x:Name="Card" Padding="14,11" CornerRadius="9"
-                                Background="{DynamicResource SurfaceMutedBrush}"
-                                BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" SnapsToDevicePixels="True">
-                            <ContentPresenter/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Card" Property="Background" Value="{DynamicResource HoverBrush}"/>
-                                <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource WindowBorderBrush}"/>
-                            </Trigger>
-                            <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="Card" Property="Background" Value="{DynamicResource BrandPaleBrush}"/>
-                                <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource BrandOrangeBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <Style x:Key="InstanceActionButton" TargetType="Button" BasedOn="{StaticResource YTrayButton}">
-            <Setter Property="Height" Value="29"/>
-            <Setter Property="MinHeight" Value="0"/>
-            <Setter Property="Padding" Value="11,0"/>
-            <Setter Property="FontSize" Value="12"/>
-        </Style>
-        <Style x:Key="InstanceAccentActionButton" TargetType="Button" BasedOn="{StaticResource OutlinedAccentButton}">
-            <Setter Property="Height" Value="29"/>
-            <Setter Property="MinHeight" Value="0"/>
-            <Setter Property="Padding" Value="11,0"/>
-            <Setter Property="FontSize" Value="12"/>
-        </Style>
-        <Style x:Key="DetailLabel" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
-            <Setter Property="VerticalAlignment" Value="Center"/>
-        </Style>
-        <Style x:Key="DetailValue" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="12.5"/>
-            <Setter Property="FontWeight" Value="Medium"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="VerticalAlignment" Value="Center"/>
-            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
-        </Style>
-        <Style x:Key="NetworkPillBorder" TargetType="Border" BasedOn="{StaticResource PillBadge}">
-            <Setter Property="Background" Value="{DynamicResource SurfaceBrush}"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource HairlineBrush}"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding UsesProxy}" Value="True">
-                    <Setter Property="Background" Value="{DynamicResource BrandPaleBrush}"/>
-                    <Setter Property="BorderBrush" Value="Transparent"/>
-                </DataTrigger>
-            </Style.Triggers>
-        </Style>
-        <Style x:Key="NetworkPillText" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="10.5"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding UsesProxy}" Value="True">
-                    <Setter Property="Foreground" Value="{DynamicResource BrandOrangeBrush}"/>
-                </DataTrigger>
-            </Style.Triggers>
-        </Style>
-    </Page.Resources>
-
-    <Grid Margin="26,20,26,20">
-        <Grid.RowDefinitions><RowDefinition Height="66"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-
-        <!-- Header -->
+      Background="{DynamicResource AppBackgroundBrush}" Foreground="{DynamicResource TextPrimaryBrush}">
+  <Page.Resources>
+    <SolidColorBrush x:Key="BannerBorder" Color="{DynamicResource BrandOrangeColor}" Opacity="0.34"/>
+    <Style x:Key="Caption" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+    </Style>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource SurfaceBrush}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource HairlineBrush}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="14"/>
+    </Style>
+    <Style x:Key="Avatar" TargetType="Border">
+      <Setter Property="Background" Value="{Binding IdentityBrush}"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Width" Value="36"/>
+      <Setter Property="Height" Value="36"/>
+    </Style>
+    <DataTemplate x:Key="Letter">
+      <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Text="{Binding DockBadge, TargetNullValue=·}"
+                 FontWeight="Bold" Foreground="{Binding IdentityForegroundBrush}"/>
+    </DataTemplate>
+    <Style x:Key="Field" TargetType="Border">
+      <Setter Property="Height" Value="38"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource HairlineBrush}"/>
+      <Setter Property="BorderThickness" Value="0,0,0,1"/>
+    </Style>
+    <Style x:Key="FieldKey" TargetType="TextBlock" BasedOn="{StaticResource Caption}">
+      <Setter Property="Width" Value="74"/>
+    </Style>
+    <Style x:Key="Arrow" TargetType="ContentControl">
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="5,0"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextTertiaryBrush}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContentControl">
+            <Grid>
+              <Border Height="1" Background="{TemplateBinding Foreground}"/>
+              <Path HorizontalAlignment="Right" Data="M0,0 L4,4 L0,8" Stroke="{TemplateBinding Foreground}" StrokeThickness="1.25"/>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <DataTrigger Binding="{Binding IsRunning}" Value="True"><Setter Property="Foreground" Value="{DynamicResource SuccessBrush}"/></DataTrigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="Node" TargetType="Border">
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="10,6"/>
+      <Setter Property="Height" Value="46"/>
+      <Setter Property="Background" Value="{DynamicResource SurfaceMutedBrush}"/>
+    </Style>
+    <Style x:Key="Tab" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
+      <Setter Property="Margin" Value="0,0,20,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="Bar" Height="36" Background="Transparent" BorderThickness="0,0,0,2">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter TargetName="Bar" Property="BorderBrush" Value="{DynamicResource BrandOrangeBrush}"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <DataTemplate x:Key="Row">
+      <Grid MinHeight="42">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="46"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Grid Width="36" HorizontalAlignment="Left" VerticalAlignment="Center">
+          <Border Style="{StaticResource Avatar}">
+            <ContentControl Content="{Binding}" ContentTemplate="{StaticResource Letter}" FontSize="15"/>
+          </Border>
+          <Ellipse Width="11" Height="11" Stroke="{DynamicResource SurfaceBrush}" StrokeThickness="2" Margin="0,0,-2,-2" VerticalAlignment="Bottom" HorizontalAlignment="Right">
+            <Ellipse.Style>
+              <Style TargetType="Ellipse">
+                <Setter Property="Fill" Value="{DynamicResource TextTertiaryBrush}"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding IsRunning}" Value="True"><Setter Property="Fill" Value="{DynamicResource SuccessBrush}"/></DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Ellipse.Style>
+          </Ellipse>
+        </Grid>
+        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+          <DockPanel HorizontalAlignment="Left">
+            <Path DockPanel.Dock="Right" Data="M5,0 V3 M2,3 H8 Q10,3 10,5 V9 Q10,11 8,11 H2 Q0,11 0,9 V5 Q0,3 2,3 M3,6 V8 M7,6 V8" VerticalAlignment="Center" Stroke="{DynamicResource AccentFillBrush}" Margin="6,0,0,0" ToolTip="最近有 MCP 操作">
+              <Path.Style>
+                <Style TargetType="Path">
+                  <Setter Property="Visibility" Value="Collapsed"/>
+                  <Style.Triggers>
+                    <DataTrigger Binding="{Binding RecentMcp}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                  </Style.Triggers>
+                </Style>
+              </Path.Style>
+            </Path>
+            <TextBlock FontWeight="SemiBold" FontSize="13" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
+          </DockPanel>
+          <TextBlock Style="{StaticResource Caption}" Text="{Binding PageSummary}" Margin="0,4,0,0" ToolTip="{Binding PageUrl}"/>
+        </StackPanel>
+        <StackPanel Grid.Column="2" Margin="7,0,0,0" VerticalAlignment="Center">
+          <TextBlock Text="{Binding TimeLabel}" FontSize="11" Style="{StaticResource Caption}" HorizontalAlignment="Right"/>
+          <Border CornerRadius="4" Padding="6,2" HorizontalAlignment="Right" Margin="0,4,0,0">
+            <Border.Style>
+              <Style TargetType="Border">
+                <Setter Property="Background" Value="{DynamicResource SurfaceMutedBrush}"/>
+                <Setter Property="TextElement.Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding UsesProxy}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource UpdatePaleBrush}"/>
+                    <Setter Property="TextElement.Foreground" Value="{DynamicResource UpdateTextBrush}"/>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Border.Style>
+            <StackPanel Orientation="Horizontal" ToolTip="{Binding NetworkAddress}">
+              <Path Visibility="{Binding ProxyAddressVisibility}" Data="M0,2 L4,0 L8,2 V5 Q8,8 4,10 Q0,8 0,5 Z" Stroke="{DynamicResource UpdateTextBrush}" Margin="0,0,4,0" VerticalAlignment="Center"/>
+              <TextBlock Text="{Binding NetworkBadgeLabel}" FontSize="11"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Grid>
+    </DataTemplate>
+  </Page.Resources>
+  <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="340" x:Name="ListWidth"/><ColumnDefinition/></Grid.ColumnDefinitions>
+    <Border x:Name="ListPane" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="0,0,1,0">
+      <DockPanel>
+        <Grid DockPanel.Dock="Top" Margin="14,13,14,8">
+          <Button x:Name="Filters" HorizontalAlignment="Right" Width="32" Padding="0" Style="{StaticResource YTrayGhostButton}" Click="Filters_Click" AutomationProperties.Name="筛选标签" ToolTip="筛选标签">
+            <Path Data="M2,0 V3 M2,7 V14 M0,5 H4 M7,0 V8 M7,12 V14 M5,10 H9 M12,0 V4 M12,8 V14 M10,6 H14" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.1"/>
+          </Button>
+          <TextBox x:Name="SearchBox" Margin="0,0,38,0" Padding="30,0,8,0" Height="32" MinHeight="0" TextChanged="Search_Changed" AutomationProperties.Name="筛选身份"/>
+          <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE721;" Margin="10,0" Style="{StaticResource Caption}" IsHitTestVisible="False"/>
+          <TextBlock x:Name="SearchPlaceholder" Text="筛选身份…" Style="{StaticResource Caption}" IsHitTestVisible="False" Margin="32,0,0,0"/>
+        </Grid>
         <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <StackPanel>
-                <TextBlock Text="浏览器实例" Style="{StaticResource PageTitle}"/>
-                <TextBlock Text="管理正在运行的隔离实例与可一键恢复的身份历史" Style="{StaticResource PageSubtitle}" Margin="0,5,0,0"/>
-            </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                <Border x:Name="ActionFeedbackBorder" Visibility="Collapsed" Padding="11,7" Margin="0,0,10,0"
-                        CornerRadius="8" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
-                    <TextBlock x:Name="ActionFeedbackText" FontSize="11.5"/>
-                </Border>
-                <Border Padding="12,6" CornerRadius="14" Background="{DynamicResource SuccessPaleBrush}" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal">
-                        <Ellipse Width="7" Height="7" Fill="{DynamicResource SuccessBrush}" Margin="0,0,7,0" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="RunningCountLabel" Text="0 运行中" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}"/>
-                    </StackPanel>
-                </Border>
-                <Border Padding="12,6" Margin="8,0,12,0" CornerRadius="14" Background="{DynamicResource SurfaceBrush}"
-                        BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" VerticalAlignment="Center">
-                    <TextBlock x:Name="HistoryCountLabel" Text="0 历史" FontSize="12" FontWeight="Medium" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                </Border>
-                <Button Content="新建实例" Click="NewInstance_Click" MinWidth="112" Height="38"
-                        FontSize="13" Style="{StaticResource YTrayPrimaryButton}"/>
-            </StackPanel>
+          <ListBox x:Name="Identities" Background="Transparent" BorderThickness="0" Padding="4,0,4,10"
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True"
+                   VirtualizingPanel.IsVirtualizingWhenGrouping="True" VirtualizingPanel.ScrollUnit="Pixel"
+                   ItemContainerStyle="{StaticResource YTrayControlListItem}" ItemTemplate="{StaticResource Row}"
+                   SelectionChanged="InstanceSelection_Changed" PreviewMouseLeftButtonUp="Row_Click" KeyDown="Row_KeyDown">
+            <ListBox.GroupStyle>
+              <GroupStyle>
+                <GroupStyle.HeaderTemplate>
+                  <DataTemplate>
+                    <DockPanel Margin="9,8,8,4" Height="24">
+                      <Button DockPanel.Dock="Right" Click="Clean_Click" Content="清理…" FontSize="11" MinHeight="0" Height="24" Padding="6,0">
+                        <Button.Style>
+                          <Style TargetType="Button" BasedOn="{StaticResource YTrayGhostButton}">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers><DataTrigger Binding="{Binding Name}" Value="{x:Static model:InstanceStatus.Stopped}"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+                          </Style>
+                        </Button.Style>
+                      </Button>
+                    <TextBlock Margin="0" FontSize="11" Style="{StaticResource Caption}" FontWeight="SemiBold">
+                      <Run Text="{Binding Items[0].StateTitle, Mode=OneWay}"/><Run Text="  ·  "/><Run Text="{Binding ItemCount, Mode=OneWay}"/>
+                    </TextBlock>
+                    </DockPanel>
+                  </DataTemplate>
+                </GroupStyle.HeaderTemplate>
+              </GroupStyle>
+            </ListBox.GroupStyle>
+          </ListBox>
+          <TextBlock x:Name="ListEmpty" Margin="10,35" HorizontalAlignment="Center" Style="{StaticResource Caption}" VerticalAlignment="Top"/>
         </Grid>
-
-        <!-- Master-Detail Two-Card Layout -->
-        <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="1.56*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="1*"/></Grid.ColumnDefinitions>
-
-            <!-- Left Master Card: Rich Instance Card Stream -->
-            <Border Grid.Column="0" Style="{StaticResource SurfaceBorder}" ClipToBounds="True">
-                <Grid>
-                    <Grid.RowDefinitions><RowDefinition Height="62"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                    <Border BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="0,0,0,1" Padding="16,0">
-                        <Grid VerticalAlignment="Center">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="246"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <Border CornerRadius="8" Background="{DynamicResource SurfaceMutedBrush}" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Padding="1">
-                                <Grid>
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                    <Button x:Name="AllTab" Content="全部" Tag="all" Click="Tab_Click" Style="{StaticResource InstanceSegmentedTab}"/>
-                                    <Button x:Name="RunningTab" Grid.Column="1" Content="运行中" Tag="running" Click="Tab_Click" Style="{StaticResource InstanceSegmentedTab}"/>
-                                    <Button x:Name="HistoryTab" Grid.Column="2" Content="历史" Tag="history" Click="Tab_Click" Style="{StaticResource InstanceSegmentedTab}"/>
-                                </Grid>
-                            </Border>
-                            <Grid Grid.Column="2">
-                                <TextBox x:Name="SearchBox" Height="36" MinHeight="0" Padding="34,0,10,0" FontSize="12.5" TextChanged="Search_Changed"/>
-                                <TextBlock x:Name="SearchPlaceholder" Text="搜索实例名、网页标题或地址…" Margin="35,0,0,0" VerticalAlignment="Center"
-                                           FontSize="12" Foreground="{DynamicResource TextTertiaryBrush}" IsHitTestVisible="False"/>
-                                <Path Data="M 6.5 1.5 A 5 5 0 1 1 6.49 1.5 M 10.2 10.2 L 14 14" Width="15" Height="15"
-                                      Margin="12,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center"
-                                      Stroke="{DynamicResource TextTertiaryBrush}" StrokeThickness="1.4" Fill="Transparent" IsHitTestVisible="False"/>
-                            </Grid>
-                        </Grid>
+      </DockPanel>
+    </Border>
+    <Grid x:Name="Inspector" Grid.Column="1" Margin="20,16,20,16">
+      <StackPanel x:Name="DetailEmptyState" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE716;" FontSize="38" HorizontalAlignment="Center" Foreground="{DynamicResource TextTertiaryBrush}"/>
+        <TextBlock x:Name="EmptyTitle" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,16,0,8"/>
+        <TextBlock x:Name="EmptyHint" Style="{StaticResource Caption}" TextAlignment="Center"/>
+      </StackPanel>
+      <DockPanel x:Name="DetailContent" TextElement.FontSize="13">
+        <Button DockPanel.Dock="Top" x:Name="BackButton" Content="‹  身份" Style="{StaticResource YTrayGhostButton}" Click="Back_Click" HorizontalAlignment="Left" Margin="0,0,0,8"/>
+        <DockPanel DockPanel.Dock="Top">
+          <Border Style="{StaticResource Avatar}" Width="48" Height="48" CornerRadius="13" Margin="0,0,12,0">
+            <ContentControl Content="{Binding}" FontSize="20" ContentTemplate="{StaticResource Letter}"/>
+          </Border>
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+            <Button x:Name="FocusDetailButton" ToolTip="聚焦窗口" Click="FocusDetail_Click" Style="{StaticResource YTrayButton}" Padding="10,0" AutomationProperties.Name="聚焦窗口">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE8A7;" FontSize="13" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                <TextBlock x:Name="FocusText" Text="聚焦窗口"/>
+              </StackPanel>
+            </Button>
+            <Button x:Name="CaptureDetailButton" Click="CaptureDetail_Click" Margin="6,0,0,0" ToolTip="保存当前页面截图" AutomationProperties.Name="截图" Style="{StaticResource YTrayButton}" Padding="9,0">
+              <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE722;" FontSize="15"/>
+            </Button>
+            <Button x:Name="MoreButton" Margin="6,0" Padding="9,0" AutomationProperties.Name="更多操作" ToolTip="更多操作" Click="More_Click" Style="{StaticResource YTrayButton}">
+              <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE712;" FontSize="15"/>
+            </Button>
+            <Button x:Name="StopDetailButton" Click="StopDetail_Click" Style="{StaticResource YTrayButton}" Foreground="{DynamicResource DangerBrush}" Padding="11,0">
+              <StackPanel Orientation="Horizontal">
+                <Rectangle Width="8" Height="8" RadiusX="1" RadiusY="1" Stroke="{DynamicResource DangerBrush}" Margin="0,0,7,0"/>
+                <TextBlock Text="{Binding StopButtonText}" Foreground="{DynamicResource DangerBrush}"/>
+              </StackPanel>
+            </Button>
+            <Button x:Name="RestoreDetailButton" Content="启动身份" Click="RestoreDetail_Click" Style="{StaticResource YTrayPrimaryButton}"/>
+          </StackPanel>
+          <Grid VerticalAlignment="Center" HorizontalAlignment="Left" Margin="0,0,10,0">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBlock x:Name="IdentityTitle" Text="{Binding Name}" FontSize="19" FontWeight="Bold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
+            <StackPanel x:Name="StateChips" HorizontalAlignment="Left" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+              <Border x:Name="RunBadge" CornerRadius="4" Padding="7,2">
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse Width="6" Height="6" Fill="{Binding Foreground, ElementName=StateText}" Margin="0,0,4,0"/>
+                  <TextBlock x:Name="StateText" Text="{Binding StateTitle}" FontSize="11" FontWeight="SemiBold"/>
+                </StackPanel>
+              </Border>
+              <Border x:Name="RouteBadge" Margin="7,0,0,0" CornerRadius="4" Padding="7,2" ToolTip="{Binding NetworkAddress}">
+                <StackPanel Orientation="Horizontal">
+                  <Path Visibility="{Binding ProxyAddressVisibility}" Data="M0,2 L4,0 L8,2 V5 Q8,8 4,10 Q0,8 0,5 Z" Stroke="{DynamicResource UpdateTextBrush}" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="RouteText" Text="{Binding NetworkBadgeLabel}" FontSize="11" FontWeight="SemiBold"/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+            <TextBlock x:Name="IsolationHint" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,3,0,0" Style="{StaticResource Caption}" Text="独立用户目录 · Cookie、缓存、插件完全隔离"/>
+          </Grid>
+        </DockPanel>
+        <Border DockPanel.Dock="Top" x:Name="AgentBanner" Visibility="Collapsed" Margin="0,12,0,0" CornerRadius="10" Background="{DynamicResource BrandPaleBrush}" BorderBrush="{StaticResource BannerBorder}" BorderThickness="1" Padding="14,9">
+          <DockPanel>
+            <Path Data="M6,0 V3 M2,3 H10 Q12,3 12,5 V11 Q12,13 10,13 H2 Q0,13 0,11 V5 Q0,3 2,3 M4,7 V9 M8,7 V9" VerticalAlignment="Center" Stroke="{DynamicResource AccentFillBrush}" Margin="0,0,13,0"/>
+            <Button DockPanel.Dock="Right" Style="{StaticResource YTrayButton}" Content="查看轨迹" Padding="10,0" Height="28" MinHeight="0" FontSize="12" Click="Activity_Click"/>
+            <StackPanel Margin="0,0,8,0">
+              <TextBlock x:Name="AgentTitle" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+              <TextBlock x:Name="AgentDetail" Style="{StaticResource Caption}" Margin="0,3,0,0"/>
+            </StackPanel>
+          </DockPanel>
+        </Border>
+        <DockPanel DockPanel.Dock="Top" x:Name="RenamePanel" Visibility="Collapsed" Margin="0,10,0,0">
+          <Button DockPanel.Dock="Right" Content="保存" Margin="6,0,0,0" Click="Rename_Click"/>
+          <Button DockPanel.Dock="Right" Content="取消" Margin="6,0,0,0" Click="CancelRename_Click"/>
+          <TextBox x:Name="DraftName" MaxLength="80" AutomationProperties.Name="身份名称"/>
+        </DockPanel>
+        <Border DockPanel.Dock="Top" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource HairlineBrush}" Margin="0,14,0,12">
+          <StackPanel Orientation="Horizontal">
+            <RadioButton Style="{StaticResource Tab}" x:Name="OverviewTab" Content="概览" IsChecked="True" Checked="Tab_Checked"/>
+            <RadioButton Style="{StaticResource Tab}" x:Name="PagesTab" Content="标签页" Checked="Tab_Checked"/>
+            <RadioButton Style="{StaticResource Tab}" x:Name="PluginsTab" Content="插件" Checked="Tab_Checked"/>
+            <RadioButton Style="{StaticResource Tab}" x:Name="ArgumentsTab" Content="启动参数" Checked="Tab_Checked"/>
+          </StackPanel>
+        </Border>
+        <Border x:Name="ActionFeedbackBorder" DockPanel.Dock="Top" Visibility="Collapsed" Padding="8" CornerRadius="6" Background="{DynamicResource SurfaceMutedBrush}">
+          <TextBlock x:Name="ActionFeedbackText" TextTrimming="CharacterEllipsis"/>
+        </Border>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel>
+            <StackPanel x:Name="Overview">
+              <Grid x:Name="Summary">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="1.15*"/><ColumnDefinition x:Name="MetadataWidth"/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <Border Style="{StaticResource Card}">
+                  <StackPanel>
+                    <DockPanel Margin="0,0,0,10">
+                      <TextBlock x:Name="PreviewHeading" FontWeight="SemiBold"/>
+                      <StackPanel HorizontalAlignment="Right" Orientation="Horizontal">
+                        <Ellipse x:Name="FreshDot" Width="6" Height="6" Fill="{DynamicResource SuccessBrush}" Margin="0,0,4,0"/>
+                        <TextBlock x:Name="PreviewTime" Style="{StaticResource Caption}" FontSize="11"/>
+                      </StackPanel>
+                    </DockPanel>
+                    <Grid Background="{DynamicResource SurfaceMutedBrush}" Height="172" SizeChanged="RoundedPreview_SizeChanged">
+                      <Image x:Name="DetailThumbnail" Stretch="UniformToFill" VerticalAlignment="Top" RenderOptions.BitmapScalingMode="HighQuality"/>
+                      <StackPanel x:Name="DetailPreviewEmpty" VerticalAlignment="Center">
+                        <Image Width="42" Height="42" Source="{Binding RuntimeIconSource}" RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <TextBlock x:Name="DetailPreviewMessage" Style="{StaticResource Caption}" TextAlignment="Center" Margin="4,10,4,0"/>
+                      </StackPanel>
+                      <Button x:Name="RestoreOverlay" Click="RestoreDetail_Click" Content="▷  启动身份" Style="{StaticResource YTrayButton}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Grid>
+                    <TextBlock Text="{Binding PageTitle}" Margin="0,10,0,4" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Text="{Binding PageUrl}" FontFamily="Consolas" FontSize="11" Style="{StaticResource Caption}" ToolTip="{Binding PageUrl}"/>
+                  </StackPanel>
+                </Border>
+                <StackPanel x:Name="Metadata" Grid.Column="1" Margin="12,0,0,0">
+                  <Border Style="{StaticResource Card}" Padding="14,4">
+                    <StackPanel>
+                      <Border Style="{StaticResource Field}">
+                        <DockPanel>
+                          <TextBlock Style="{StaticResource FieldKey}" Text="调试端口"/>
+                          <Button x:Name="CopyDebug" DockPanel.Dock="Right" Style="{StaticResource YTrayGhostButton}" Click="CopyDebug_Click" Padding="6,0" MinHeight="0" ToolTip="复制调试地址" AutomationProperties.Name="复制调试地址">
+                            <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE8C8;" FontSize="12"/>
+                          </Button>
+                          <TextBlock x:Name="DebugAddress" FontFamily="Consolas" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                        </DockPanel>
+                      </Border>
+                      <Border Style="{StaticResource Field}">
+                        <DockPanel>
+                          <TextBlock Style="{StaticResource FieldKey}" Text="进程"/>
+                          <TextBlock x:Name="ProcessLabel" FontFamily="Consolas" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                      </Border>
+                      <Border Style="{StaticResource Field}">
+                        <DockPanel>
+                          <TextBlock Style="{StaticResource FieldKey}" Text="浏览器"/>
+                          <Image Width="16" Height="16" Source="{Binding RuntimeIconSource}" Margin="0,0,7,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+                          <TextBlock Text="{Binding RuntimeLabel}" ToolTip="{Binding RuntimeVersion}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                      </Border>
+                      <Border Style="{StaticResource Field}">
+                        <DockPanel>
+                          <TextBlock Style="{StaticResource FieldKey}" Text="用户目录"/>
+                          <Button DockPanel.Dock="Right" Click="RevealDetail_Click" ToolTip="打开用户目录" AutomationProperties.Name="打开用户目录" Padding="6,0" MinHeight="0" Style="{StaticResource YTrayGhostButton}">
+                            <Path Data="M0,3 L0,11 H12 V3 H6 L4,1 H0 Z M0,5 H12" Stroke="{DynamicResource TextSecondaryBrush}" StrokeLineJoin="Round"/>
+                          </Button>
+                          <TextBlock Text="{Binding ShortProfilePath}" ToolTip="{Binding ProfilePath}" FontFamily="Consolas" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                      </Border>
+                      <Border Style="{StaticResource Field}" BorderThickness="0">
+                        <DockPanel>
+                          <TextBlock Style="{StaticResource FieldKey}" Text="标签"/>
+                          <Button x:Name="TagsButton" Style="{StaticResource YTrayGhostButton}" HorizontalAlignment="Left" Background="{DynamicResource SurfaceMutedBrush}" Height="22" MinHeight="0" Padding="7,0" FontSize="11" Click="Tags_Click" ToolTip="编辑标签" AutomationProperties.Name="编辑标签"/>
+                        </DockPanel>
+                      </Border>
+                    </StackPanel>
+                  </Border>
+                  <Border Style="{StaticResource Card}" Margin="0,12,0,0" Padding="14,9" MinHeight="92">
+                    <StackPanel>
+                      <DockPanel>
+                        <TextBlock Text="最近活动" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <Button HorizontalAlignment="Right" Style="{StaticResource YTrayGhostButton}" Content="全部" Height="22" MinHeight="0" FontSize="11" Padding="8,0" Click="Activity_Click"/>
+                      </DockPanel>
+                      <ItemsControl x:Name="RecentActivity" Margin="0,3,0,0">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate>
+                            <DockPanel Height="22">
+                              <TextBlock Text="{Binding Timestamp, StringFormat='{}{0:HH:mm}'}" FontFamily="Consolas" Width="70" Style="{StaticResource Caption}" Foreground="{DynamicResource TextTertiaryBrush}"/>
+                              <TextBlock Text="{Binding Action}" Style="{StaticResource Caption}"/>
+                            </DockPanel>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                      <TextBlock x:Name="ActivityPlaceholder" Text="暂无身份活动" Style="{StaticResource Caption}" Margin="0,7"/>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
+              </Grid>
+              <Border Style="{StaticResource Card}" Margin="0,12,0,0" Padding="14,12">
+                <StackPanel>
+                  <DockPanel Margin="0,0,0,10">
+                    <TextBlock Text="网络路径" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <Border x:Name="RouteSwitch" DockPanel.Dock="Right" Background="{DynamicResource PressedBrush}" CornerRadius="7" Padding="2">
+                      <StackPanel Orientation="Horizontal">
+                        <RadioButton x:Name="DirectChoice" Style="{StaticResource NetworkSegment}" Content="直连" Click="Network_Click"/>
+                        <RadioButton x:Name="ProxyChoice" Style="{StaticResource NetworkSegment}" Content="HTTP 代理" Click="Network_Click"/>
+                      </StackPanel>
                     </Border>
-
-                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel Margin="16,14,16,12">
-                            <!-- Running Section -->
-                            <StackPanel x:Name="RunningSection">
-                                <TextBlock x:Name="RunningHeading" Text="运行中（0）" Style="{StaticResource InstanceSectionTitle}" Margin="2,0,0,10"/>
-                                <Border x:Name="RunningEmpty" Style="{StaticResource SubtleCardBorder}" MinHeight="74" Margin="0,0,0,8">
-                                    <TextBlock Text="暂无运行中的浏览器实例" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                               FontSize="12.5" Foreground="{DynamicResource TextTertiaryBrush}"/>
-                                </Border>
-                                <ListBox x:Name="RunningList" SelectionChanged="InstanceSelection_Changed" ItemContainerStyle="{StaticResource InstanceCardItem}"
-                                         BorderThickness="0" Background="Transparent">
-                                    <ListBox.ItemTemplate>
-                                        <DataTemplate>
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="48"/>
-                                                    <ColumnDefinition Width="*"/>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                </Grid.ColumnDefinitions>
-                                                <Image Source="{Binding InstanceIconSource}" Width="38" Height="38" HorizontalAlignment="Left" VerticalAlignment="Center" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
-
-                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="2,0,12,0">
-                                                    <WrapPanel VerticalAlignment="Center">
-                                                        <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                                                        <Border Style="{StaticResource PillBadge}" Background="{DynamicResource SuccessPaleBrush}" Margin="0,0,6,0" VerticalAlignment="Center">
-                                                            <TextBlock Text="运行中" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}"/>
-                                                        </Border>
-                                                        <Border Style="{StaticResource NetworkPillBorder}" Margin="0,0,6,0" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding NetworkBadgeLabel}" Style="{StaticResource NetworkPillText}"/>
-                                                        </Border>
-                                                        <Border Style="{StaticResource CodeBadgeBorder}" Background="{DynamicResource SurfaceBrush}" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding DebugPortTag}" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                                                        </Border>
-                                                    </WrapPanel>
-                                                    <TextBlock Margin="0,5,0,0" FontSize="12" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis">
-                                                        <Run Text="{Binding PageTitle, Mode=OneWay}" FontWeight="Medium"/>
-                                                        <Run Text="  "/>
-                                                        <Run Text="{Binding PageUrl, Mode=OneWay}" Foreground="{DynamicResource TextTertiaryBrush}" FontSize="11"/>
-                                                    </TextBlock>
-                                                    <TextBlock Margin="0,2,0,0" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis">
-                                                        <Run Text="PID "/>
-                                                        <Run Text="{Binding ProcessID, Mode=OneWay}"/>
-                                                        <Run Text=" · "/>
-                                                        <Run Text="{Binding Instance.EngineTargetSummary, Mode=OneWay}"/>
-                                                    </TextBlock>
-                                                </StackPanel>
-
-                                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <Button Content="聚焦" Tag="{Binding Instance}" Click="FocusRow_Click" Style="{StaticResource InstanceActionButton}" Margin="0,0,6,0"/>
-                                                    <Button Content="停止" Tag="{Binding Instance}" Click="StopRow_Click" IsEnabled="{Binding CanStop}" Style="{StaticResource YTrayDangerOutlineButton}" Height="29" MinHeight="0" Padding="11,0" FontSize="12"/>
-                                                </StackPanel>
-                                            </Grid>
-                                        </DataTemplate>
-                                    </ListBox.ItemTemplate>
-                                </ListBox>
-                            </StackPanel>
-
-                            <!-- History Section -->
-                            <StackPanel x:Name="HistorySection" Margin="0,12,0,0">
-                                <DockPanel Margin="2,0,0,10">
-                                    <TextBlock x:Name="HistoryHeading" Text="历史（0）" Style="{StaticResource InstanceSectionTitle}" VerticalAlignment="Center"/>
-                                    <Button Content="清理全部" DockPanel.Dock="Right" Click="ClearAll_Click" Style="{StaticResource YTrayGhostButton}"
-                                            FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Height="28" MinHeight="0" Padding="8,0"/>
-                                </DockPanel>
-                                <Border x:Name="HistoryEmpty" Style="{StaticResource SubtleCardBorder}" MinHeight="70">
-                                    <TextBlock Text="暂无历史实例" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                               FontSize="12.5" Foreground="{DynamicResource TextTertiaryBrush}"/>
-                                </Border>
-                                <ListBox x:Name="HistoryList" SelectionChanged="InstanceSelection_Changed" ItemContainerStyle="{StaticResource InstanceCardItem}"
-                                         BorderThickness="0" Background="Transparent">
-                                    <ListBox.ItemTemplate>
-                                        <DataTemplate>
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="48"/>
-                                                    <ColumnDefinition Width="*"/>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                </Grid.ColumnDefinitions>
-                                                <Image Source="{Binding InstanceIconSource}" Width="36" Height="36" HorizontalAlignment="Left" VerticalAlignment="Center" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
-
-                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="2,0,12,0">
-                                                    <WrapPanel VerticalAlignment="Center">
-                                                        <TextBlock Text="{Binding Name}" FontSize="12.5" FontWeight="SemiBold" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                                                        <TextBlock Text="{Binding LastUsed}" FontSize="11" Foreground="{DynamicResource TextTertiaryBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                                                        <Border Style="{StaticResource NetworkPillBorder}" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding NetworkBadgeLabel}" Style="{StaticResource NetworkPillText}"/>
-                                                        </Border>
-                                                    </WrapPanel>
-                                                    <TextBlock Margin="0,5,0,0" FontSize="12" TextTrimming="CharacterEllipsis">
-                                                        <Run Text="{Binding PageTitle, Mode=OneWay}" FontWeight="Medium"/>
-                                                        <Run Text="  "/>
-                                                        <Run Text="{Binding PageUrl, Mode=OneWay}" Foreground="{DynamicResource TextTertiaryBrush}" FontSize="11"/>
-                                                    </TextBlock>
-                                                </StackPanel>
-
-                                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <Button Content="恢复" Tag="{Binding Instance}" Click="Restore_Click" Style="{StaticResource InstanceAccentActionButton}"/>
-                                                    <Button Content="删除" Tag="{Binding Instance}" Click="DeleteHistory_Click" Margin="6,0,0,0" Style="{StaticResource InstanceActionButton}"/>
-                                                </StackPanel>
-                                            </Grid>
-                                        </DataTemplate>
-                                    </ListBox.ItemTemplate>
-                                </ListBox>
-                            </StackPanel>
+                    <TextBlock x:Name="NetworkHint" Style="{StaticResource Caption}" Margin="10,0" FontSize="11"/>
+                  </DockPanel>
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="1.2*"/><ColumnDefinition Width="0.38*"/>
+                      <ColumnDefinition Width="1.03*"/><ColumnDefinition Width="0.38*"/><ColumnDefinition/>
+                    </Grid.ColumnDefinitions>
+                    <Border Style="{StaticResource Node}">
+                      <DockPanel>
+                        <Image Width="22" Height="22" Source="{Binding RuntimeIconSource}" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <StackPanel VerticalAlignment="Center">
+                          <TextBlock Text="{Binding RuntimeTitle}" ToolTip="{Binding RuntimeTitle}" FontSize="12" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
+                          <TextBlock Text="{Binding RuntimeVersion}" FontFamily="Consolas" FontSize="11" Style="{StaticResource Caption}"/>
                         </StackPanel>
-                    </ScrollViewer>
-                </Grid>
-            </Border>
-
-            <!-- Right Detail Inspector Card (Action-First!) -->
-            <Border Grid.Column="2" Style="{StaticResource SurfaceBorder}" Padding="20,17">
-                <Grid>
-                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                    <TextBlock Text="实例详情" Style="{StaticResource InstanceSectionTitle}"/>
-
-                    <StackPanel x:Name="DetailEmptyState" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="260">
-                        <Border Width="52" Height="52" CornerRadius="13" Background="{DynamicResource SurfaceMutedBrush}"
-                                BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" HorizontalAlignment="Center">
-                            <Viewbox Width="24" Height="24">
-                                <Path Data="M 2 2.5 L 14 2.5 L 14 13.5 L 2 13.5 Z M 5 5.5 L 11 5.5 M 5 8 L 11 8 M 5 10.5 L 9 10.5"
-                                      Stroke="{DynamicResource TextTertiaryBrush}" StrokeThickness="1.25" Fill="Transparent"
-                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                            </Viewbox>
-                        </Border>
-                        <TextBlock Text="选择一个实例查看详情" Margin="0,14,0,0" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                        <TextBlock Text="从左侧卡片列表点击任一实例，查看实时缩略图、隔离目录与完整调试信息" Margin="0,6,0,0" FontSize="11.5"
-                                   Foreground="{DynamicResource TextTertiaryBrush}" TextAlignment="Center" TextWrapping="Wrap"/>
-                    </StackPanel>
-
-                    <ScrollViewer x:Name="DetailContent" Grid.Row="1" Margin="0,14,0,0" Visibility="Collapsed"
-                                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel>
-                            <!-- Identity & Engine Connection Card -->
-                            <Border Style="{StaticResource SubtleCardBorder}" Padding="12,10" Margin="0,0,0,12" DataContext="{Binding Tag, ElementName=DetailContent}">
-                                <StackPanel>
-                                    <DockPanel>
-                                        <Image Source="{Binding InstanceIconSource}" Width="36" Height="36" Margin="0,0,11,0" RenderOptions.BitmapScalingMode="HighQuality"/>
-                                        <StackPanel VerticalAlignment="Center">
-                                            <StackPanel Orientation="Horizontal">
-                                                <Border Background="{Binding IdentityBrush}" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
-                                                    <TextBlock Text="{Binding DockBadge, StringFormat=Profile {0}}" Foreground="{Binding IdentityForegroundBrush}" FontSize="11.5" FontWeight="Bold"/>
-                                                </Border>
-                                            </StackPanel>
-                                            <TextBlock x:Name="EngineConnectionStatus" Margin="0,4,0,0" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
-                                        </StackPanel>
-                                    </DockPanel>
-
-                                    <Border x:Name="EngineConnectionActions" Margin="0,10,0,0" Padding="0,9,0,0" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="0,1,0,0">
-                                        <DockPanel>
-                                            <Button x:Name="ApplyEngineButton" DockPanel.Dock="Right" Content="应用" Height="31" MinHeight="0" Padding="12,0" Margin="6,0,0,0"
-                                                    Style="{StaticResource OutlinedAccentButton}" FontSize="12" Click="ApplyEngine_Click"/>
-                                            <views:BrowserEnginePicker x:Name="EnginePicker" Height="31" Padding="10,0,4,0" FontSize="12" AutomationProperties.Name="实例接入应用"/>
-                                        </DockPanel>
-                                    </Border>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- Live Preview -->
-                            <Border x:Name="DetailPreviewFrame" Height="156" CornerRadius="9" ClipToBounds="True"
-                                    SizeChanged="RoundedPreview_SizeChanged" SnapsToDevicePixels="True"
-                                    Background="{DynamicResource SurfaceMutedBrush}" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
-                                <Grid x:Name="DetailPreview">
-                                    <Image x:Name="DetailThumbnail" Stretch="UniformToFill"/>
-                                    <StackPanel x:Name="DetailPreviewEmpty" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                        <Viewbox Width="26" Height="22">
-                                            <Path Data="M 1.5 2.5 L 14.5 2.5 L 14.5 12.5 L 1.5 12.5 Z M 3.5 10 L 6.2 7.3 L 8.2 9.1 L 10.1 6.9 L 13 10"
-                                                  Stroke="{DynamicResource TextTertiaryBrush}" StrokeThickness="1.2" Fill="Transparent"/>
-                                        </Viewbox>
-                                        <TextBlock x:Name="DetailPreviewMessage" Text="等待页面预览" Margin="0,8,0,0" FontSize="11" Foreground="{DynamicResource TextTertiaryBrush}"/>
-                                    </StackPanel>
-                                </Grid>
-                            </Border>
-
-                            <!-- Action Bar Promoted Directly Below Preview! -->
-                            <Grid Margin="0,12,0,0" Height="34">
-                                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/></Grid.ColumnDefinitions>
-                                <Button x:Name="FocusDetailButton" Click="FocusDetail_Click" Style="{StaticResource InstanceActionButton}" Height="34">
-                                    <StackPanel Orientation="Horizontal"><Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Data="M 1.5 2.5 L 14.5 2.5 L 14.5 12.5 L 1.5 12.5 Z M 5 14.5 L 11 14.5 M 8 12.5 L 8 14.5" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.25" Fill="Transparent"/></Viewbox><TextBlock Text="聚焦窗口"/></StackPanel>
-                                </Button>
-                                <Button Grid.Column="2" x:Name="CaptureDetailButton" Click="CaptureDetail_Click" Style="{StaticResource InstanceActionButton}" Height="34">
-                                    <StackPanel Orientation="Horizontal"><Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Data="M 1.5 5 L 4.4 5 L 5.6 3.2 L 10.4 3.2 L 11.6 5 L 14.5 5 L 14.5 13 L 1.5 13 Z M 8 6.4 A 2.2 2.2 0 1 0 8 10.8 A 2.2 2.2 0 1 0 8 6.4" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.25" Fill="Transparent"/></Viewbox><TextBlock Text="截图"/></StackPanel>
-                                </Button>
-                                <Button Grid.Column="4" x:Name="RevealDetailButton" Click="RevealDetail_Click" Style="{StaticResource InstanceActionButton}" Height="34">
-                                    <StackPanel Orientation="Horizontal"><Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Data="M 1.5 4 L 6.2 4 L 7.7 5.5 L 14.5 5.5 L 14.5 13.5 L 1.5 13.5 Z M 1.5 5.5 L 1.5 2.5 L 6 2.5 L 7.2 4" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.25" Fill="Transparent"/></Viewbox><TextBlock Text="打开目录"/></StackPanel>
-                                </Button>
-                            </Grid>
-
-                            <Button x:Name="StopDetailButton" Height="34" MinHeight="0" Margin="0,8,0,0" Click="StopDetail_Click"
-                                    Style="{StaticResource YTrayDangerOutlineButton}" FontSize="12.5">
-                                <StackPanel Orientation="Horizontal"><Viewbox Width="13" Height="13" Margin="0,0,7,0"><Path Data="M 2 2 L 14 2 L 14 14 L 2 14 Z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.3" Fill="Transparent"/></Viewbox><TextBlock Text="停止实例"/></StackPanel>
-                            </Button>
-                            <Button x:Name="RestoreDetailButton" Height="34" MinHeight="0" Margin="0,8,0,0" Click="RestoreDetail_Click"
-                                    Style="{StaticResource YTrayPrimaryButton}" FontSize="12.5" Visibility="Collapsed">
-                                <StackPanel Orientation="Horizontal"><Viewbox Width="14" Height="14" Margin="0,0,7,0"><Path Data="M 3.3 5.2 L 1 5.2 L 1 2.9 M 1.4 5 C 2.6 2.3 5.9 1.1 8.8 2.1 C 12 3.2 13.7 6.8 12.6 10 C 11.5 13.2 7.9 14.9 4.7 13.8 C 3 13.2 1.7 12 1 10.5" Stroke="White" StrokeThickness="1.3" Fill="Transparent"/></Viewbox><TextBlock Text="恢复实例" Foreground="White"/></StackPanel>
-                            </Button>
-
-                            <!-- Metadata Card -->
-                            <Border Style="{StaticResource SubtleCardBorder}" Padding="13,8" Margin="0,14,0,0">
-                                <Grid>
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="102"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="28"/><RowDefinition Height="28"/><RowDefinition Height="28"/><RowDefinition Height="28"/>
-                                        <RowDefinition Height="28"/><RowDefinition Height="28"/><RowDefinition Height="28"/><RowDefinition Height="28"/>
-                                    </Grid.RowDefinitions>
-                                    <TextBlock Text="浏览器" Style="{StaticResource DetailLabel}"/><TextBlock x:Name="DetailRuntime" Grid.Column="1" Style="{StaticResource DetailValue}"/>
-                                    <TextBlock Grid.Row="1" Text="实例名称" Style="{StaticResource DetailLabel}"/><TextBlock x:Name="DetailName" Grid.Row="1" Grid.Column="1" Style="{StaticResource DetailValue}"/>
-                                    <TextBlock Grid.Row="2" Text="AppUserModelID" Style="{StaticResource DetailLabel}"/><TextBlock x:Name="DetailAumid" Grid.Row="2" Grid.Column="1" Style="{StaticResource DetailValue}" FontFamily="Cascadia Mono, Consolas, Segoe UI" FontSize="11.5" ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=Text}"/>
-                                    <TextBlock Grid.Row="3" Text="用户数据目录" Style="{StaticResource DetailLabel}"/><TextBlock x:Name="DetailProfile" Grid.Row="3" Grid.Column="1" Style="{StaticResource DetailValue}" FontFamily="Cascadia Mono, Consolas, Segoe UI" FontSize="11.5" ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=Text}"/>
-                                    <TextBlock Grid.Row="4" Text="浏览器版本" Style="{StaticResource DetailLabel}"/><TextBlock x:Name="DetailVersion" Grid.Row="4" Grid.Column="1" Style="{StaticResource DetailValue}"/>
-                                    <TextBlock Grid.Row="5" Text="启动网络" Style="{StaticResource DetailLabel}"/><TextBlock x:Name="DetailProxy" Grid.Row="5" Grid.Column="1" Style="{StaticResource DetailValue}" ToolTip="仅显示启动配置；运行中的实际代理以浏览器插件显示为准。"/>
-                                    <TextBlock Grid.Row="6" Text="调试端口" Style="{StaticResource DetailLabel}"/><TextBlock x:Name="DetailDebug" Grid.Row="6" Grid.Column="1" Style="{StaticResource DetailValue}" FontFamily="Cascadia Mono, Consolas"/>
-                                    <TextBlock Grid.Row="7" Text="插件" Style="{StaticResource DetailLabel}"/><TextBlock x:Name="DetailPlugins" Grid.Row="7" Grid.Column="1" Style="{StaticResource DetailValue}"/>
-                                </Grid>
-                            </Border>
+                      </DockPanel>
+                    </Border>
+                    <ContentControl x:Name="ProxyArrow" Grid.Column="1" Style="{StaticResource Arrow}"/>
+                    <TextBlock x:Name="ProxyTiming" Grid.Column="1" Style="{StaticResource Caption}" FontSize="10" HorizontalAlignment="Center" Margin="0,0,0,20"/>
+                    <TextBlock x:Name="DirectLabel" Grid.Column="1" Grid.ColumnSpan="3" Text="直连" FontSize="11" HorizontalAlignment="Center" Style="{StaticResource Caption}" Margin="0,0,0,20"/>
+                    <Border x:Name="ProxyNode" Grid.Column="2" Style="{StaticResource Node}" ToolTip="{Binding NetworkAddress}">
+                      <DockPanel>
+                        <Path Data="M0,2 L5,0 L10,2 V6 Q10,10 5,13 Q0,10 0,6 Z" Stroke="{Binding Foreground, ElementName=RouteText}" Margin="0,0,9,0" VerticalAlignment="Center"/>
+                        <StackPanel VerticalAlignment="Center">
+                          <TextBlock Text="{Binding NetworkBadgeLabel}" FontSize="12" FontWeight="SemiBold"/>
+                          <TextBlock x:Name="DetailProxy" FontFamily="Consolas" FontSize="11" Style="{StaticResource Caption}"/>
                         </StackPanel>
-                    </ScrollViewer>
-                </Grid>
+                      </DockPanel>
+                    </Border>
+                    <ContentControl x:Name="ExitArrow" Grid.Column="3" Style="{StaticResource Arrow}"/>
+                    <Button Grid.Column="4" x:Name="ExitButton" Click="Exit_Click" Style="{StaticResource YTrayGhostButton}" HorizontalContentAlignment="Stretch"
+                            Padding="0" Height="46" AutomationProperties.Name="通过 IP.SB 检测出口">
+                      <Border Style="{StaticResource Node}">
+                        <DockPanel>
+                          <TextBlock Text="&#xE774;" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" Foreground="{DynamicResource SuccessBrush}" Margin="0,0,8,0"/>
+                          <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="出口 IP" FontSize="12" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="ExitLabel" FontSize="11" Style="{StaticResource Caption}"/>
+                          </StackPanel>
+                        </DockPanel>
+                      </Border>
+                    </Button>
+                  </Grid>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+            <Border x:Name="Extra" Style="{StaticResource Card}" Visibility="Collapsed">
+              <StackPanel>
+                <TextBlock x:Name="ExtraText" TextWrapping="Wrap" LineHeight="22"/>
+                <ItemsControl x:Name="PluginChoices" Visibility="Collapsed">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <DockPanel Margin="0,7">
+                        <ToggleButton DockPanel.Dock="Right" Style="{StaticResource YTrayToggleSwitch}" IsChecked="{Binding Next, Mode=OneWay}"
+                                      IsEnabled="{Binding CanChange}" Tag="{Binding Plugin.Id}" Click="PluginChoice_Click" ToolTip="下次启动此身份时加载"/>
+                        <TextBlock DockPanel.Dock="Right" Margin="12,0" Text="{Binding State}" Style="{StaticResource Caption}"/>
+                        <Image Source="{Binding Icon}" Width="26" Height="26" Margin="0,0,10,0"/>
+                        <StackPanel VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Plugin.Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                          <TextBlock Text="{Binding Plugin.Version}" Style="{StaticResource Caption}" Margin="0,3,0,0"/>
+                        </StackPanel>
+                      </DockPanel>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <ItemsControl x:Name="ExtraRows">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="0,0,0,1" Padding="4,10">
+                        <DockPanel>
+                          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
+                            <StackPanel.Style>
+                              <Style TargetType="StackPanel">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                  <DataTrigger Binding="{Binding IsChecked, ElementName=PagesTab}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                </Style.Triggers>
+                              </Style>
+                            </StackPanel.Style>
+                            <Button Click="ActivatePage_Click" Style="{StaticResource WorkspaceAction}" Content="切换"/>
+                            <Button Click="CaptureDetail_Click" Style="{StaticResource WorkspaceAction}" Content="截图" Margin="6,0,0,0"/>
+                          </StackPanel>
+                          <StackPanel>
+                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}"/>
+                            <TextBlock Text="{Binding Detail}" Style="{StaticResource Caption}" Margin="0,5,0,0" ToolTip="{Binding Detail}"/>
+                          </StackPanel>
+                        </DockPanel>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <StackPanel x:Name="FlagOverrides" Visibility="Collapsed" Margin="4,12,4,0">
+                  <TextBlock Text="下次启动的附加参数" FontWeight="SemiBold"/>
+                  <TextBox x:Name="NextFlags" Height="84" AcceptsReturn="True" VerticalContentAlignment="Top" Margin="0,8"
+                           FontFamily="Consolas" Padding="10,6" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="保存参数" Style="{StaticResource WorkspaceAction}" Click="SaveFlags_Click"/>
+                    <Button DockPanel.Dock="Right" Content="恢复当前值" Style="{StaticResource PageLink}" Click="ResetFlags_Click" Margin="0,0,8,0"/>
+                    <TextBlock Text="每行一项。调试端口、代理和插件由 YTray 管理。" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
+                  </DockPanel>
+                </StackPanel>
+              </StackPanel>
             </Border>
-        </Grid>
+              <Border x:Name="EngineCard" Style="{StaticResource Card}" Margin="0,12,0,0">
+                <StackPanel>
+                  <TextBlock Text="接入应用" FontWeight="SemiBold"/>
+                  <TextBlock x:Name="EngineConnectionStatus" Margin="0,6,0,0" Style="{StaticResource Caption}"/>
+                  <DockPanel x:Name="EngineConnectionActions" Margin="0,10,0,0">
+                    <Button x:Name="ApplyEngineButton" DockPanel.Dock="Right" Click="ApplyEngine_Click" Margin="8,0,0,0"/>
+                    <views:BrowserEnginePicker x:Name="EnginePicker" AutomationProperties.Name="身份接入应用"/>
+                  </DockPanel>
+                </StackPanel>
+              </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </DockPanel>
     </Grid>
+  </Grid>
 </Page>

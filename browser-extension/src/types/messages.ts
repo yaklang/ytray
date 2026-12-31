@@ -259,6 +259,7 @@ export interface ExtensionRequestMap {
   'audit.list': { input: { limit?: number }; output: AuditEvent[] };
   'audit.clear': { input: undefined; output: undefined };
   'agent.runtime.get': { input: undefined; output: AgentRuntime };
+  'bridge.worker.version': { input: undefined; output: { version: string } }
   'agent.pause': { input: undefined; output: AgentRuntime };
   'agent.resume': { input: undefined; output: AgentRuntime };
   'agent.actions.clear': { input: undefined; output: AgentRuntime };

@@ -81,7 +81,10 @@ enum BrowserLauncher {
             arguments += ["--disable-background-networking", "--disable-component-update",
                           "--disable-default-apps", "--disable-sync", "--disable-translate"]
             if settings.disableNotifications { arguments.append("--disable-notifications") }
-            if settings.restrictWebRTC {
+            if settings.environment?.webRTC == .publicOnly {
+                arguments += ["--force-webrtc-ip-handling-policy=default_public_interface_only",
+                              "--webrtc-ip-handling-policy=default_public_interface_only"]
+            } else if settings.restrictWebRTC {
                 arguments += ["--disable-webrtc",
                               "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                               "--webrtc-ip-handling-policy=disable_non_proxied_udp"]
@@ -108,10 +111,7 @@ enum BrowserLauncher {
             for line in settings.additionalFlags.components(separatedBy: .newlines) {
                 let flag = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !flag.isEmpty else { continue }
-                guard flag.hasPrefix("--") else { throw YTrayError.invalidFlag(flag) }
-                if LaunchSettings.blockedCustomPrefixes.contains(where: { flag.hasPrefix($0) }) {
-                    throw YTrayError.invalidFlag(flag)
-                }
+                guard LaunchSettings.validFlags(flag) else { throw YTrayError.invalidFlag(flag) }
                 arguments.append(flag)
             }
         }
@@ -119,7 +119,7 @@ enum BrowserLauncher {
         guard target.hasPrefix("chrome://") || URL(string: target)?.scheme != nil else {
             throw YTrayError.invalidURL(target)
         }
-        if deferExtensionStartup && mode != .isolated {
+        if (deferExtensionStartup || settings.environment?.needsSession == true) && mode != .isolated {
             arguments.append("about:blank")
             return arguments
         }
@@ -275,6 +275,7 @@ enum BrowserLauncher {
                 deferExtensionStartup: !extensionPaths.isEmpty
             )
             if mode != .isolated {
+                try settings.environment?.prepareProfile(profile)
                 try preparePinnedExtensions(
                     profile: profile, loadedPlugins: plugins, configuredPlugins: configuredPlugins
                 )
@@ -356,7 +357,7 @@ enum BrowserLauncher {
             legacyExtensionLoadingExpected: BrowserExtensionService.legacyLoadingExpected(
                 runtimeKind: runtime.kind, version: runtime.version
             ),
-            deferredStartupURL: extensionPaths.isEmpty ? nil : startupURL
+            deferredStartupURL: extensionPaths.isEmpty && settings.environment?.needsSession != true ? nil : startupURL
         )
     }
 

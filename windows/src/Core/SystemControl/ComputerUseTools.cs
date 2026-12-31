@@ -50,11 +50,11 @@ namespace YTray.Core.SystemControl
                 properties["task_id"] = new JObject { ["type"] = "string", ["maxLength"] = 96, ["description"] = "Use one globally unique ID for all calls in the same agent task, including across MCP reconnects." };
                 properties["resume_from"] = new JObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 9007199254740991L,
                     ["description"] = "After checking which effects occurred, use the failed operation ID from task.checkpoint.id with the next necessary call." };
-                return new JObject {
+                return McpToolTitles.AddTo(new JObject {
                     ["name"] = name, ["description"] = description,
                     ["inputSchema"] = new JObject { ["type"] = "object", ["properties"] = properties, ["required"] = new JArray(required), ["additionalProperties"] = false },
                     ["annotations"] = new JObject { ["readOnlyHint"] = !HasOperationFeedback(name) }
-                };
+                });
             }
             JObject DeliveryMode() => new JObject { ["type"] = "string", ["enum"] = new JArray("background", "foreground"),
                 ["default"] = "background", ["description"] = "Background is the default. Explicit foreground also requires local foreground authorization." };
@@ -140,7 +140,7 @@ namespace YTray.Core.SystemControl
                         ["path"] = Property("string", "Absolute Windows filesystem path to the folder."), ["delivery_mode"] = DeliveryMode() }, "path"));
                 tools.Add(Tool("activate_window", "Bring a window to the front, restore it if minimized, and return its latest state. Requires explicit foreground mode.", activate, "window_id"));
                 tools.Add(Tool("click", "Invoke a supported control in the background. Physical clicks require explicit foreground mode. Image clicks verify the target using state_id. Use the popup's own window_id and state_id for popup coordinates.", click, "window_id"));
-                tools.Add(Tool("type_text", "Append or replace text in a numbered writable control in the background. Background replacement is verified by reading back the control value. Focused keyboard input and submit require explicit foreground mode.", type, "window_id", "text"));
+                tools.Add(Tool("type_text", "Append or replace text in a numbered writable control in the background. Background input checks for changes before writing and verifies the resulting value. Review an unknown outcome without replaying the write. Focused keyboard input and submit require explicit foreground mode.", type, "window_id", "text"));
                 tools.Add(Tool("press_key", "Send a key or chord to a window in explicit foreground mode. Returns updated state.", key, "window_id", "key"));
                 tools.Add(Tool("scroll", "Use a supported scroll control in the background. Physical wheel input requires explicit foreground mode. Returns updated state.", scroll, "window_id", "direction"));
                 if (grant?.AllowForeground != false) {
@@ -790,6 +790,8 @@ namespace YTray.Core.SystemControl
                 state["windows"] = new JArray(CurrentWindows(target?.Executable).Select(WindowsApplicationControl.WindowJson));
             var text = (message == null ? "" : message + "\n") + "window_id: " + state["window_id"] + " · " + state["title"] + "\n"
                 + (state["state_id"] is JToken stateId ? "state_id: " + stateId + "\n" : "")
+                + (target != null && region == null && options?["query"] == null && ControlContext.NoBackgroundInput(source["elements"] as JArray)
+                    ? "当前快照没有确认可后台写入的可见标准文本字段。不要按截图猜测或试写普通控件。无法填写时请报告限制，继续其他独立任务。\n" : "")
                 + (context.FocusText.Length == 0 ? "" : context.FocusText + "\n") + (region == null ? "" : "Region: " + region.ImageBounds.ToString(Formatting.None) + "\n") + context.Text;
             if (state["image_crop"] != null) text += "\nUse local pixels in this cropped image and its state_id for points and verification rectangles.";
             if (state["image_delta"] is JObject delta)
@@ -957,7 +959,7 @@ namespace YTray.Core.SystemControl
                 if (fresh["isError"]?.Value<bool>() == true) return await PublicStateAsync(fresh, target, timing: timing, cancellation: cancellation).ConfigureAwait(false);
                 view = (JObject)fresh["structuredContent"]!;
                 observationId = (string)view["observation_id"]!;
-                if (selected != null) selected = MatchControl(view, selected);
+                if (selected != null) selected = MatchControl(view, selected, name);
             }
 
             var args = new JObject { ["target_ref"] = reference, ["observation_id"] = observationId,
@@ -1015,16 +1017,27 @@ namespace YTray.Core.SystemControl
             if (maximum.HasValue) options["max_image_dimension"] = maximum.Value;
             return options;
         }
-        private static JObject MatchControl(JObject view, JObject selected)
+        internal static JObject MatchControl(JObject view, JObject selected, string action)
         {
             var elements = (view["elements"] as JArray ?? new JArray()).OfType<JObject>();
             var matching = elements.Where(row => (string?)row["role"] == (string?)selected["role"] && (string?)row["label"] == (string?)selected["label"]
                 && (string?)row["automation_id"] == (string?)selected["automation_id"]).ToArray();
-            var sameToken = matching.FirstOrDefault(row => JToken.DeepEquals(row["element_token"], selected["element_token"]));
-            if (sameToken != null) return sameToken;
-            var sameFrame = matching.Where(row => JToken.DeepEquals(row["frame"], selected["frame"])).ToArray();
-            return (sameFrame.Length == 1 ? sameFrame[0] : null)
-                ?? throw new ControlException("ElementChanged", "控件已变化，已刷新界面，请重新选择");
+            var current = selected["element_token"] == null ? null
+                : matching.FirstOrDefault(row => JToken.DeepEquals(row["element_token"], selected["element_token"]));
+            if (current == null) {
+                var sameFrame = matching.Where(row => JToken.DeepEquals(row["frame"], selected["frame"])).ToArray();
+                if (sameFrame.Length != 1) throw new ControlException("ElementChanged", "控件已变化，已刷新界面，请重新选择");
+                current = sameFrame[0];
+            }
+            // An implicit refresh replaces the native cache. Compare the previous
+            // observation first, since a new UIA value alone cannot detect edits.
+            if (action == "type_text" && (selected.Value<bool>("value_truncated") || current.Value<bool>("value_truncated")
+                || !JToken.DeepEquals(selected["value"], current["value"])))
+                throw new ControlException("ElementChanged", "刷新后无法确认原有文本，未写入。请重新核对内容。");
+            if (action == "click" && (string?)selected["role"] == "CheckBox"
+                && (!JToken.DeepEquals(selected["checked"], current["checked"]) || !JToken.DeepEquals(selected["indeterminate"], current["indeterminate"])))
+                throw new ControlException("ElementChanged", "刷新后复选框状态已变化，未切换。请核对最新状态。");
+            return current;
         }
         private async Task<JObject> ReadActionStateAsync(WindowsControlTarget target, string message, JObject options,
             ControlTiming timing, CancellationToken cancellation, bool waitForBrowser = false)
@@ -1059,7 +1072,7 @@ namespace YTray.Core.SystemControl
             else EnterOperation(timing, "readback");
             var waited = result["structuredContent"]?["_state_waited"]?.Value<bool>() == true;
             var owner = FindPopupOwner(target);
-            var message = failed ? "操作未完成，已返回最新界面" : "已执行 " + step;
+            var message = failed ? "已返回最新界面" : "已执行 " + step;
             async Task<JObject> ReadOwnerAsync()
             {
                 try {
@@ -1071,7 +1084,7 @@ namespace YTray.Core.SystemControl
 
                 // Both a popup and its owner can disappear after an action. Preserve
                 // the input result and let the caller select the next authorized HWND.
-                var notice = failed ? "操作未完成，原窗口无法读回，请核对窗口列表。"
+                var notice = failed ? "原窗口无法读回，请核对窗口列表。"
                     : "输入已投递，原窗口无法读回，请核对窗口列表。";
                 RequirePublicGrant();
                 var missing = ControlActionResult.ReadbackFailure(target!.Handle.ToInt64(), target.Title, notice);
@@ -1090,11 +1103,11 @@ namespace YTray.Core.SystemControl
                     updated = await ReadOwnerAsync().ConfigureAwait(false);
                 } else if (failed && verificationImageDimension.HasValue && target != null) {
                     updated = await PublicStateAsync(await ObserveSimpleAsync(target, VisualReadOptions(verificationImageDimension), timing, cancellation).ConfigureAwait(false),
-                        target, "操作已停止，已返回最新界面", timing: timing, cancellation: cancellation).ConfigureAwait(false);
+                        target, "已返回最新界面", timing: timing, cancellation: cancellation).ConfigureAwait(false);
                 } else if (target == null && failed && options["state_id"] != null && _grant?.AllowDesktop == true) {
                     // A rejected desktop action returns an observation of the primary display.
                     updated = await PublicStateAsync(await ObserveSimpleAsync(null, options, timing, cancellation).ConfigureAwait(false),
-                        null, "操作未完成，已返回最新界面", options, timing, cancellation).ConfigureAwait(false);
+                        null, "已返回最新界面", options, timing, cancellation).ConfigureAwait(false);
                 } else {
                     JObject? popupReadback;
                     try {

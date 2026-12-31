@@ -1,27 +1,14 @@
 <Page x:Class="YTray.Views.Pages.ProxyLaunchPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:model="clr-namespace:YTray.Models"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      Background="{DynamicResource AppBackgroundBrush}">
-    <Page.Resources>
-        <Style x:Key="ProxySectionTitle" TargetType="TextBlock" BasedOn="{StaticResource SectionTitle}">
-            <Setter Property="FontSize" Value="14.5"/>
-        </Style>
-        <Style x:Key="ProxyFieldLabel" TargetType="TextBlock" BasedOn="{StaticResource FieldLabel}">
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Margin" Value="0,0,0,6"/>
-        </Style>
-        <Style x:Key="ProxyInput" TargetType="TextBox" BasedOn="{StaticResource YTrayTextBox}">
-            <Setter Property="Height" Value="38"/>
-            <Setter Property="MinHeight" Value="0"/>
-            <Setter Property="FontSize" Value="12.5"/>
-        </Style>
-        <Style x:Key="SchemeSegmentButton" TargetType="Button" BasedOn="{StaticResource YTrayGhostButton}">
-            <Setter Property="Height" Value="32"/>
-            <Setter Property="MinHeight" Value="0"/>
-            <Setter Property="Padding" Value="6,0"/>
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="FontWeight" Value="Bold"/>
-            <Setter Property="Margin" Value="2"/>
+      Background="{DynamicResource AppBackgroundBrush}" Foreground="{DynamicResource TextPrimaryBrush}">
+  <Page.Resources>
+        <Style x:Key="DefaultLabel" TargetType="Border" BasedOn="{StaticResource WorkspaceChip}">
+            <Setter Property="Margin" Value="6,0,0,0"/>
+            <Setter Property="Background" Value="{DynamicResource BrandPaleBrush}"/>
+            <Setter Property="TextElement.Foreground" Value="{DynamicResource AccentFillBrush}"/>
+            <Setter Property="TextElement.FontSize" Value="11"/>
         </Style>
         <Style x:Key="ProxyPasswordInput" TargetType="PasswordBox">
             <Setter Property="Height" Value="38"/>
@@ -50,249 +37,219 @@
                 </Setter.Value>
             </Setter>
         </Style>
-        <Style x:Key="ProxyActionButton" TargetType="Button" BasedOn="{StaticResource YTrayButton}">
-            <Setter Property="Height" Value="36"/>
-            <Setter Property="MinHeight" Value="0"/>
-            <Setter Property="FontSize" Value="12.5"/>
-        </Style>
-    </Page.Resources>
-
-    <Grid Margin="26,20,26,20">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="66"/>
-            <RowDefinition Height="*"/>
-        </Grid.RowDefinitions>
-
-        <!-- Header -->
-        <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <StackPanel>
-                <TextBlock Text="网络与代理" Style="{StaticResource PageTitle}"/>
-                <TextBlock Text="配置本地抓包与测试代理预设、验证上游连通性，或切换常用代理环境一键拉起浏览器" Style="{StaticResource PageSubtitle}" Margin="0,5,0,0"/>
+  </Page.Resources>
+  <DockPanel Margin="24,18,24,20" TextElement.FontSize="13">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="8,0,0,0"><Button x:Name="CheckAll" Style="{StaticResource WorkspaceAction}" Content="↻  全部检测" Click="CheckAll_Click" Margin="0,0,8,0"/><Button Content="＋  添加代理" Click="Add_Click" Style="{StaticResource PagePrimary}"/></StackPanel>
+      <StackPanel>
+        <TextBlock Style="{StaticResource WorkspaceTitle}" FontSize="20" Text="网络与代理"/>
+        <TextBlock Style="{StaticResource WorkspaceNote}" Margin="0,4,0,0" Text="设置新身份使用的网络。环境模板指定的网络优先，运行中的身份不受影响。"/>
+      </StackPanel>
+    </DockPanel>
+    <Border DockPanel.Dock="Top" Style="{StaticResource WorkspaceCard}" Padding="0" Margin="0,0,0,14">
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1.4*" MinWidth="228"/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <StackPanel Margin="14,10">
+          <TextBlock Style="{StaticResource WorkspaceNote}" Margin="0,0,0,6"><Run FontFamily="Segoe MDL2 Assets" Text="&#xE716;"/>  新身份默认网络</TextBlock>
+          <Border Background="{DynamicResource SurfaceMutedBrush}" HorizontalAlignment="Left" CornerRadius="6" Padding="2">
+            <StackPanel Orientation="Horizontal">
+              <RadioButton x:Name="DefaultDirect" Tag="{x:Static model:IdentityNetwork.Direct}" Style="{StaticResource NetworkSegment}" Content="直连" Click="Default_Click"/>
+              <RadioButton x:Name="DefaultProxy" Tag="{x:Static model:IdentityNetwork.Proxy}" Style="{StaticResource NetworkSegment}" Content="使用代理" Click="Default_Click"/>
+              <RadioButton x:Name="DefaultAsk" Tag="{x:Static model:IdentityNetwork.Ask}" Style="{StaticResource NetworkSegment}" Content="每次询问" Click="Default_Click"/>
             </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                <Border x:Name="SaveStatusBorder" Visibility="Collapsed" Margin="0,0,10,0" Padding="12,7"
-                        CornerRadius="8" Background="{DynamicResource SuccessPaleBrush}">
-                    <TextBlock x:Name="SaveStatus" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}"/>
+          </Border>
+          <ComboBox x:Name="DefaultProxyList" DisplayMemberPath="MenuTitle" SelectedValuePath="Id"
+                    AutomationProperties.Name="新身份使用的代理" Margin="0,6,0,0" Visibility="Collapsed"
+                    SelectionChanged="DefaultProxy_Changed"/>
+          <TextBlock x:Name="DefaultNote" Style="{StaticResource WorkspaceNote}" Margin="0,5,0,0" FontSize="11"/>
+        </StackPanel>
+        <Border Grid.Column="1" BorderThickness="1,0" BorderBrush="{DynamicResource HairlineBrush}" Padding="14,10">
+          <StackPanel>
+            <TextBlock Style="{StaticResource WorkspaceNote}"><Run FontFamily="Segoe MDL2 Assets" Text="&#xEA18;"/>  WebRTC 泄漏防护</TextBlock>
+            <DockPanel Margin="0,9,0,8">
+              <ToggleButton x:Name="Rtc" Click="Rtc_Click" Style="{StaticResource YTrayToggleSwitch}" AutomationProperties.Name="WebRTC 泄漏防护"/>
+              <TextBlock x:Name="RtcStatus" Margin="9,0,0,0" Style="{StaticResource WorkspaceTitle}"/>
+            </DockPanel>
+            <TextBlock Text="影响之后新建的身份" FontSize="11" Style="{StaticResource WorkspaceNote}"/>
+          </StackPanel>
+        </Border>
+        <StackPanel Grid.Column="2" Margin="14,10">
+          <TextBlock Style="{StaticResource WorkspaceNote}"><Run FontFamily="Segoe MDL2 Assets" Text="&#xE9D9;"/>  代理健康度</TextBlock>
+          <DockPanel Margin="0,8">
+            <TextBlock x:Name="Healthy" FontSize="16" Style="{StaticResource WorkspaceTitle}"/>
+            <WrapPanel x:Name="HealthBars" VerticalAlignment="Center" Margin="8,0,0,0" MaxHeight="12"/>
+          </DockPanel>
+          <TextBlock x:Name="HealthNote" FontSize="11" Style="{StaticResource WorkspaceNote}"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition x:Name="Rail" Width="292"/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+      <DockPanel x:Name="CompactLibrary" Grid.ColumnSpan="3" Visibility="Collapsed" Margin="0,0,0,10">
+        <Button Style="{StaticResource WorkspaceAction}" x:Name="CompactDirect" Content="直连" Click="Direct_Click" Margin="0,0,10,0"/>
+        <ComboBox x:Name="CompactNetworks" SelectedValuePath="Id" DisplayMemberPath="CompactTitle" Height="34" AutomationProperties.Name="选择代理"
+                  ItemsSource="{Binding ItemsSource, ElementName=RecentProxyList}" SelectedItem="{Binding SelectedItem, ElementName=RecentProxyList, Mode=TwoWay}"/>
+      </DockPanel>
+      <Border x:Name="Library" Grid.Row="1" Style="{StaticResource WorkspaceCard}" Padding="10" VerticalAlignment="Stretch">
+        <DockPanel>
+          <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
+            <TextBox Style="{StaticResource PageInput}" x:Name="Search" TextChanged="Search_Changed" AutomationProperties.Name="搜索代理"/>
+            <TextBlock x:Name="Placeholder" Text="搜索名称、主机或备注" Style="{StaticResource WorkspaceNote}" Margin="9,0" IsHitTestVisible="False"/>
+          </Grid>
+          <StackPanel DockPanel.Dock="Top" x:Name="DirectGroup">
+            <TextBlock Text="系统" Style="{StaticResource WorkspaceNote}" Margin="3,6"/>
+            <Button x:Name="Direct" HorizontalContentAlignment="Stretch" Style="{StaticResource YTrayGhostButton}" Click="Direct_Click" Padding="9,7">
+              <DockPanel>
+                <TextBlock x:Name="DirectUsage" DockPanel.Dock="Right" Style="{StaticResource WorkspaceNote}"/>
+                <Border Width="34" Height="34" Margin="0,0,10,0" Background="{DynamicResource SurfaceMutedBrush}" CornerRadius="9">
+                  <TextBlock Text="&#xE701;" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" HorizontalAlignment="Center" Foreground="{DynamicResource AccentFillBrush}"/>
                 </Border>
-                <Button Content="保存当前代理" MinWidth="120" Height="38" FontSize="13" Click="SaveProxy_Click" Style="{StaticResource YTrayPrimaryButton}"/>
-            </StackPanel>
-        </Grid>
-
-        <!-- Two-Column Workbench -->
-        <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="1.08*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="1*"/></Grid.ColumnDefinitions>
-
-            <!-- Left Column: Active Proxy Editor & Connectivity Probe -->
-            <Border Style="{StaticResource SurfaceBorder}" Padding="22,20">
+                <StackPanel>
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="直连" Style="{StaticResource WorkspaceTitle}"/>
+                    <Border x:Name="DirectMark" Style="{StaticResource DefaultLabel}"><TextBlock Text="默认"/></Border>
+                  </StackPanel>
+                  <TextBlock Text="不使用代理" Style="{StaticResource WorkspaceNote}"/>
+                </StackPanel>
+              </DockPanel>
+            </Button>
+            <TextBlock x:Name="SavedCount" Style="{StaticResource WorkspaceNote}" Margin="3,12,0,5"/>
+          </StackPanel>
+          <ListBox x:Name="RecentProxyList" SelectionChanged="Selected_Changed" Style="{StaticResource ResourceList}">
+            <ListBox.ItemTemplate><DataTemplate>
+              <DockPanel>
+                <Border Width="34" Height="34" CornerRadius="8" Background="{Binding Hue}" Margin="0,0,9,0">
+                  <TextBlock Text="{Binding Kind}" Style="{StaticResource WorkspaceTitle}" FontSize="10" HorizontalAlignment="Center" Foreground="{Binding Ink}"/>
+                </Border>
+                <StackPanel DockPanel.Dock="Right" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding Status}" FontSize="11" TextAlignment="Right" Foreground="{Binding StatusColor}"/>
+                  <TextBlock Text="{Binding Usage}" Style="{StaticResource WorkspaceNote}" FontSize="11" Margin="0,5,0,0" TextAlignment="Right"/>
+                </StackPanel>
+                <StackPanel Margin="0,0,6,0" VerticalAlignment="Center">
+                  <DockPanel>
+                    <Border DockPanel.Dock="Right" Style="{StaticResource DefaultLabel}" Visibility="{Binding DefaultVisibility}"><TextBlock Text="默认"/></Border>
+                    <TextBlock Text="{Binding Title}" ToolTip="{Binding Title}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" Style="{StaticResource WorkspaceTitle}"/>
+                  </DockPanel>
+                  <TextBlock Text="{Binding Address}" Visibility="{Binding AddressVisibility}" FontFamily="Consolas" FontSize="11" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Style="{StaticResource WorkspaceNote}" Margin="0,5,0,0"/>
+                </StackPanel>
+              </DockPanel>
+            </DataTemplate></ListBox.ItemTemplate>
+          </ListBox>
+        </DockPanel>
+      </Border>
+      <Border x:Name="Details" Grid.Column="2" Grid.Row="1" Style="{StaticResource WorkspaceCard}" Padding="0" VerticalAlignment="Stretch">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="0,0,0,1" Padding="16,13">
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Content="⋯" Style="{StaticResource WorkspaceAction}" Click="More_Click" ToolTip="更多操作" Margin="6,0,0,0"/>
+              <Button DockPanel.Dock="Right" ContentTemplate="{StaticResource ButtonGlyph}" Content="&#xE70D;" Style="{StaticResource WorkspaceAction}"
+                      Padding="8,0" ToolTip="选择浏览器启动" IsEnabled="{Binding IsEnabled, ElementName=Launch}" Click="ChooseRuntime_Click"/>
+              <Button x:Name="Launch" DockPanel.Dock="Right" Style="{StaticResource WorkspaceAction}" Click="Launch_Click" Margin="0,0,2,0"/>
+              <Border CornerRadius="9" Background="{DynamicResource BrandPaleBrush}" Width="40" Height="40" Margin="0,0,10,0">
+                <TextBlock x:Name="Kind" Style="{StaticResource WorkspaceTitle}" FontSize="10" Foreground="{DynamicResource AccentFillBrush}" HorizontalAlignment="Center"/>
+              </Border>
+              <StackPanel>
+                <TextBlock x:Name="TitleText" Style="{StaticResource WorkspaceTitle}" FontSize="16"/>
+                <TextBox x:Name="RemarkBox" Style="{StaticResource PageInput}" FontWeight="SemiBold" ToolTip="编辑代理名称（选填）" AutomationProperties.Name="代理名称"/>
+                <DockPanel><Button x:Name="CopyAddress" DockPanel.Dock="Right" ContentTemplate="{StaticResource ButtonGlyph}" Content="&#xE8C8;" Style="{StaticResource PageLink}" Click="CopyAddress_Click" ToolTip="复制代理地址"/>
+                <TextBlock x:Name="AddressText" FontFamily="Consolas" Margin="0,4,0,0" Style="{StaticResource WorkspaceNote}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/></DockPanel>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <Border DockPanel.Dock="Bottom" BorderThickness="0,1,0,0" Padding="14,9" BorderBrush="{DynamicResource HairlineBrush}">
+            <DockPanel>
+              <Button x:Name="Save" DockPanel.Dock="Right" Content="保存" Click="Save_Click" Style="{StaticResource PagePrimary}" Margin="6,0,0,0"/>
+              <Button x:Name="Discard" DockPanel.Dock="Right" Content="放弃更改" Click="Discard_Click" Style="{StaticResource WorkspaceAction}"/>
+              <Button x:Name="MakeDefault" DockPanel.Dock="Right" Click="MakeDefault_Click" Content="设为默认" Style="{StaticResource PageLink}" Margin="0,0,8,0"/>
+              <TextBlock x:Name="Feedback" Style="{StaticResource WorkspaceNote}"/>
+            </DockPanel>
+          </Border>
+          <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" x:Name="Body">
+            <StackPanel Margin="16,14">
+              <Border x:Name="FailureBanner" Visibility="Collapsed" CornerRadius="7" Padding="12,8" Margin="0,0,0,10" Background="{DynamicResource DangerPaleBrush}">
+                <TextBlock x:Name="FailureReason" TextWrapping="Wrap" Foreground="{DynamicResource DangerBrush}"/>
+              </Border>
+              <StackPanel x:Name="Editor">
+                <TextBlock Text="连接" Style="{StaticResource WorkspaceTitle}"/>
+                <Button Style="{StaticResource PageLink}" Background="{DynamicResource SurfaceMutedBrush}" HorizontalContentAlignment="Stretch" Height="35" Margin="0,10,0,15" Click="Paste_Click">
+                  <DockPanel>
+                    <Border DockPanel.Dock="Right" Background="{DynamicResource SurfaceBrush}" Padding="5,1" CornerRadius="4"><TextBlock Text="Ctrl V" FontSize="11"/></Border>
+                    <TextBlock Style="{StaticResource WorkspaceNote}"><Run FontFamily="Segoe MDL2 Assets" Text="&#xE71B;"/>   粘贴 http://user:pass@host:port，自动拆分到下方字段</TextBlock>
+                  </DockPanel>
+                </Button>
                 <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="16"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="14"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="14"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="16"/>
-                        <RowDefinition Height="1"/>
-                        <RowDefinition Height="16"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
-
-                    <DockPanel>
-                        <Border DockPanel.Dock="Right" Style="{StaticResource PillBadge}" Background="{DynamicResource BrandPaleBrush}" VerticalAlignment="Center">
-                            <TextBlock x:Name="ActiveProxySummaryBadge" Text="HTTP · 127.0.0.1:8083" FontFamily="Cascadia Mono, Consolas" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource BrandOrangeBrush}"/>
-                        </Border>
-                        <TextBlock Text="当前预设代理配置" Style="{StaticResource ProxySectionTitle}" VerticalAlignment="Center"/>
-                    </DockPanel>
-
-                    <!-- Row 1: Segmented HTTP/HTTPS + Host + Port -->
-                    <Grid Grid.Row="2">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="152"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="96"/></Grid.ColumnDefinitions>
-                        <StackPanel>
-                            <TextBlock Text="代理协议" Style="{StaticResource ProxyFieldLabel}"/>
-                            <Border CornerRadius="8" Background="{DynamicResource SurfaceMutedBrush}" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Height="38">
-                                <Grid>
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                    <Button x:Name="HttpSchemeBtn" Content="HTTP" Tag="Http" Click="SchemeSegment_Click" Style="{StaticResource SchemeSegmentButton}"/>
-                                    <Button x:Name="HttpsSchemeBtn" Grid.Column="1" Content="HTTPS" Tag="Https" Click="SchemeSegment_Click" Style="{StaticResource SchemeSegmentButton}"/>
-                                </Grid>
-                            </Border>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="主机地址 (Host / IP)" Style="{StaticResource ProxyFieldLabel}"/>
-                            <TextBox x:Name="HostBox" Style="{StaticResource ProxyInput}" FontFamily="Cascadia Mono, Consolas, Segoe UI"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="4">
-                            <TextBlock Text="端口" Style="{StaticResource ProxyFieldLabel}"/>
-                            <TextBox x:Name="PortBox" Style="{StaticResource ProxyInput}" FontFamily="Cascadia Mono, Consolas, Segoe UI"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <!-- Row 2: Remark -->
-                    <StackPanel Grid.Row="4">
-                        <TextBlock Text="环境备注（可选，例如 Yak MITM / 预发抓包）" Style="{StaticResource ProxyFieldLabel}"/>
-                        <TextBox x:Name="RemarkBox" Style="{StaticResource ProxyInput}"/>
-                    </StackPanel>
-
-                    <!-- Row 3: Optional Auth -->
-                    <Grid Grid.Row="6">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                        <StackPanel>
-                            <TextBlock Text="认证用户名（可选）" Style="{StaticResource ProxyFieldLabel}"/>
-                            <TextBox x:Name="UsernameBox" Style="{StaticResource ProxyInput}"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="认证密码（可选，随历史保存）" Style="{StaticResource ProxyFieldLabel}"/>
-                            <Grid>
-                                <PasswordBox x:Name="PasswordInput" Style="{StaticResource ProxyPasswordInput}" PasswordChanged="PasswordInput_PasswordChanged"/>
-                                <TextBox x:Name="PasswordRevealBox" Style="{StaticResource ProxyInput}" Padding="11,6,38,6" Visibility="Collapsed" TextChanged="PasswordRevealBox_TextChanged"/>
-                                <Button HorizontalAlignment="Right" VerticalAlignment="Center" Width="32" Height="32" Margin="0,0,3,0"
-                                        Style="{StaticResource YTrayIconButton}" Click="TogglePassword_Click" ToolTip="显示或隐藏密码">
-                                    <Viewbox Width="16" Height="16"><Path x:Name="PasswordEyeIcon" Data="M 1 8 C 4.2 3.7 11.8 3.7 15 8 C 11.8 12.3 4.2 12.3 1 8 Z M 8 5.6 A 2.4 2.4 0 1 0 8 10.4 A 2.4 2.4 0 1 0 8 5.6" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.3" Fill="Transparent"/></Viewbox>
-                                </Button>
-                            </Grid>
-                        </StackPanel>
-                    </Grid>
-
-                    <Border Grid.Row="8" Background="{DynamicResource HairlineBrush}"/>
-
-                    <!-- Row 4: Connectivity Check Section -->
-                    <StackPanel Grid.Row="10">
-                        <TextBlock Text="连通性探测" Style="{StaticResource ProxySectionTitle}" Margin="0,0,0,12"/>
-                        <Grid Margin="0,0,0,12">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                            <StackPanel>
-                                <DockPanel Margin="0,0,0,6">
-                                    <TextBlock DockPanel.Dock="Right" Text="留空则仅检测代理端口握手；填写域名将自动补全 https://" FontSize="10.5" Foreground="{DynamicResource TextTertiaryBrush}" VerticalAlignment="Center"/>
-                                    <TextBlock Text="探测目标（可选）" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                                </DockPanel>
-                                <TextBox x:Name="CheckTargetBox" Style="{StaticResource ProxyInput}" FontFamily="Cascadia Mono, Consolas, Segoe UI"/>
-                            </StackPanel>
-                            <Button x:Name="CheckButton" Grid.Column="2" Content="检测连接" Click="Check_Click" Style="{StaticResource OutlinedAccentButton}" Height="38" MinHeight="0" Padding="18,0" VerticalAlignment="Bottom"/>
-                        </Grid>
-
-                        <Border Style="{StaticResource SubtleCardBorder}" Padding="13,10">
-                            <StackPanel Orientation="Horizontal">
-                                <Ellipse x:Name="ProxyDot" Width="8" Height="8" Fill="{DynamicResource TextTertiaryBrush}" Margin="0,0,9,0" VerticalAlignment="Center"/>
-                                <TextBlock x:Name="ProxyStatus" Text="等待检测，点击右侧「检测连接」验证代理可用性" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" TextWrapping="Wrap"/>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-
-                    <Border Grid.Row="12" Style="{StaticResource SubtleCardBorder}" Padding="13,10">
-                        <TextBlock Text="提示：WebRTC 保护、忽略证书与全局 Chrome 参数已收口至左侧「设置」页统一维护，避免重复配置。"
-                                   FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="126"/><ColumnDefinition/><ColumnDefinition Width="88"/></Grid.ColumnDefinitions>
+                  <StackPanel>
+                    <TextBlock Text="协议" Style="{StaticResource WorkspaceNote}" Margin="0,0,0,6"/>
+                    <Border CornerRadius="6" Padding="2" Background="{DynamicResource SurfaceMutedBrush}" HorizontalAlignment="Left">
+                      <StackPanel Orientation="Horizontal">
+                        <RadioButton x:Name="Http" IsChecked="True" Style="{StaticResource NetworkSegment}" Click="Input_Click" Content="HTTP"/>
+                        <RadioButton x:Name="Https" Style="{StaticResource NetworkSegment}" Click="Input_Click" Content="HTTPS"/>
+                      </StackPanel>
                     </Border>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Margin="4,0,10,0">
+                    <TextBlock Text="主机地址" Style="{StaticResource WorkspaceNote}" Margin="0,0,0,6"/>
+                    <TextBox x:Name="HostBox" Style="{StaticResource PageInput}"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="端口" Style="{StaticResource WorkspaceNote}" Margin="0,0,0,6"/>
+                    <TextBox x:Name="PortBox" Style="{StaticResource PageInput}"/>
+                  </StackPanel>
                 </Grid>
-            </Border>
-
-            <!-- Right Column: Saved Proxy Presets Library + Quick Test Launch -->
-            <Grid Grid.Column="2">
-                <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="16"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-
-                <!-- Top Card: Saved Presets -->
-                <Border Style="{StaticResource SurfaceBorder}" Padding="20,18">
+                <DockPanel Margin="0,16,0,12">
+                  <ToggleButton DockPanel.Dock="Right" x:Name="Auth" Style="{StaticResource YTrayToggleSwitch}" Click="Input_Click" AutomationProperties.Name="代理认证"/>
+                  <TextBlock Text="认证" Style="{StaticResource WorkspaceTitle}"/>
+                  <TextBlock Text="用户名和密码随代理保存在本机" Margin="12,0,0,0" Style="{StaticResource WorkspaceNote}"/>
+                </DockPanel>
+                <UniformGrid x:Name="Credentials" Columns="2" Margin="0,0,0,12">
+                  <StackPanel Margin="0,0,6,0"><TextBlock Text="用户名" Style="{StaticResource WorkspaceNote}"/><TextBox x:Name="UsernameBox" Style="{StaticResource PageInput}"/></StackPanel>
+                  <StackPanel Margin="6,0,0,0"><TextBlock Text="密码" Style="{StaticResource WorkspaceNote}"/>
                     <Grid>
-                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="12"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                        <DockPanel>
-                            <TextBlock x:Name="PresetCountLabel" DockPanel.Dock="Right" Text="0 / 5" FontSize="11.5" Foreground="{DynamicResource TextTertiaryBrush}" VerticalAlignment="Center"/>
-                            <StackPanel>
-                                <TextBlock Text="常用代理预设库" Style="{StaticResource ProxySectionTitle}"/>
-                                <TextBlock Text="点击任一预设即可载入左侧编辑器并设为当前默认代理" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0"/>
-                            </StackPanel>
-                        </DockPanel>
-
-                        <Grid Grid.Row="2">
-                            <Border x:Name="RecentProxyEmpty" Style="{StaticResource SubtleCardBorder}" Padding="20">
-                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                                    <TextBlock Text="暂无保存的代理预设" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                                    <TextBlock Text="在左侧填写代理信息并点击「保存当前代理」，最多保留最近 5 组常用配置" Margin="0,5,0,0" FontSize="11.5" Foreground="{DynamicResource TextTertiaryBrush}" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="260"/>
-                                </StackPanel>
-                            </Border>
-
-                            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                <ItemsControl x:Name="RecentProxyList">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Tag="{Binding Preset}" MouseLeftButtonUp="SelectProxyRow_MouseLeftButtonUp"
-                                                    CornerRadius="9" BorderThickness="1" Margin="0,0,0,8" Padding="14,11" Cursor="Hand">
-                                                <Border.Style>
-                                                    <Style TargetType="Border">
-                                                        <Setter Property="Background" Value="{DynamicResource SurfaceMutedBrush}"/>
-                                                        <Setter Property="BorderBrush" Value="{DynamicResource HairlineBrush}"/>
-                                                        <Style.Triggers>
-                                                            <Trigger Property="IsMouseOver" Value="True">
-                                                                <Setter Property="Background" Value="{DynamicResource HoverBrush}"/>
-                                                                <Setter Property="BorderBrush" Value="{DynamicResource WindowBorderBrush}"/>
-                                                            </Trigger>
-                                                            <DataTrigger Binding="{Binding IsActive}" Value="True">
-                                                                <Setter Property="Background" Value="{DynamicResource BrandPaleBrush}"/>
-                                                                <Setter Property="BorderBrush" Value="{DynamicResource BrandOrangeBrush}"/>
-                                                            </DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </Border.Style>
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                                    <StackPanel VerticalAlignment="Center">
-                                                        <StackPanel Orientation="Horizontal">
-                                                            <Border Style="{StaticResource PillBadge}" Background="{DynamicResource SurfaceRaisedBrush}" Margin="0,0,8,0">
-                                                                <TextBlock Text="{Binding SchemeTitle}" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource BrandOrangeBrush}"/>
-                                                            </Border>
-                                                            <TextBlock Text="{Binding DisplayTitle}" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                            <Border Visibility="{Binding AuthVisibility}" Style="{StaticResource PillBadge}" Background="{DynamicResource SurfaceRaisedBrush}" Margin="7,0,0,0">
-                                                                <TextBlock Text="含认证" FontSize="10" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                                                            </Border>
-                                                        </StackPanel>
-                                                        <TextBlock Text="{Binding Address}" Margin="2,4,0,0" FontFamily="Cascadia Mono, Consolas" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                                                    </StackPanel>
-                                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                        <Button Tag="{Binding Preset}" Click="LaunchPreset_Click" Content="以此启动" Height="28" MinHeight="0" Padding="10,0" FontSize="11.5" Margin="0,0,6,0" Style="{StaticResource YTrayButton}"/>
-                                                        <Button Tag="{Binding Preset}" Click="RemoveProxy_Click" Style="{StaticResource YTrayDangerIconButton}" Width="28" Height="28" ToolTip="删除此代理预设">
-                                                            <Viewbox Width="14" Height="14"><Path Data="M 2.5 4.5 L 13.5 4.5 M 6 2.5 L 10 2.5 M 4.5 4.5 L 5.2 14 L 10.8 14 L 11.5 4.5 M 7 7 L 7.3 11.5 M 10 7 L 9.7 11.5" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.35" Fill="Transparent"/></Viewbox>
-                                                        </Button>
-                                                    </StackPanel>
-                                                </Grid>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </ScrollViewer>
-                        </Grid>
+                      <PasswordBox x:Name="PasswordInput" Style="{StaticResource ProxyPasswordInput}" Height="32"/>
+                      <TextBox x:Name="PasswordRevealBox" Style="{StaticResource PageInput}" Visibility="Collapsed" Padding="9,0,35,0"/>
+                      <Button HorizontalAlignment="Right" Style="{StaticResource PageLink}" ContentTemplate="{StaticResource ButtonGlyph}" Content="&#xE7B3;" Click="Reveal_Click" ToolTip="显示或隐藏密码"/>
                     </Grid>
-                </Border>
-
-                <!-- Bottom Card: Quick Verification Launch -->
-                <Border Grid.Row="2" Style="{StaticResource SurfaceBorder}" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="快速验证启动" Style="{StaticResource ProxySectionTitle}" Margin="0,0,0,10"/>
-                        <ComboBox x:Name="RuntimeCombo" Height="38" Margin="0,0,0,10"
-                                  AutomationProperties.AutomationId="ProxyRuntimeCombo"
-                                  PreviewMouseLeftButtonDown="ChoiceCombo_PreviewMouseLeftButtonDown">
-                            <ComboBox.ItemTemplate>
-                                <DataTemplate>
-                                    <Grid Height="28">
-                                        <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                        <Image Source="{Binding IconSource}" Width="21" Height="21" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
-                                        <TextBlock Grid.Column="1" Text="{Binding Runtime.DisplayTitle}" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock Grid.Column="2" Text="{Binding Runtime.VersionLabel}" Margin="8,0,0,0" FontSize="11" Foreground="{DynamicResource TextTertiaryBrush}" VerticalAlignment="Center"/>
-                                    </Grid>
-                                </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
-                        <Grid>
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="1.25*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                            <Button Content="无代理直连" Click="Direct_Click" Style="{StaticResource ProxyActionButton}"/>
-                            <Button Grid.Column="2" Content="使用当前代理启动" Click="Proxy_Click" Style="{StaticResource YTrayPrimaryButton}" Height="36" MinHeight="0" FontSize="12.5"/>
-                            <Button Grid.Column="4" Content="向导…" Click="Wizard_Click" Style="{StaticResource ProxyActionButton}" Padding="13,0"/>
-                        </Grid>
-                    </StackPanel>
-                </Border>
-            </Grid>
-        </Grid>
+                  </StackPanel>
+                </UniformGrid>
+                <Border Height="1" Background="{DynamicResource HairlineBrush}" Margin="-16,4,-16,12"/>
+                <DockPanel Margin="0,6,0,9"><TextBlock Text="连通性诊断" Style="{StaticResource WorkspaceTitle}"/><TextBlock Text="检测当前输入，不会更改默认网络" Style="{StaticResource WorkspaceNote}" Margin="12,0,0,0"/></DockPanel>
+                <DockPanel>
+                  <Button DockPanel.Dock="Right" x:Name="CheckButton" Click="Check_Click" Content="ϟ  检测连接" Margin="8,0,0,0" Style="{StaticResource PagePrimary}"/>
+                  <Grid><TextBox x:Name="CheckTargetBox" Style="{StaticResource PageInput}" AutomationProperties.Name="附加检测目标"/>
+                    <TextBlock x:Name="TargetHint" Text="附加检测目标（留空使用默认目标）" IsHitTestVisible="False" Style="{StaticResource WorkspaceNote}" Margin="10,0"/>
+                  </Grid>
+                </DockPanel>
+                <TextBlock x:Name="ProxyStatus" Style="{StaticResource WorkspaceNote}" Margin="0,10"/>
+                <UniformGrid Columns="4" x:Name="Stages"/>
+                <TextBlock Visibility="Collapsed" x:Name="StageNote" Style="{StaticResource WorkspaceNote}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                <ItemsControl x:Name="Results"><ItemsControl.ItemTemplate><DataTemplate>
+                  <DockPanel Margin="0,8,0,0" ToolTip="{Binding Message}">
+                    <TextBlock DockPanel.Dock="Right" Text="{Binding Result}" Foreground="{Binding Ink}" FontFamily="Consolas" Width="136" TextAlignment="Right"/>
+                    <ProgressBar DockPanel.Dock="Right" Width="70" Height="5" Value="{Binding Percent, Mode=OneWay}" Foreground="{Binding Ink}"/>
+                    <TextBlock Text="{Binding Target}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" Style="{StaticResource WorkspaceNote}"/>
+                  </DockPanel>
+                </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+              </StackPanel>
+              <Border Height="1" Background="{DynamicResource HairlineBrush}" Margin="0,14" Visibility="{Binding Visibility, ElementName=Editor}"/>
+              <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="12,0,0,0">
+                  <Button x:Name="CopyExit" Content="复制 IP" Visibility="Collapsed" Click="CopyExit_Click" Style="{StaticResource PageLink}" Margin="0,0,6,0"/>
+                  <Button x:Name="ExitButton" Click="CheckExit_Click" Style="{StaticResource WorkspaceAction}" Content="检测出口"/>
+                </StackPanel>
+                <StackPanel>
+                  <TextBlock Text="出口 IP" Style="{StaticResource WorkspaceTitle}"/>
+                  <TextBlock x:Name="ExitNote" Style="{StaticResource WorkspaceNote}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+                  <TextBlock x:Name="ExitResult" Visibility="Collapsed" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,5,0,0"/>
+                </StackPanel>
+              </DockPanel>
+              <TextBlock Text="使用情况" Style="{StaticResource WorkspaceTitle}" Margin="0,15,0,7"/>
+              <WrapPanel x:Name="Usage"/>
+            </StackPanel>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
     </Grid>
+  </DockPanel>
 </Page>

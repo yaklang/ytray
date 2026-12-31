@@ -115,75 +115,6 @@ final class DesktopFeedbackTests: XCTestCase {
         XCTAssertEqual(Set(definitions.compactMap { $0["name"] as? String }).count, definitions.count)
     }
 
-    @MainActor
-    func testInspectionResetDiscardsLateResultAndError() async throws {
-        let model = DesktopInspectionModel()
-        for fails in [false, true] {
-            let started = expectation(description: "Read started")
-            var resume: CheckedContinuation<[String: Any], Error>?
-            let pending = model.inspect("list_windows") {
-                try await withCheckedThrowingContinuation { continuation in
-                    resume = continuation
-                    started.fulfill()
-                }
-            }
-            await fulfillment(of: [started], timeout: 1)
-            XCTAssertTrue(model.isLoading)
-            model.reset()
-            if fails { resume?.resume(throwing: SystemControlError("Old session error")) }
-            else { resume?.resume(returning: ["structuredContent": ["windows": [["window_id": 99]], "text": "Old window"]]) }
-            await pending.value
-            XCTAssertTrue(model.windows.isEmpty)
-            XCTAssertTrue(model.observation.isEmpty)
-            XCTAssertTrue(model.error.isEmpty)
-            XCTAssertNil(model.screenshot)
-            XCTAssertFalse(model.isLoading)
-        }
-    }
-
-    @MainActor
-    func testReplacedInspectionCannotOverwriteNewResult() async throws {
-        let model = DesktopInspectionModel()
-        let started = expectation(description: "First read started")
-        var resume: CheckedContinuation<[String: Any], Never>?
-        let old = model.inspect("list_windows") {
-            await withCheckedContinuation { continuation in
-                resume = continuation
-                started.fulfill()
-            }
-        }
-        await fulfillment(of: [started], timeout: 1)
-        await model.inspect("list_windows") {
-            ["structuredContent": ["windows": [["window_id": 42]], "text": "Current window"]]
-        }.value
-        resume?.resume(returning: ["structuredContent": ["windows": [["window_id": 99]], "text": "Old window"]])
-        await old.value
-        XCTAssertEqual(model.windows.first?["window_id"] as? Int, 42)
-        XCTAssertTrue(model.observation.contains("Current window"))
-        XCTAssertFalse(model.observation.contains("Old window"))
-        XCTAssertFalse(model.isLoading)
-        model.reset()
-        XCTAssertTrue(model.observation.isEmpty)
-    }
-
-    @MainActor
-    func testResetBeforeInspectionStartsDoesNotCallBackend() async {
-        let model = DesktopInspectionModel()
-        var calls = 0
-        let pending = model.inspect("list_windows") { calls += 1; return [:] }
-        model.reset()
-        await pending.value
-        XCTAssertEqual(calls, 0)
-        XCTAssertFalse(model.isLoading)
-        await model.inspect("get_window_state") {
-            ["isError": true, "structuredContent": ["error_code": "stale_observation", "message": "Read the window again"]]
-        }.value
-        XCTAssertEqual(model.error, "stale_observation: Read the window again")
-        XCTAssertFalse(model.isLoading)
-        model.reset()
-        XCTAssertTrue(model.error.isEmpty)
-    }
-
     /// Export real native views without activating an app or reading/clicking the user's desktop.
     @MainActor
     func testExportNativeFeedbackPreviewWhenRequested() async throws {
@@ -218,7 +149,7 @@ final class DesktopFeedbackTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: scratch) }
         let store = InstanceStore(applicationDirectory: scratch, discoverSystemBrowsers: false)
         let mcp = YTrayMCPController(store: store, defaults: defaults)
-        let page = NSHostingView(rootView: SystemControlPage(controller: store.systemControl, mcp: mcp))
+        let page = NSHostingView(rootView: SystemControlPage(controller: store.systemControl, mcp: mcp, navigation: ManagerNavigation()))
         page.frame = CGRect(x: 0, y: 0, width: 820, height: 680)
         try await export(page, to: directory.appendingPathComponent("computer-control-page.png"))
     }

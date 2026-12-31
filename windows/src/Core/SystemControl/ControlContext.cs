@@ -11,6 +11,12 @@ namespace YTray.Core.SystemControl
     // Every response remains a complete snapshot. No deltas or per-client history.
     internal static class ControlContext
     {
+        // ValuePattern alone is insufficient. Even a window title bar
+        // can expose a writable value without being a text field.
+        internal static bool NoBackgroundInput(JArray? elements) => elements != null && elements.Count != 0
+            && !elements.OfType<JObject>().Any(e => Editable(e) && e.Value<bool>("background_input_candidate")
+                && !e.Value<bool>("offscreen") && e.Value<bool?>("enabled") != false);
+
         internal sealed class View
         {
             internal string Text = "", FocusText = "";
@@ -95,7 +101,7 @@ namespace YTray.Core.SystemControl
             var excerpt = passive.Count == 0 ? "" : "Text: " + string.Join(" | ", passive);
             var lines = new List<(int Index, string Text)>(); var used = 0; var limit = (full ? 30000 : 6000) - excerpt.Length - result.FocusText.Length - 1;
             foreach (var element in rows.OrderBy(e => Role(e) == "document" ? -1 : Rank(e) == -2 ? -2 : Role(e) == "text" ? 3 : Rank(e) == 3 ? 4 : Rank(e))) {
-                var line = Line(element, full, region != null);
+                var line = Line(element, full, region != null, result);
                 if (used + line.Length + 1 > limit) { result.Truncated = true; continue; }
                 lines.Add(((int?)element["element_index"] ?? -1, line)); used += line.Length + 1; result.Shown++;
             }
@@ -135,7 +141,8 @@ namespace YTray.Core.SystemControl
             bool SameFrame(JObject e) => ControlRegion.TryFrame(e["frame"] as JObject, out var a) && ControlRegion.TryFrame(focus["frame"] as JObject, out var b)
                 && Math.Abs(a.X - b.X) <= 3 && Math.Abs(a.Y - b.Y) <= 3 && Math.Abs(a.Width - b.Width) <= 3 && Math.Abs(a.Height - b.Height) <= 3;
             var exact = (matches.Length == 0 ? elements.Where(e => string.Equals((string?)e["role"], role, StringComparison.OrdinalIgnoreCase)) : matches).Where(SameFrame).ToArray();
-            var control = matches.Length == 1 ? matches[0] : exact.Length == 1 ? exact[0] : null;
+            // A query may omit the actual focused field and leave only its namesake.
+            var control = exact.Length == 1 ? exact[0] : null;
             result.FocusIndex = (int?)control?["element_index"];
             if (result.FocusIndex != null) result.Focus["element_index"] = result.FocusIndex;
             result.FocusText = "Focus: " + (result.FocusIndex != null ? "[" + result.FocusIndex + "]" : role + " " + JsonConvert.SerializeObject(Clip(label, 60)));
@@ -157,7 +164,7 @@ namespace YTray.Core.SystemControl
                 && (((string?)e["label"])?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
                     || ((string?)e["value"])?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0));
         }
-        private static bool Editable(JObject e) => Role(e) is "edit" or "combobox" or "textbox";
+        private static bool Editable(JObject e) => Role(e) is "edit" or "combobox" or "textbox" || e.Value<bool>("editable_value");
         private static int Priority(JObject e) => Editable(e) ? 0 : Role(e) is "button" or "checkbox" or "radiobutton" or "menuitem" ? 1 : Role(e) == "tabitem" ? 2 : 3;
         private static bool Visible(JObject e, JObject? viewport)
         {
@@ -169,22 +176,29 @@ namespace YTray.Core.SystemControl
             return w > 0 && h > 0 && x + w > left && y + h > top
                 && x < left + ((double?)viewport["width"] ?? double.MaxValue) && y < top + ((double?)viewport["height"] ?? double.MaxValue);
         }
-        private static string Line(JObject e, bool full, bool region)
+        private static string Line(JObject e, bool full, bool region, View result)
         {
             var label = Clip((string?)e["label"] ?? "", full ? 4000 : region && Role(e) == "text" ? 600 : 180);
             var line = "[" + e["element_index"] + "] " + ((string?)e["role"] ?? "Control");
             if (label.Length != 0) line += " " + JsonConvert.SerializeObject(label);
-            if (e["value"] != null && Role(e) != "document" && Role(e) != "hyperlink")
-                line += " = " + JsonConvert.SerializeObject(Clip((string)e["value"]!, full ? 8000 : 180));
+            if (e["value"] != null && (Role(e) != "document" || Editable(e)) && Role(e) != "hyperlink") {
+                var value = (string)e["value"]!;
+                var limit = full ? 8000 : 180;
+                line += " = " + JsonConvert.SerializeObject(Clip(value, limit, preserveWhitespace: Editable(e)));
+                if (Editable(e) && (value.Length > limit || e.Value<bool>("value_truncated"))) {
+                    result.Truncated = true;
+                    line += " value_truncated";
+                }
+            }
             foreach (var state in new[] { "checked", "selected", "expanded", "focused" })
                 if (e[state]?.Type == JTokenType.Boolean && (state != "focused" || e[state]!.Value<bool>())) line += " " + state + "=" + e[state]!.ToString(Formatting.None);
             if (e["enabled"]?.Value<bool>() == false) line += " disabled";
             return line;
         }
-        private static string Clip(string text, int length)
+        private static string Clip(string text, int length, bool preserveWhitespace = false)
         {
             if (length <= 0) return "";
-            text = Regex.Replace(text, @"\s+", " ").Trim();
+            if (!preserveWhitespace) text = Regex.Replace(text, @"\s+", " ").Trim();
             if (text.Length <= length) return text;
             if (char.IsHighSurrogate(text[length - 1])) length--;
             return text.Substring(0, length) + "…";

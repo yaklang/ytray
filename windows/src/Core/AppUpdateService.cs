@@ -90,6 +90,7 @@ namespace YTray.Core
         private NativeAppUpdater? _native;
         private DispatcherTimer? _timer;
         private bool _disposed;
+        internal Func<bool>? ConfirmPortableInstall { get; set; }
         internal Func<bool> CanInstall { get; set; } = () => false;
         internal Func<bool> AutomaticChecks { get; set; } = () => true;
         internal Func<Task> AutomaticCheckCompanion { get; set; } = () => Task.CompletedTask;
@@ -245,8 +246,7 @@ namespace YTray.Core
             if (!_enabled || _disposed || IsBusy) return;
             if (!CanInstall()) { SetPhase(AppUpdatePhase.Failed, "请先完成浏览器启动、组件安装或当前弹窗，再更新 YTray。"); return; }
             if (!File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "unins000.exe"))
-                && MessageBox.Show("当前为便携版。更新将安装到本机应用目录，保留实例和配置；原便携目录不会删除。", "更新 YTray？",
-                    MessageBoxButton.OKCancel, MessageBoxImage.Information) != MessageBoxResult.OK) return;
+                && ConfirmPortableInstall?.Invoke() != true) return;
             try
             {
                 if (_native == null) _native = new NativeAppUpdater(CurrentVersion, CanInstall, FinishNativeUpdate);

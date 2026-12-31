@@ -89,7 +89,8 @@ namespace YTray.Core
             if (application != null)
                 foreach (Window window in application.Windows)
                 {
-                    ApplyLocalPalette(window.Resources, dark ? DarkPalette : LightPalette);
+                    if (window.Resources.Contains("WidgetSurfaceBrush"))
+                        ApplyLocalPalette(window.Resources, dark ? DarkPalette : LightPalette);
                     window.InvalidateVisual();
                 }
             ThemeChanged?.Invoke(null, EventArgs.Empty);
@@ -147,26 +148,32 @@ namespace YTray.Core
         {
             foreach (var pair in FloatingBrushKeys)
             {
-                if (!(resources[pair.Value] is SolidColorBrush brush)) continue;
                 var color = (Color)ColorConverter.ConvertFromString(palette[pair.Key]);
-                if (brush.IsFrozen) resources[pair.Value] = new SolidColorBrush(color);
+                if (resources[pair.Value] is not SolidColorBrush brush || brush.IsFrozen)
+                    resources[pair.Value] = new SolidColorBrush(color);
                 else brush.Color = color;
             }
 
-            if (!(resources["WidgetSurfaceBrush"] is LinearGradientBrush surface)
-                || surface.GradientStops.Count < 2) return;
-            if (surface.IsFrozen)
+            var top = (Color)ColorConverter.ConvertFromString(palette["FloatingTopColor"]);
+            var bottom = (Color)ColorConverter.ConvertFromString(palette["FloatingBottomColor"]);
+            // WPF can freeze a resource immediately when it is assigned to an open window.
+            if (resources["WidgetSurfaceBrush"] is not LinearGradientBrush surface || surface.IsFrozen ||
+                surface.GradientStops.Count < 2 || surface.GradientStops[0].IsFrozen || surface.GradientStops[1].IsFrozen)
+                resources["WidgetSurfaceBrush"] = new LinearGradientBrush(top, bottom, 90);
+            else
             {
-                surface = surface.Clone();
-                resources["WidgetSurfaceBrush"] = surface;
+                surface.GradientStops[0].Color = top;
+                surface.GradientStops[1].Color = bottom;
             }
-            surface.GradientStops[0].Color = (Color)ColorConverter.ConvertFromString(palette["FloatingTopColor"]);
-            surface.GradientStops[1].Color = (Color)ColorConverter.ConvertFromString(palette["FloatingBottomColor"]);
         }
 
         private static readonly IReadOnlyDictionary<string, string> PaletteBrushKeys =
             new Dictionary<string, string>
             {
+                ["AccentFillColor"] = "AccentFillBrush",
+                ["AccentInkColor"] = "AccentInkBrush",
+                ["AccentHoverColor"] = "AccentHoverBrush",
+                ["AccentPressedColor"] = "AccentPressedBrush",
                 ["BrandPaleColor"] = "BrandPaleBrush",
                 ["AppBackgroundColor"] = "AppBackgroundBrush",
                 ["TitleBarColor"] = "TitleBarBrush",
@@ -182,6 +189,10 @@ namespace YTray.Core
                 ["WindowBorderColor"] = "WindowBorderBrush",
                 ["HoverColor"] = "HoverBrush",
                 ["PressedColor"] = "PressedBrush",
+                ["BrandOrangeColor"] = "BrandOrangeBrush",
+                ["SuccessColor"] = "SuccessBrush",
+                ["DangerColor"] = "DangerBrush",
+                ["StatusInkColor"] = "StatusInkBrush",
                 ["SuccessPaleColor"] = "SuccessPaleBrush",
                 ["DangerPaleColor"] = "DangerPaleBrush",
                 ["UpdatePaleColor"] = "UpdatePaleBrush",
@@ -191,6 +202,18 @@ namespace YTray.Core
         private static readonly IReadOnlyDictionary<string, string> FloatingBrushKeys =
             new Dictionary<string, string>
             {
+                ["FloatingComboColor"] = "WidgetComboBrush",
+                ["FloatingSwitchOffColor"] = "WidgetSwitchOffBrush",
+                ["FloatingSwitchOnColor"] = "WidgetSwitchOnBrush",
+                ["FloatingPlaceholderColor"] = "WidgetPlaceholderBrush",
+                ["FloatingAccentColor"] = "WidgetAccentBrush",
+                ["FloatingLaunchSecondaryColor"] = "WidgetLaunchSecondaryBrush",
+                ["FloatingAccentBorderColor"] = "WidgetAccentBorderBrush",
+                ["FloatingDangerColor"] = "WidgetDangerBrush",
+                ["FloatingDangerPaleColor"] = "WidgetDangerPaleBrush",
+                ["FloatingDangerBorderColor"] = "WidgetDangerBorderBrush",
+                ["FloatingSuccessColor"] = "WidgetSuccessBrush",
+                ["FloatingSuccessPaleColor"] = "WidgetSuccessPaleBrush",
                 ["FloatingRaisedColor"] = "WidgetRaisedBrush",
                 ["FloatingDeepColor"] = "WidgetDeepBrush",
                 ["FloatingInputColor"] = "WidgetInputBrush",
@@ -206,27 +229,47 @@ namespace YTray.Core
         private static readonly IReadOnlyDictionary<string, string> LightPalette =
             new Dictionary<string, string>
             {
+                ["AccentFillColor"] = "#C2410C",
+                ["AccentInkColor"] = "#FFFFFF",
+                ["AccentHoverColor"] = "#AD3A0B",
+                ["AccentPressedColor"] = "#983409",
                 ["BrandPaleColor"] = "#FFF1E6",
-                ["AppBackgroundColor"] = "#F5F6F8",
+                ["AppBackgroundColor"] = "#F6F7F9",
                 ["TitleBarColor"] = "#FAFBFC",
-                ["SidebarColor"] = "#F8F9FA",
+                ["SidebarColor"] = "#EDEFF2",
                 ["SurfaceColor"] = "#FFFFFFFF",
                 ["SurfaceRaisedColor"] = "#FFFFFFFF",
                 ["SurfaceMutedColor"] = "#F0F2F5",
                 ["InputColor"] = "#FFFFFFFF",
                 ["TextPrimaryColor"] = "#1A1D21",
                 ["TextSecondaryColor"] = "#5B616B",
-                ["TextTertiaryColor"] = "#8C939E",
+                ["TextTertiaryColor"] = "#69717D",
                 ["HairlineColor"] = "#E3E6EB",
                 ["WindowBorderColor"] = "#D0D5DD",
                 ["HoverColor"] = "#ECEEF2",
                 ["PressedColor"] = "#E2E5EB",
+                ["BrandOrangeColor"] = "#C2410C",
+                ["SuccessColor"] = "#16814C",
+                ["DangerColor"] = "#C53230",
+                ["StatusInkColor"] = "#117243",
                 ["SuccessPaleColor"] = "#E7F6EE",
                 ["DangerPaleColor"] = "#FDECEB",
                 ["UpdatePaleColor"] = "#FFF3C4",
                 ["UpdateTextColor"] = "#9A5A00",
                 ["FloatingTopColor"] = "#FFFBFCFD",
                 ["FloatingBottomColor"] = "#FFF5F6F8",
+                ["FloatingComboColor"] = "#F0F2F5",
+                ["FloatingSwitchOffColor"] = "#C7CCD6",
+                ["FloatingSwitchOnColor"] = "#F97324",
+                ["FloatingPlaceholderColor"] = "#8C939E",
+                ["FloatingAccentColor"] = "#F97324",
+                ["FloatingLaunchSecondaryColor"] = "#FFFFFF",
+                ["FloatingAccentBorderColor"] = "#E8C9B5",
+                ["FloatingDangerColor"] = "#DC4440",
+                ["FloatingDangerPaleColor"] = "#FDECEB",
+                ["FloatingDangerBorderColor"] = "#F5CECC",
+                ["FloatingSuccessColor"] = "#1F9256",
+                ["FloatingSuccessPaleColor"] = "#E6F5ED",
                 ["FloatingRaisedColor"] = "#FFFFFFFF",
                 ["FloatingDeepColor"] = "#FFF0F2F5",
                 ["FloatingInputColor"] = "#FFFFFFFF",
@@ -242,27 +285,47 @@ namespace YTray.Core
         private static readonly IReadOnlyDictionary<string, string> DarkPalette =
             new Dictionary<string, string>
             {
+                ["AccentFillColor"] = "#F97324",
+                ["AccentInkColor"] = "#1A1D21",
+                ["AccentHoverColor"] = "#FB8A47",
+                ["AccentPressedColor"] = "#FF9B61",
                 ["BrandPaleColor"] = "#3B2618",
-                ["AppBackgroundColor"] = "#121417",
+                ["AppBackgroundColor"] = "#101215",
                 ["TitleBarColor"] = "#15181C",
-                ["SidebarColor"] = "#16191E",
+                ["SidebarColor"] = "#14171B",
                 ["SurfaceColor"] = "#1A1E24",
                 ["SurfaceRaisedColor"] = "#20252C",
                 ["SurfaceMutedColor"] = "#15181D",
                 ["InputColor"] = "#161A20",
                 ["TextPrimaryColor"] = "#F1F3F5",
                 ["TextSecondaryColor"] = "#9EA5B0",
-                ["TextTertiaryColor"] = "#6C737F",
+                ["TextTertiaryColor"] = "#929BA8",
                 ["HairlineColor"] = "#2A3038",
                 ["WindowBorderColor"] = "#363D47",
                 ["HoverColor"] = "#232931",
                 ["PressedColor"] = "#2B323C",
+                ["BrandOrangeColor"] = "#F97324",
+                ["SuccessColor"] = "#58CF92",
+                ["DangerColor"] = "#FF8582",
+                ["StatusInkColor"] = "#73DDA2",
                 ["SuccessPaleColor"] = "#182D22",
                 ["DangerPaleColor"] = "#341F22",
                 ["UpdatePaleColor"] = "#463712",
                 ["UpdateTextColor"] = "#FFD166",
                 ["FloatingTopColor"] = "#FF1D2127",
                 ["FloatingBottomColor"] = "#FF171A1F",
+                ["FloatingComboColor"] = "#242932",
+                ["FloatingSwitchOffColor"] = "#4A5260",
+                ["FloatingSwitchOnColor"] = "#F97324",
+                ["FloatingPlaceholderColor"] = "#6C737F",
+                ["FloatingAccentColor"] = "#F97324",
+                ["FloatingLaunchSecondaryColor"] = "#252A33",
+                ["FloatingAccentBorderColor"] = "#4A3323",
+                ["FloatingDangerColor"] = "#F0524D",
+                ["FloatingDangerPaleColor"] = "#331E20",
+                ["FloatingDangerBorderColor"] = "#52282B",
+                ["FloatingSuccessColor"] = "#26B86D",
+                ["FloatingSuccessPaleColor"] = "#182E23",
                 ["FloatingRaisedColor"] = "#FF242931",
                 ["FloatingDeepColor"] = "#FF1E2229",
                 ["FloatingInputColor"] = "#FF15181D",

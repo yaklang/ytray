@@ -80,7 +80,7 @@ namespace YTray.Native
             private string _phase = "prepare", _description = "", _context = "";
             private bool _dirty = true;
             private Rectangle _bannerBounds;
-            private bool _disposed, _preview, _showEdges;
+            private bool _disposed, _preview, _showEdges, _showBanner;
             internal string? ActiveDescription => _timer.Enabled && _finished == 0 ? _description : null;
 
             internal OperationFeedback(OverlayWindow cursor)
@@ -88,7 +88,7 @@ namespace YTray.Native
                 _cursor = cursor; _timer.Tick += (_, __) => RenderSafely();
             }
             internal void Update(long id, string phase, IntPtr target, string description, string context, JObject? task,
-                bool showEdges, string? traceId, string? label)
+                bool showEdges, string? traceId, string? label, bool showBanner)
             {
                 if (id < _id || id == _id && _finished != 0) return;
                 var newOperation = id != _id;
@@ -109,6 +109,7 @@ namespace YTray.Native
                     else foreach (var edge in _edges) edge.Window.Stop();
                 }
                 _showEdges = showEdges;
+                _showBanner = showBanner;
                 if (target != IntPtr.Zero) _target = target;
                 if (description.Length != 0) _description = SingleLine(description, 110);
                 _calls.Clear();
@@ -176,7 +177,8 @@ namespace YTray.Native
                     layerAppeared |= !edge.Window.IsShown;
                     if (!edge.Window.Present(edge.Bounds, edgeOpacity)) throw new InvalidOperationException("Cannot present screen edge feedback");
                 }
-                layerAppeared |= PaintBanner(color, (byte)(255 * fade));
+                if (_showBanner) layerAppeared |= PaintBanner(color, (byte)(255 * fade));
+                else _banner.Stop();
                 if (layerAppeared) _cursor.RaiseCursor();
             }
             private static void PaintEdge(Edge edge, Color color)

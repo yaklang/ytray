@@ -57,9 +57,17 @@ namespace YTray.Core
             internal bool SuppressInstallOptions { get; set; }
             internal string? DeferredStartupURL { get; set; }
 
-            internal Task InitializeExtensionsAsync() => ExtensionPaths.Count == 0 ? Task.CompletedTask
-                : BrowserExtensionService.EnsureLoadedAsync(Instance.DebugPort, ExtensionPaths,
+            internal string? ExpectedWorkerVersion { get; set; }
+
+            internal async Task InitializeExtensionsAsync()
+            {
+                if (ExtensionPaths.Count == 0) return;
+                await BrowserExtensionService.EnsureLoadedAsync(Instance.DebugPort, ExtensionPaths,
                     LegacyExtensionLoadingExpected, _initialization.Token, SuppressInstallOptions);
+                if (ExpectedWorkerVersion != null)
+                    await BrowserEngineControl.VerifyWorkerAsync(Instance.DebugPort, ExpectedWorkerVersion,
+                        DeveloperModeEnabled(Instance.ProfilePath), _initialization.Token);
+            }
 
             internal bool EnvironmentConnected => Instance.SettingsSnapshot?.Environment?.RequiresPageEmulation != true
                 || _environmentSession?.IsConnected == true;
@@ -120,6 +128,9 @@ namespace YTray.Core
                 }
             }
         }
+
+        internal static bool IsValidCustomFlag(string flag) =>
+            flag.StartsWith("--", StringComparison.Ordinal) && !LaunchSettings.BlockedCustomPrefixes.Any(p => flag.StartsWith(p, StringComparison.Ordinal));
 
         internal static string BrowserUseFlags(string flags)
         {
@@ -211,8 +222,7 @@ namespace YTray.Core
                 {
                     var flag = line.Trim();
                     if (string.IsNullOrEmpty(flag)) continue;
-                    if (!flag.StartsWith("--")) throw new YTrayException(YTrayError.InvalidFlag, flag);
-                    if (LaunchSettings.BlockedCustomPrefixes.Any(p => flag.StartsWith(p)))
+                    if (!IsValidCustomFlag(flag))
                         throw new YTrayException(YTrayError.InvalidFlag, flag);
                     arguments.Add(flag);
                 }
@@ -237,8 +247,9 @@ namespace YTray.Core
                 .Where(plugin => plugin.Enabled && plugin.Name == ExtensionInstaller.ExtensionName)
                 .Select(ExtensionInstaller.ChromiumExtensionId)
                 .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
-            if (mode != LaunchMode.Isolated && managedInstanceId.HasValue
-                && "chrome-extension://" + managedExtensionId + "/" == BrowserUse.BrowserUseNativeHost.AllowedOrigin)
+            var managedBootstrap = mode != LaunchMode.Isolated && managedInstanceId.HasValue
+                && "chrome-extension://" + managedExtensionId + "/" == BrowserUse.BrowserUseNativeHost.AllowedOrigin;
+            if (managedBootstrap)
             {
                 // Chromium's legacy screenshot path can stall waiting for a hidden tab.
                 AddChromiumFeature(arguments, "--enable-features=", "CDPScreenshotNewSurface");
@@ -246,7 +257,11 @@ namespace YTray.Core
             if (deferExtensionStartup)
             {
                 if (restoreLastSession) arguments.Add("--restore-last-session");
-                arguments.Add("about:blank");
+                // The managed bootstrap gets its own disposable tab after
+                // restore. A positional URL would add a persistent tab on
+                // every launch. Other deferred paths still need a blank tab.
+                if (!restoreLastSession || !managedBootstrap || string.IsNullOrWhiteSpace(instanceBadge))
+                    arguments.Add("about:blank");
                 return arguments;
             }
             var managedExtensionLoaded = mode != LaunchMode.Isolated && managedInstanceId.HasValue
@@ -283,6 +298,30 @@ namespace YTray.Core
                 $"&startupProxy={Uri.EscapeDataString(string.IsNullOrWhiteSpace(proxyServer) ? "direct" : HTTPProxyAddress.Normalize(proxyServer))}" +
                 browserIdentity + (browserUseTicket == null ? "" : "&browserUseTicket=" + Uri.EscapeDataString(browserUseTicket)) +
                 "&" + connectionParameter + "=" + Uri.EscapeDataString(connection.ToWire().ToString(Newtonsoft.Json.Formatting.None));
+        }
+
+        internal static bool DeveloperModeEnabled(string profilePath)
+        {
+            // On Windows Chromium can move the UI switch into Secure Preferences.
+            // Read only the boolean. Never write or enable the switch.
+            foreach (var name in new[] { "Secure Preferences", "Preferences" })
+            {
+                var path = Path.Combine(profilePath, "Default", name);
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var reader = new JsonTextReader(new StreamReader(stream)) { CloseInput = true };
+                    while (reader.Read())
+                        if (reader.TokenType == JsonToken.Boolean && reader.Path == "extensions.ui.developer_mode")
+                            return reader.Value is true;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
+                {
+                    return false;
+                }
+            }
+            return false;
         }
 
         internal static void PreparePinnedExtensions(string profilePath, IEnumerable<BrowserPlugin> loadedPlugins,
@@ -530,7 +569,7 @@ namespace YTray.Core
                 LastPageTitle = restoring?.LastPageTitle,
                 LastPageURL = restoring?.LastPageURL,
                 DockBadge = normalizedBadge,
-                SettingsSnapshot = settings.Clone(),
+                SettingsSnapshot = settings.Snapshot(),
                 PluginIDs = plugins.Select(p => p.Id).ToList(),
                 AppUserModelId = expectedAumid,
             };
@@ -545,6 +584,9 @@ namespace YTray.Core
             return new LaunchResult(runningProcess, instance, taskbarController, logStream)
             {
                 ExtensionPaths = extensionPaths,
+                ExpectedWorkerVersion = restoring != null && runtime.Kind == BrowserKind.ChromeForTesting
+                    && managedPlugin != null && "chrome-extension://" + managedID + "/" == BrowserUse.BrowserUseNativeHost.AllowedOrigin
+                    && ExtensionInstaller.CompareVersions(managedPlugin.Version, "0.2.35") >= 0 ? managedPlugin.Version : null,
                 LegacyExtensionLoadingExpected = BrowserExtensionService.LegacyLoadingExpected(runtime),
                 SuppressInstallOptions = restoring == null,
                 DeferredStartupURL = extensionPaths.Count == 0 && launchSettings.Environment == null ? null : managedID == null ? startupURL

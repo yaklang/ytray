@@ -70,8 +70,7 @@ namespace YTray.Tests
             Assert.AreEqual(2, store.Plugins.Count);
             using var server = new ExtensionTestServer();
             store.Settings.HomeURL = server.DirectURL;
-            store.Settings.PresetProxyHost = "127.0.0.1";
-            store.Settings.PresetProxyPort = server.Port;
+            var endpoint = $"http://127.0.0.1:{server.Port}";
             var widget = new WidgetView(store);
             var prompts = 0;
             var accept = false;
@@ -91,8 +90,8 @@ namespace YTray.Tests
                 {
                     server.RequireAuthentication = mode == "proxy-auth";
                     store.Settings.HomeURL = server.RequireAuthentication ? server.ProxiedURL : server.DirectURL;
-                    store.Settings.PresetProxyUsername = server.RequireAuthentication ? ExtensionTestServer.Username : "";
-                    store.Settings.PresetProxyPassword = server.RequireAuthentication ? ExtensionTestServer.Password : "";
+                    store.RememberPresetProxy(new ProxyPreset(endpoint, "", server.RequireAuthentication ? ExtensionTestServer.Username : "",
+                        server.RequireAuthentication ? ExtensionTestServer.Password : ""), "");
                     widget.Show(); widget.Activate(); widget.RefreshAndMeasure();
                     if (mode == "direct") widget.DirectBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     else if (mode == "proxy-auth") widget.ProxyBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -173,8 +172,7 @@ namespace YTray.Tests
                 accept = false;
                 server.RequireAuthentication = true;
                 store.Settings.HomeURL = server.ProxiedURL;
-                store.Settings.PresetProxyUsername = ExtensionTestServer.Username;
-                store.Settings.PresetProxyPassword = ExtensionTestServer.Password;
+                store.RememberPresetProxy(new ProxyPreset(endpoint, "", ExtensionTestServer.Username, ExtensionTestServer.Password), "");
                 var beforeRequests = server.AuthenticatedRequests;
                 Assert.IsTrue(store.LaunchConfigured(true));
                 PumpUntil(() => !store.IsLaunching, TimeSpan.FromSeconds(45));

@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Interop;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using YTray.Core;
@@ -22,10 +23,12 @@ namespace YTray.Views
         private readonly LaunchAtLoginManager _launchAtLogin;
         private readonly AppUpdateService _updater = AppUpdateService.Shared;
         private readonly Dictionary<string, Page> _pageCache = new Dictionary<string, Page>();
+        private readonly DispatcherTimer _sessionExpiry = new DispatcherTimer();
         private bool _loaded;
         private bool _sidebarRefreshScheduled;
         private bool _updateRefreshScheduled;
-        private string? _currentPageTag;
+        private string? _lastError;
+        private readonly TimedFeedback _feedback = new();
 
         public ManagerView(InstanceStore store, LaunchAtLoginManager launchAtLogin)
         {
@@ -33,13 +36,33 @@ namespace YTray.Views
             Title = YTrayBuildInfo.ApplicationName;
             WindowChromeHelper.Attach(this);
             _store = store;
+            _sessionExpiry.Tick += (_, __) => RefreshSessionStatus();
             _launchAtLogin = launchAtLogin;
             Loaded += OnLoaded;
             Closed += OnClosed;
-            StateChanged += (s, e) =>
-                MaximizeIcon.Data = Geometry.Parse(WindowState == WindowState.Maximized
-                    ? "M 2.5 0.5 L 9.5 0.5 L 9.5 7.5 M 0.5 2.5 L 7.5 2.5 L 7.5 9.5 L 0.5 9.5 Z"
-                    : "M 0.5 0.5 L 9.5 0.5 L 9.5 9.5 L 0.5 9.5 Z");
+            LoginSwitch.DataContext = _launchAtLogin;
+            LoginSwitch.SetBinding(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty,
+                new System.Windows.Data.Binding("IsEnabled") { Mode = System.Windows.Data.BindingMode.OneWay });
+            StateChanged += (_, __) =>
+            {
+                bool zoomed = WindowState == WindowState.Maximized;
+                MaximizeIcon.Data = Geometry.Parse(zoomed ? "M2,0 V2 H0 M4,6 V4 H6" : "M0,3 V0 H3 M3,6 H6 V3");
+                MaximizeButton.ToolTip = zoomed ? "还原" : "放大";
+                AutomationProperties.SetName(MaximizeButton, (string)MaximizeButton.ToolTip);
+            };
+            WorkspaceLayout.Observe(this, layout =>
+            {
+                Resources["NavGroupMargin"] = layout.Short ? new Thickness(20, 9, 14, 5) : new Thickness(20, 16, 14, 6);
+            });
+            PreviewKeyDown += HandleKeys;
+            CreateView.Closed += (_, __) => CloseSheet();
+            CreateView.Launched += (_, __) => ShowIdentities();
+            CreateView.ConfigureBrowser += (_, __) => NavigateTo("runtimes");
+            Results.PreviewMouseLeftButtonUp += (_, e) =>
+            {
+                if (ItemsControl.ContainerFromElement(Results, e.OriginalSource as DependencyObject) is ListBoxItem item)
+                    ExecuteChoice(item.Content as Choice);
+            };
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -56,31 +79,35 @@ namespace YTray.Views
             if (!_loaded)
             {
                 _loaded = true;
-                NavQuick.IsSelected = true;
-                ShowPage("overview");
+                if (NavList.SelectedItem == null) NavInstances.IsSelected = true;
+                else ShowPage((ListBoxItem)NavList.SelectedItem);
                 _store.PropertyChanged += OnStorePropertyChanged;
+                _store.Instances.CollectionChanged += InstancesChanged;
                 _store.SystemControl.PropertyChanged += OnStorePropertyChanged;
                 _updater.PropertyChanged += OnUpdaterPropertyChanged;
-                ThemeManager.ThemeChanged += OnThemeChanged;
             }
-            RefreshSidebarStatus();
+            RefreshStatusBar();
             RefreshUpdateControls();
         }
 
         private void OnClosed(object? sender, EventArgs e)
         {
+            _sessionExpiry.Stop();
+            _store.Instances.CollectionChanged -= InstancesChanged;
             _store.PropertyChanged -= OnStorePropertyChanged;
             _store.SystemControl.PropertyChanged -= OnStorePropertyChanged;
             _updater.PropertyChanged -= OnUpdaterPropertyChanged;
-            ThemeManager.ThemeChanged -= OnThemeChanged;
+            SettingsFrame.Content = null;
             ContentFrame.Content = null;
             _pageCache.Clear();
         }
 
-        private void OnThemeChanged(object? sender, EventArgs e) => RefreshStatusBar();
-
         private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (e.PropertyName == nameof(InstanceStore.Activities)) {
+                if (IsLoaded) RefreshSessionStatus();
+                return;
+            }
             if (!IsLoaded) return;
             if (_sidebarRefreshScheduled) return;
             _sidebarRefreshScheduled = true;
@@ -94,8 +121,6 @@ namespace YTray.Views
                 }
             }), DispatcherPriority.Background);
         }
-
-        private void RefreshSidebarStatus() => RefreshStatusBar();
 
         private void OnUpdaterPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
@@ -202,75 +227,52 @@ namespace YTray.Views
                 : "更新清单：" + _store.ExtensionManifest.UpdatedAt;
         }
 
+        private void InstancesChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e) =>
+            OnStorePropertyChanged(sender, new PropertyChangedEventArgs(nameof(InstanceStore.Instances)));
+
+        private void RefreshSessionStatus()
+        {
+            _sessionExpiry.Stop();
+            var actions = _store.RecentBrowserActions();
+            var sessions = actions.GroupBy(a => a.ClientId).ToList();
+            SessionBadge.Visibility = sessions.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            NavMcpDot.Visibility = sessions.Count == 0 && _store.IsMcpAvailable ? Visibility.Visible : Visibility.Collapsed;
+            if (sessions.Count == 0) return;
+            McpCount.Text = $"{sessions.Count} 个会话";
+            var deadline = sessions.Min(group => group.Max(a => a.Timestamp)).AddMinutes(1);
+            _sessionExpiry.Interval = TimeSpan.FromMilliseconds(Math.Max(100, (deadline - DateTime.Now).TotalMilliseconds));
+            _sessionExpiry.Start();
+        }
+
         private void RefreshStatusBar()
         {
             var count = _store.RunningInstances.Count;
-            StatusEnvironment.Text = count == 0 ? "运行环境正常" : $"{count} 个实例运行中";
-            RunningDot.Opacity = count == 0 ? 0.45 : 1;
-            if (NavInstancesBadge != null)
+            StatusEnvironment.Text = $"{count} 个运行中";
+            InstancesCount.Text = _store.Instances.Count.ToString();
+            RunningCount.Text = count.ToString();
+            SleepingCount.Text = (_store.Instances.Count - count).ToString();
+            RefreshSessionStatus();
+            NavSystemDot.Visibility = _store.SystemControl.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            NewButton.IsEnabled = !_store.IsLaunching;
+            NewTitle.Text = _store.IsLaunching ? "正在启动…" : "新建身份";
+            if (_lastError != _store.ErrorMessage)
             {
-                NavInstancesBadge.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
-                NavInstancesBadgeText.Text = count.ToString();
+                _lastError = _store.ErrorMessage;
+                if (!string.IsNullOrEmpty(_lastError)) Notify(_lastError!);
             }
-            if (NavSystemDot != null)
-                NavSystemDot.Visibility = _store.SystemControl.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
-            var runtime = _store.DefaultRuntime;
-            StatusRuntime.Text = runtime == null
-                ? "暂无默认浏览器"
-                : $"{runtime.DisplayTitle} {runtime.VersionLabel}";
-            StatusBrowserCount.Text = $"可用浏览器 {_store.Runtimes.Count}";
-            StatusPluginCount.Text = $"插件 {_store.Plugins.Count}";
-            var proxy = _store.Settings.PresetProxyServer;
-            if (string.IsNullOrWhiteSpace(proxy)) proxy = LaunchSettings.DefaultPresetProxyServer;
-            StatusProxy.Text = "HTTP 代理 " + proxy.Replace("http://", "").Replace("https://", "");
-            StatusDebug.Text = "调试基址 127.0.0.1";
-            StatusLogsButton.ToolTip = "打开诊断日志\n" + DiagnosticLog.MainLogPath;
-            RefreshThemeControls();
         }
 
-        private void RefreshThemeControls()
-        {
-            if (ThemeButtonIcon == null) return;
-            var preference = _store.Settings.ThemePreference;
-            ThemeButtonIcon.Data = (Geometry)FindResource(preference == AppThemePreference.System
-                ? "ThemeSystemIcon"
-                : preference == AppThemePreference.Dark ? "ThemeDarkIcon" : "ThemeLightIcon");
-            ThemeButton.ToolTip = preference == AppThemePreference.System
-                ? $"外观主题 · 跟随系统（{(ThemeManager.IsDark ? "深色" : "浅色")}）"
-                : $"外观主题 · {(preference == AppThemePreference.Dark ? "深色" : "浅色")}";
+        private void Notify(string message) =>
+            _feedback.Show(Notice, NoticeText, message, 4600);
 
-            SystemThemeCheck.Visibility = preference == AppThemePreference.System ? Visibility.Visible : Visibility.Hidden;
-            LightThemeCheck.Visibility = preference == AppThemePreference.Light ? Visibility.Visible : Visibility.Hidden;
-            DarkThemeCheck.Visibility = preference == AppThemePreference.Dark ? Visibility.Visible : Visibility.Hidden;
-            ApplyThemeChoiceBackground(SystemThemeButton, preference == AppThemePreference.System);
-            ApplyThemeChoiceBackground(LightThemeButton, preference == AppThemePreference.Light);
-            ApplyThemeChoiceBackground(DarkThemeButton, preference == AppThemePreference.Dark);
-        }
+        private void DismissNotice_Click(object sender, RoutedEventArgs e) => _feedback.Hide();
 
-        private static void ApplyThemeChoiceBackground(Button button, bool selected)
-        {
-            button.SetResourceReference(BackgroundProperty, selected ? "BrandPaleBrush" : "SurfaceRaisedBrush");
-        }
+        private void VersionButton_Click(object sender, RoutedEventArgs e) => OpenUpdates();
 
-        private void ThemeButton_Click(object sender, RoutedEventArgs e)
+        internal async void OpenUpdates()
         {
-            RefreshThemeControls();
-            ThemePopup.IsOpen = !ThemePopup.IsOpen;
-        }
-
-        private void ThemeChoice_Click(object sender, RoutedEventArgs e)
-        {
-            if (!(sender is Button button) || !(button.Tag is string raw)
-                || !Enum.TryParse(raw, out AppThemePreference preference)) return;
-            _store.SetThemePreference(preference);
-            ThemePopup.IsOpen = false;
-            RefreshSidebarStatus();
-        }
-
-        private async void VersionButton_Click(object sender, RoutedEventArgs e)
-        {
-            UpdatePopup.IsOpen = !UpdatePopup.IsOpen;
-            if (!UpdatePopup.IsOpen) return;
+            if (UpdatePopup.IsOpen) return;
+            UpdatePopup.IsOpen = true;
             RefreshUpdateControls();
             await System.Threading.Tasks.Task.WhenAll(
                 _updater.CheckAsync(), _store.RefreshExtensionManifestAsync());
@@ -312,58 +314,298 @@ namespace YTray.Views
 
         private void Nav_Selected(object sender, RoutedEventArgs e)
         {
-            if (!_loaded) return;
-            if (sender is ListBoxItem item && item.Tag is string tag) ShowPage(tag);
+            if (_loaded && sender is ListBoxItem item) ShowPage(item);
         }
 
-        private void ShowPage(string tag)
+        private void ShowPage(ListBoxItem item)
         {
-            tag = string.IsNullOrWhiteSpace(tag) ? "overview" : tag;
-            if (_currentPageTag == tag && ContentFrame.Content != null) return;
-            if (!_pageCache.TryGetValue(tag, out var page))
+            var tag = (string)item.Tag;
+            ToolbarTitle.Text = tag switch
             {
-                switch (tag)
+                "launch" or "plugins" or "environments" => "资源库",
+                "mcp" or "system" or "activity" => "自动化",
+                _ => AutomationProperties.GetName(item)
+            };
+            var key = tag is "running" or "sleeping" or "production" or "testing" ? "instances" : tag;
+            if (!_pageCache.TryGetValue(key, out var page))
+            {
+                page = key switch
                 {
-                    case "runtimes": page = new RuntimePage(_store); break;
-                    case "environments": page = new BrowserEnvironmentPage(_store); break;
-                    case "settings":
-                    case "startup":
-                        tag = "settings";
-                        page = new SettingsPage(_store, _launchAtLogin);
-                        break;
-                    case "instances": page = new InstancesPage(_store); break;
-                    case "launch": page = new ProxyLaunchPage(_store); break;
-                    case "plugins": page = new PluginsPage(_store); break;
-                    case "mcp": page = new McpPage(_store); break;
-                    case "system": page = new SystemControlPage(_store); break;
-                    default: page = new QuickLaunchPage(_store); tag = "overview"; break;
-                }
-                _pageCache[tag] = page;
+                    "runtimes" => new RuntimePage(_store),
+                    "environments" => new BrowserEnvironmentPage(_store),
+                    "launch" => new ProxyLaunchPage(_store),
+                    "plugins" => new PluginsPage(_store),
+                    "mcp" => new McpPage(_store),
+                    "system" => new SystemControlPage(_store),
+                    "activity" => new ActivityPage(_store),
+                    _ => new InstancesPage(_store)
+                };
+                _pageCache[key] = page;
             }
-            _currentPageTag = tag;
-            ContentFrame.Content = page;
+            if (page is ActivityPage activity) activity.Filter(null);
+            if (page is InstancesPage identities) identities.SetFilter(tag);
+            if (ContentFrame.Content != page) ContentFrame.Content = page;
         }
 
         public void NavigateTo(string tag)
         {
-            if (string.Equals(tag, "settings", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(tag, "startup", StringComparison.OrdinalIgnoreCase))
+            if (!CloseSheet()) return;
+            if (tag == "settings")
             {
-                NavSettings.IsSelected = true;
-                ShowPage("settings");
+                SettingsFrame.Content = new SettingsPage(_store, _launchAtLogin);
+                ShowSheet(SettingsSheet);
                 return;
             }
-            if (string.Equals(tag, "plugins", StringComparison.OrdinalIgnoreCase))
-                NavPlugins.IsSelected = true;
-            else if (string.Equals(tag, "mcp", StringComparison.OrdinalIgnoreCase))
-                NavMcp.IsSelected = true;
-            else if (string.Equals(tag, "system", StringComparison.OrdinalIgnoreCase))
-                NavSystem.IsSelected = true;
-            else if (string.Equals(tag, "runtimes", StringComparison.OrdinalIgnoreCase))
-                NavRuntimes.IsSelected = true;
-            else if (string.Equals(tag, "launch", StringComparison.OrdinalIgnoreCase))
-                NavLaunch.IsSelected = true;
-            ShowPage(tag);
+            var item = NavList.Items.OfType<ListBoxItem>().FirstOrDefault(i =>
+                string.Equals(i.Tag as string, tag, StringComparison.OrdinalIgnoreCase)) ?? NavInstances;
+            item.IsSelected = true;
+        }
+
+        internal void ShowActivity(BrowserInstance instance)
+        {
+            NavigateTo("activity");
+            if (_pageCache.TryGetValue("activity", out var page) && page is ActivityPage activity) activity.Filter(instance);
+        }
+
+        private void ShowIdentities()
+        {
+            NavigateTo("instances");
+            if (_pageCache.TryGetValue("instances", out var page) && page is InstancesPage identities)
+                identities.SelectIdentity(_store.LaunchingInstanceID);
+        }
+
+        private void Login_Click(object sender, RoutedEventArgs e)
+        {
+            var enable = LoginSwitch.IsChecked == true;
+            if (!enable) LoginSwitch.IsChecked = _launchAtLogin.IsEnabled;
+            if (enable || WorkspaceDialog.ConfirmDisableStartup(this))
+            {
+                if (!_launchAtLogin.SetEnabled(enable)) Notify(_launchAtLogin.ErrorMessage ?? "开机启动设置失败");
+            }
+            LoginSwitch.SetCurrentValue(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty, _launchAtLogin.IsEnabled);
+        }
+
+        private IInputElement? _previousFocus;
+
+        internal void ShowTools(McpService? service, Newtonsoft.Json.Linq.JArray[]? groups = null)
+        {
+            if (!CloseSheet()) return;
+            var catalog = new ToolCatalogView(groups ?? ToolCatalogView.GetTools(_store), service);
+            ToolsSheet.Child = catalog;
+            ShowSheet(ToolsSheet);
+            catalog.ToolSearch.Focus();
+        }
+
+        internal bool ShowConfirmation(Window dialog)
+        {
+            var visibility = Overlay.Visibility;
+            var background = Scrim.Background;
+            var layer = Panel.GetZIndex(Scrim);
+            try
+            {
+                Overlay.Visibility = Visibility.Visible;
+                Scrim.Background = (Brush)FindResource("WorkspaceScrim");
+                Panel.SetZIndex(Scrim, 1);
+                return dialog.ShowDialog() == true;
+            }
+            finally
+            {
+                Panel.SetZIndex(Scrim, layer);
+                Scrim.Background = background;
+                Overlay.Visibility = visibility;
+            }
+        }
+
+        private void ShowSheet(Border sheet)
+        {
+            _previousFocus = Keyboard.FocusedElement;
+            Overlay.Visibility = sheet.Visibility = Visibility.Visible;
+            ContentFrame.IsEnabled = NavList.IsEnabled = false;
+            Scrim.Background = sheet == CreateSheet ? Brushes.Transparent : (Brush)FindResource("WorkspaceScrim");
+            sheet.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
+        }
+
+        internal bool CloseSheet()
+        {
+            if (Overlay.Visibility != Visibility.Visible) return true;
+            if (SettingsFrame.Content is SettingsPage settings && !settings.Commit()) return false;
+            UpdatePopup.IsOpen = false;
+            SettingsFrame.Content = null;
+            ToolsSheet.Child = null;
+            ToolsSheet.Visibility = Commands.Visibility = CreateSheet.Visibility = SettingsSheet.Visibility = Overlay.Visibility = Visibility.Collapsed;
+            ContentFrame.IsEnabled = NavList.IsEnabled = true;
+            if (_previousFocus?.Focus() != true) SearchButton.Focus();
+            _previousFocus = null;
+            return true;
+        }
+
+        private void Scrim_MouseDown(object sender, MouseButtonEventArgs e) => CloseSheet();
+        private void Running_Click(object sender, RoutedEventArgs e) => NavigateTo("running");
+        private void Search_Click(object sender, RoutedEventArgs e) => OpenCommands();
+        private void New_Click(object sender, RoutedEventArgs e) => OpenNew();
+        internal void OpenNew(bool fromTemplate = false)
+        {
+            if (_store.IsLaunching || !CloseSheet()) return;
+            CreateView.Prepare(_store);
+            ShowSheet(CreateSheet);
+            CreateView.FocusInput(fromTemplate);
+        }
+
+        private void NewMenu_Click(object sender, RoutedEventArgs e)
+        {
+            var menu = new ContextMenu { PlacementTarget = (Button)sender };
+            void Add(string title, Action action)
+            {
+                var entry = new MenuItem { Header = title };
+                entry.Click += (_, __) => action();
+                menu.Items.Add(entry);
+            }
+            Add("以直连启动", () => LaunchNow(null));
+            foreach (var proxy in _store.Settings.RecentProxyPresets)
+                Add("使用代理启动 · " + proxy.MenuTitle, () => LaunchNow(proxy));
+            Add("从模板新建…", () => OpenNew(true));
+            Add("高级向导…", Wizard);
+            menu.IsOpen = true;
+        }
+
+        private void Wizard()
+        {
+            if (new CustomLaunchWizard(_store) { Owner = this }.ShowDialog() == true) ShowIdentities();
+        }
+
+        private void LaunchNow(ProxyPreset? proxy)
+        {
+            if (_store.LaunchConfigured(proxy != null, proxy)) ShowIdentities();
+        }
+
+        private sealed class Choice
+        {
+            public string Name { get; }
+            public string Hint { get; }
+            public Brush Fill { get; }
+            public Brush Ink { get; }
+            public string Symbol { get; }
+            public Action Run { get; }
+
+            public Choice(string name, string hint, Action action, string? badge = null)
+            {
+                Name = name;
+                Hint = hint;
+                Run = action;
+                Symbol = badge ?? "→";
+                Fill = badge == null ? Brushes.Transparent : BrowserIdentityColor.Brush(badge);
+                Ink = badge == null ? (Brush)Application.Current.FindResource("TextSecondaryBrush") : BrowserIdentityColor.Brush(badge, true);
+            }
+        }
+
+        internal void OpenCommands()
+        {
+            if (!CloseSheet()) return;
+            ShowSheet(Commands);
+            Query.Clear();
+            RefreshCommands();
+            Query.Focus();
+        }
+
+        private void Query_Changed(object sender, TextChangedEventArgs e) => RefreshCommands();
+
+        private void RefreshCommands()
+        {
+            var query = Query.Text.Trim();
+            bool Match(string? value) => value?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+            var items = new List<Choice>();
+            foreach (var instance in _store.Instances.OrderByDescending(i => i.Status == InstanceStatus.Running))
+            {
+                if (!Match(instance.Name) && !Match(instance.LastPageTitle) && !Match(instance.LastPageURL)
+                    && !Match(instance.StartURL) && !Match(instance.DockBadge) && !Match(instance.RuntimeName) && instance.Tags?.Any(Match) != true) continue;
+                items.Add(new Choice(instance.Name, instance.Status == InstanceStatus.Running ? "聚焦窗口" : "启动身份", () =>
+                {
+                    var current = _store.Instances.FirstOrDefault(i => i.Id == instance.Id);
+                    if (current == null) return;
+                    if (current.Status == InstanceStatus.Running) _store.Focus(current);
+                    else _store.RestoreHistory(current);
+                }, instance.DockBadge));
+            }
+            void Add(string name, string hint, Action action)
+            {
+                if (Match(name)) items.Add(new Choice(name, hint, action));
+            }
+            Add("新建身份", "Ctrl N", () => OpenNew());
+            Add("以直连启动", "新身份", () => LaunchNow(null));
+            Add("高级向导", "自定义启动", Wizard);
+            if (_store.Instances.Any(x => x.Status == InstanceStatus.Running))
+                Add("停止全部运行中的身份", "需要确认", () =>
+                {
+                    var running = _store.Instances.Where(x => x.Status == InstanceStatus.Running).ToList();
+                    if (running.Count == 0 || !WorkspaceDialog.Confirm(this, $"停止 {running.Count} 个运行中的身份？未保存的页面内容可能丢失。",
+                        "全部停止", "全部停止")) return;
+                    foreach (var instance in running) _store.Stop(instance);
+                });
+            foreach (var proxy in _store.Settings.RecentProxyPresets)
+                Add("使用代理启动 · " + proxy.MenuTitle, "新身份", () => LaunchNow(proxy));
+            Add("复制运行中的 MCP 配置", "自动化", CopyMcp);
+            Add("打开诊断日志", "诊断", () => StatusLogs_Click(this, new RoutedEventArgs()));
+            Add("设置", "Ctrl ,", () => NavigateTo("settings"));
+            foreach (var link in NavList.Items.OfType<ListBoxItem>().Where(i => i.Tag != null))
+                Add(AutomationProperties.GetName(link), "前往", () => NavigateTo((string)link.Tag));
+            Results.ItemsSource = items;
+            Results.SelectedIndex = items.Count == 0 ? -1 : 0;
+        }
+
+        private async void CopyMcp()
+        {
+            var copied = await McpClipboard.TryCopyAsync(this, () => McpConfiguration.Combine(_store.IsMcpAvailable,
+                _store.SystemControl.ConfigurationJSON, _store.BrowserUseConfiguration).Configuration);
+            Notify(copied == true ? "已复制 MCP 配置" : copied == false ? McpClipboard.FailureMessage : "暂无运行中的 MCP 服务");
+        }
+
+        private void ExecuteChoice(Choice? choice)
+        {
+            if (choice != null && CloseSheet()) choice.Run();
+        }
+
+        private void HandleKeys(object sender, KeyEventArgs e)
+        {
+            if (Overlay.IsVisible)
+            {
+                if (e.Key == Key.Escape) e.Handled = CloseSheet();
+                else if (Commands.IsVisible)
+                {
+                    if (e.Key == Key.Enter) ExecuteChoice(Results.SelectedItem as Choice);
+                    else if ((e.Key == Key.Up || e.Key == Key.Down) && Results.Items.Count > 0)
+                    {
+                        var count = Results.Items.Count;
+                        Results.SelectedIndex = (Results.SelectedIndex + (e.Key == Key.Down ? 1 : -1) + count) % count;
+                        Results.ScrollIntoView(Results.SelectedItem);
+                    }
+                    else return;
+                    e.Handled = true;
+                }
+                return;
+            }
+            if (Keyboard.Modifiers != ModifierKeys.Control) return;
+            switch (e.Key)
+            {
+                case Key.K: OpenCommands(); break;
+                case Key.N: OpenNew(); break;
+                case Key.OemComma: NavigateTo("settings"); break;
+                case Key.D0: NavActivity.IsSelected = true; break;
+                case >= Key.D1 and <= Key.D9:
+                    if (!SelectShortcut(e.Key - Key.D1)) return;
+                    break;
+                default: return;
+            }
+            e.Handled = true;
+        }
+
+        internal bool SelectShortcut(int index)
+        {
+            var item = NavList.Items.OfType<ListBoxItem>()
+                .Where(i => i.Tag is string key && key != "production" && key != "testing" && i.Visibility == Visibility.Visible)
+                .ElementAtOrDefault(index);
+            if (item == null) return false;
+            item.IsSelected = true;
+            return true;
         }
 
         private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
@@ -371,24 +613,17 @@ namespace YTray.Views
             WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
         private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
-        private void StatusSettings_Click(object sender, RoutedEventArgs e)
-        {
-            NavSettings.IsSelected = true;
-            ShowPage("settings");
-        }
+        private void StatusSettings_Click(object sender, RoutedEventArgs e) => NavigateTo("settings");
 
-        private void StatusLogs_Click(object sender, RoutedEventArgs e)
+        internal void StatusLogs_Click(object sender, RoutedEventArgs e)
         {
             if (DiagnosticLog.TryOpen(out var openedPath, out var error))
             {
-                StatusLogsButton.ToolTip = "已打开\n" + openedPath;
+                if (sender is Button button) button.ToolTip = "已打开\n" + openedPath;
                 return;
             }
-            MessageBox.Show(
-                error ?? "无法打开诊断日志。",
-                "YTray 诊断日志",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
+            WorkspaceDialog.Alert(null, error ?? "无法打开诊断日志。",
+                "YTray 诊断日志");
         }
     }
 }

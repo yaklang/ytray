@@ -23,7 +23,13 @@ namespace YTray.Core
         private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
         private Task? _listener;
 
-        internal NativeControlServer(InstanceStore store) => _store = store;
+        private readonly Func<bool>? _confirmComputerControl;
+
+        internal NativeControlServer(InstanceStore store, Func<bool>? confirmComputerControl = null)
+        {
+            _store = store;
+            _confirmComputerControl = confirmComputerControl;
+        }
 
         internal void Start() => _listener = Task.Run(ListenAsync);
 
@@ -221,8 +227,7 @@ namespace YTray.Core
                     break;
                 case "computer":
                     if (enabled && !_store.SystemControl.IsEnabled &&
-                        MessageBox.Show("允许 Memfit 启用 YTray 电脑控制？", "YTray", MessageBoxButton.YesNo,
-                            MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                        _confirmComputerControl?.Invoke() != true)
                         throw new InvalidOperationException("YTray 电脑控制未获授权");
                     await _store.SetComputerControlEnabledAsync(enabled);
                     break;

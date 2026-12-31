@@ -12,6 +12,25 @@ namespace YTray.Tests
     public class ControlContextTests
     {
         [TestMethod, TestCategory("ControlProtocol")]
+        public void BackgroundInputRequiresEvidenceBeyondLabelsAndControlType()
+        {
+            var pane = new JObject { ["role"] = "Pane", ["label"] = "private" };
+            var edit = new JObject { ["role"] = "Edit", ["value"] = "private" };
+            var caption = new JObject { ["role"] = "TitleBar", ["background_input_candidate"] = true };
+            var rows = new JArray(pane, edit, caption);
+            Assert.IsFalse(ControlContext.NoBackgroundInput(null));
+            Assert.IsFalse(ControlContext.NoBackgroundInput(new JArray()));
+            Assert.IsTrue(ControlContext.NoBackgroundInput(rows));
+            edit["background_input_candidate"] = true;
+            Assert.IsFalse(ControlContext.NoBackgroundInput(rows));
+            edit["offscreen"] = true;
+            Assert.IsTrue(ControlContext.NoBackgroundInput(rows));
+            edit["offscreen"] = false;
+            edit["enabled"] = false;
+            Assert.IsTrue(ControlContext.NoBackgroundInput(rows));
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
         public void RegionChecksChildBoundsIndependentlyAndPreservesFocusAndLinkDetails()
         {
             var source = JObject.Parse(@"{'window_bounds':{'x':-800,'y':100,'width':800,'height':600},'screenshot_width':400,'screenshot_height':300}");
@@ -48,6 +67,47 @@ namespace YTray.Tests
         private static JObject Page(params JObject[] elements) => new JObject {
             ["window_bounds"] = new JObject { ["x"] = 10, ["y"] = 20, ["width"] = 640, ["height"] = 480 }, ["elements"] = new JArray(elements)
         };
+        [TestMethod, TestCategory("ControlProtocol")]
+        public void OnlyConfirmedDocumentMarkersAreOmitted()
+        {
+            Assert.AreEqual("line\r", WindowsControlEngine.ConfirmFieldText("line\r\r", "line\r"));
+            Assert.AreEqual("", WindowsControlEngine.ConfirmFieldText("\r", ""));
+            foreach (var other in new string?[] { null, "line\r", "line\n", "last", "lin" })
+                Assert.AreEqual("line\r", WindowsControlEngine.ConfirmFieldText("line\r", other));
+            var doc = Element(7, "Document", "Notes");
+            doc["value"] = "part  3\rNext";
+            Assert.IsFalse(ControlContext.Format(Page(doc)).Text.Contains("part"));
+            doc["editable_value"] = true;
+            StringAssert.Contains(ControlContext.Format(Page(doc)).Text, "part  3\\rNext");
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
+        public void EditableValuesKeepWhitespaceAndReportPartialReadback()
+        {
+            var field = Element(12, "Edit", "Reference");
+            field["value"] = "  A  B\t42\r\n  next  ";
+            var view = ControlContext.Format(Page(field));
+            StringAssert.Contains(view.Text, "\"  A  B\\t42\\r\\n  next  \"");
+            Assert.IsFalse(view.Truncated);
+            field["value"] = new string('a', 179) + "🚀";
+            view = ControlContext.Format(Page(field));
+            Assert.IsTrue(view.Truncated);
+            Assert.IsFalse(view.Text.Any(char.IsSurrogate));
+            StringAssert.Contains(view.Text, "value_truncated");
+        }
+
+        [TestMethod, TestCategory("ControlProtocol")]
+        public void FilteredResultsDoNotAttributeFocusToADifferentFieldWithTheSameName()
+        {
+            var field = Element(3, "Edit", "Part", 140);
+            var source = Page(field);
+            source["focus"] = Element(4, "Edit", "Part", 240);
+            source["focus"]!["status"] = "focused";
+            var result = ControlContext.Format(source, query: true);
+            Assert.IsNull(result.FocusIndex);
+            Assert.IsFalse(result.FocusText.Contains("[3]"));
+        }
+
         [TestMethod, TestCategory("ControlProtocol")]
         public void WaitingUsesVisibleEnabledNativeLabelsAndValuesOnly()
         {

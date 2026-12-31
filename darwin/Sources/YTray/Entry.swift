@@ -64,7 +64,7 @@ enum YTrayMain {
             let output = index + 1 < CommandLine.arguments.count
                 ? CommandLine.arguments[index + 1] : "/tmp/ytray-manager.png"
             let section = index + 2 < CommandLine.arguments.count
-                ? CommandLine.arguments[index + 2] : "quick"
+                ? CommandLine.arguments[index + 2] : String(describing: ManagerSection.instances)
             renderManager(application: application, output: output, section: section)
             return
         }
@@ -198,16 +198,31 @@ enum YTrayMain {
         )
         NSGraphicsContext.restoreGraphicsState()
         if let data = bitmap.representation(using: .png, properties: [:]) {
-            try? data.write(to: URL(fileURLWithPath: output), options: .atomic)
+            writePreview(data, output: output)
         }
         application.terminate(nil)
+    }
+
+    private static func writePreview(_ data: Data, output: String) {
+        do { try data.write(to: URL(fileURLWithPath: output), options: .atomic) }
+        catch { fputs("无法写入预览：\(error.localizedDescription)\n", stderr) }
+    }
+
+    private static func removePreview(_ scratch: URL) {
+        guard FileManager.default.fileExists(atPath: scratch.path) else { return }
+        do { try FileManager.default.removeItem(at: scratch) }
+        catch { fputs("无法清理预览：\(error.localizedDescription)\n", stderr) }
     }
 
     @MainActor
     private static func renderControlUI(application: NSApplication, output: String, permissions: Bool) {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ytray-mcp-render-\(UUID())", isDirectory: true)
         let suite = "ytray.mcp.render.\(UUID())"
-        let defaults = UserDefaults(suiteName: suite)!
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            fputs("无法创建预览偏好设置\n", stderr)
+            application.terminate(nil)
+            return
+        }
         let store = InstanceStore(applicationDirectory: scratch, discoverSystemBrowsers: false)
         let mcp = YTrayMCPController(store: store, defaults: defaults)
         let hosting: NSHostingView<AnyView>
@@ -216,26 +231,30 @@ enum YTrayMain {
             hosting = NSHostingView(rootView: AnyView(ComputerControlPermissionView(controller: store.systemControl)))
             size = NSSize(width: 480, height: 490)
         } else {
-            hosting = NSHostingView(rootView: AnyView(MCPConfigurationView(
-                controller: mcp, computer: store.systemControl, openComputerSettings: {},
-                initialSelection: CommandLine.arguments.contains("--computer-tab") ? .computer : .browser
-            )))
+            let navigation = ManagerNavigation()
+            if CommandLine.arguments.contains("--computer-tab") {
+                navigation.open(.system)
+                hosting = NSHostingView(rootView: AnyView(SystemControlPage(controller: store.systemControl, mcp: mcp, navigation: navigation)))
+            } else {
+                navigation.open(.mcp)
+                hosting = NSHostingView(rootView: AnyView(MCPPage(store: store, navigation: navigation, mcp: mcp, computer: store.systemControl)))
+            }
             size = NSSize(width: 860, height: 680)
         }
         hosting.frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: hosting.frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.contentView = hosting
-        window.title = permissions ? "启用电脑控制" : "YTray · MCP 接入与函数"
+        window.title = permissions ? "启用电脑控制" : "YTray · 自动化"
         window.orderFrontRegardless()
         application.setActivationPolicy(.prohibited)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             hosting.layoutSubtreeIfNeeded()
             if let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
                 hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
-                if let png = bitmap.representation(using: .png, properties: [:]) { try? png.write(to: URL(fileURLWithPath: output)) }
+                if let png = bitmap.representation(using: .png, properties: [:]) { writePreview(png, output: output) }
             }
             defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: scratch)
+            removePreview(scratch)
             application.terminate(nil)
         }
         application.run()
@@ -247,8 +266,13 @@ enum YTrayMain {
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("ytray-render-\(UUID().uuidString)", isDirectory: true)
         let store = InstanceStore(applicationDirectory: scratch)
-        let previewDefaults = UserDefaults(suiteName: "ytray.render.\(UUID().uuidString)")!
+        guard let previewDefaults = UserDefaults(suiteName: "ytray.render.\(UUID().uuidString)") else {
+            fputs("无法创建预览偏好设置\n", stderr)
+            application.terminate(nil)
+            return
+        }
         let mcp = YTrayMCPController(store: store, defaults: previewDefaults)
+        let presentation = WidgetPresentationState()
         if let runtime = store.defaultRuntime {
             var samples: [BrowserInstance] = []
             if CommandLine.arguments.contains("--running") {
@@ -308,22 +332,21 @@ enum YTrayMain {
                 }
             }
             store.instances = samples
-            store.isProxyAdvancedExpanded = CommandLine.arguments.contains("--proxy-advanced")
+            presentation.isProxyAdvancedExpanded = CommandLine.arguments.contains("--proxy-advanced")
         }
         let height = WidgetMetrics.height(
             runningCount: store.runningInstances.count,
             historyCount: store.historyInstances.count,
-            proxyAdvancedExpanded: store.isProxyAdvancedExpanded
+            proxyAdvancedExpanded: presentation.isProxyAdvancedExpanded
         )
         let hosting = NSHostingView(rootView: WidgetView(
             store: store,
-            presentation: WidgetPresentationState(),
+            presentation: presentation,
             launchAtLogin: LaunchAtLoginManager(
                 backend: PreviewLaunchAtLoginBackend(),
                 packagedApplication: true
             ),
             mcp: mcp,
-            openMCP: {},
             openManager: { _ in },
             closeWidget: {}
         ))
@@ -343,9 +366,9 @@ enum YTrayMain {
             }
             hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
             if let data = bitmap.representation(using: .png, properties: [:]) {
-                try? data.write(to: URL(fileURLWithPath: output), options: .atomic)
+                writePreview(data, output: output)
             }
-            try? FileManager.default.removeItem(at: scratch)
+            removePreview(scratch)
             application.terminate(nil)
         }
         application.run()
@@ -384,9 +407,9 @@ enum YTrayMain {
             }
             hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
             if let data = bitmap.representation(using: .png, properties: [:]) {
-                try? data.write(to: URL(fileURLWithPath: output), options: .atomic)
+                writePreview(data, output: output)
             }
-            try? FileManager.default.removeItem(at: scratch)
+            removePreview(scratch)
             application.terminate(nil)
         }
         application.run()
@@ -395,35 +418,46 @@ enum YTrayMain {
 
     @MainActor
     private static func renderManager(application: NSApplication, output: String, section: String) {
+        guard let destination = ManagerSection.allCases.first(where: {
+            $0.rawValue == section || String(describing: $0) == section
+        }) else {
+            fputs("Unknown manager section: \(section)\n", stderr)
+            exit(2)
+        }
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("ytray-manager-render-\(UUID().uuidString)", isDirectory: true)
         let store = renderStore(in: scratch)
         let navigation = ManagerNavigation()
-        navigation.selection = ManagerSection.allCases.first(where: {
-            $0.rawValue == section || String(describing: $0) == section
-        }) ?? .quick
+        if destination != .settings { navigation.open(destination) }
         let launchAtLogin = LaunchAtLoginManager(
             backend: PreviewLaunchAtLoginBackend(),
             packagedApplication: true
         )
-        let size = CommandLine.arguments.contains("--compact")
-            ? ManagerWindowMetrics.minimumSize : ManagerWindowMetrics.preferredSize
-        let hosting = NSHostingView(rootView: ManagerView(
+        let manager = ManagerView(
             store: store,
             navigation: navigation,
             launchAtLogin: launchAtLogin,
             mcp: YTrayMCPController(store: store),
             quitApplication: { application.terminate(nil) }
-        ))
-        hosting.frame = NSRect(origin: .zero, size: size)
+        )
+        // A sheet is a separate window. Caching the parent misses its contents
+        // and leaves a modal session running when the preview tries to quit.
+        let isSheet = destination == .settings
+        let content = isSheet
+            ? AnyView(manager.settingsSheet.background(Color(nsColor: .windowBackgroundColor)))
+            : AnyView(manager)
+        let hosting = NSHostingView(rootView: content)
+        let managerSize = CommandLine.arguments.contains("--compact")
+            ? ManagerWindowMetrics.minimumSize : ManagerWindowMetrics.preferredSize
+        hosting.frame = NSRect(origin: .zero, size: isSheet ? hosting.fittingSize : managerSize)
         hosting.appearance = renderAppearance
         let window = NSWindow(
             contentRect: hosting.frame,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: isSheet ? .borderless : [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "YTray"
+        if !isSheet { configureManagerWindow(window) }
         window.contentView = hosting
         window.appearance = renderAppearance
         window.orderFrontRegardless()
@@ -437,9 +471,9 @@ enum YTrayMain {
             }
             hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
             if let data = bitmap.representation(using: .png, properties: [:]) {
-                try? data.write(to: URL(fileURLWithPath: output), options: .atomic)
+                writePreview(data, output: output)
             }
-            try? FileManager.default.removeItem(at: scratch)
+            removePreview(scratch)
             application.terminate(nil)
         }
         application.run()
@@ -484,14 +518,16 @@ enum YTrayMain {
             let title = ["示例 · 本地调试控制台", "示例 · 登录流程检查", "示例 · 项目文档"][index]
             let thumbnail = renderSampleThumbnail(in: scratch, name: "console-\(index)", title: title,
                                                   accent: [.systemOrange, .systemBlue, .systemGreen][index])
+            let runtime = running ? chrome : testing
             store.instances.append(BrowserInstance(
-                name: "示例实例 \(index + 1)", runtimeID: testing.id, runtimeName: testing.displayTitle,
-                runtimeVersion: testing.version, runtimeKind: testing.kind, runtimeSource: testing.source,
+                name: "示例身份 \(index + 1)", runtimeID: runtime.id, runtimeName: runtime.displayTitle,
+                runtimeVersion: runtime.version, runtimeKind: runtime.kind, runtimeSource: runtime.source,
                 mode: .quick, processID: running ? 9527 : 0, debugPort: 9222 + index,
                 profilePath: scratch.appendingPathComponent("Profiles/sample-\(index)").path,
                 startURL: "chrome://newtab", status: running ? .running : .stopped,
                 thumbnailPath: thumbnail?.path, thumbnailUpdatedAt: Date(), lastPageTitle: title,
-                dockBadge: DockBadgeLabel.defaultLabel(for: index)
+                dockBadge: DockBadgeLabel.defaultLabel(for: index + 1),
+                settingsSnapshot: store.settings, pluginIDs: store.settings.defaultPluginIDs
             ))
         }
         return store
@@ -567,17 +603,17 @@ enum YTrayMain {
                 )
                 var succeeded = false
                 do {
-                    guard await ScreenshotService.waitUntilReady(
+                    guard await BrowserDevTools.waitUntilReady(
                         debugPort: launched.instance.debugPort,
                         attempts: 60
                     ) else {
                         throw YTrayError.launchFailed("浏览器调试端口未就绪")
                     }
-                    try await ScreenshotService.navigate(
+                    try await BrowserDevTools.navigate(
                         debugPort: launched.instance.debugPort,
                         to: settings.homeURL
                     )
-                    let title = await ScreenshotService.currentPageTitle(
+                    let title = await BrowserDevTools.currentPageTitle(
                         debugPort: launched.instance.debugPort,
                         attempts: 30
                     )
@@ -586,8 +622,8 @@ enum YTrayMain {
                         instanceID: launched.instance.id,
                         outputDirectory: scratch.appendingPathComponent("Screenshots", isDirectory: true)
                     )
-                    let attributes = try? FileManager.default.attributesOfItem(atPath: image.path)
-                    let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+                    let attributes = try FileManager.default.attributesOfItem(atPath: image.path)
+                    let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
                     let thumbnail = try await ScreenshotService.captureThumbnail(
                         debugPort: launched.instance.debugPort,
                         instanceID: launched.instance.id,
@@ -596,8 +632,8 @@ enum YTrayMain {
                             applicationDirectory: scratch
                         )
                     )
-                    let thumbnailAttributes = try? FileManager.default.attributesOfItem(atPath: thumbnail.path)
-                    let thumbnailSize = (thumbnailAttributes?[.size] as? NSNumber)?.intValue ?? 0
+                    let thumbnailAttributes = try FileManager.default.attributesOfItem(atPath: thumbnail.path)
+                    let thumbnailSize = (thumbnailAttributes[.size] as? NSNumber)?.intValue ?? 0
                     guard title == "YTray Smoke" else {
                         throw YTrayError.launchFailed("页面标题验证失败：\(title ?? "missing")")
                     }
@@ -614,20 +650,19 @@ enum YTrayMain {
                 } catch {
                     fputs("browser smoke failed: \(error.localizedDescription)\n", stderr)
                     let log = scratch.appendingPathComponent("Logs/\(launched.instance.id.uuidString).log")
-                    if let data = try? Data(contentsOf: log), let text = String(data: data, encoding: .utf8) {
-                        fputs(text, stderr)
-                    }
+                    do { fputs(try String(contentsOf: log, encoding: .utf8), stderr) }
+                    catch { DiagnosticLog.error("smoke.log", error) }
                 }
                 launched.process.terminate()
                 for _ in 0..<30 {
                     guard Darwin.kill(launched.instance.processID, 0) == 0 else { break }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
                 }
-                try? FileManager.default.removeItem(at: scratch)
+                removePreview(scratch)
                 exit(succeeded ? 0 : 1)
             } catch {
                 fputs("browser smoke failed: \(error.localizedDescription)\n", stderr)
-                try? FileManager.default.removeItem(at: scratch)
+                removePreview(scratch)
                 exit(1)
             }
         }
@@ -662,7 +697,7 @@ enum YTrayMain {
                     break
                 }
                 if store.errorMessage != nil { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
             }
             guard initialLaunchReady, let original = store.runningInstances.first else {
                 fputs("launch state smoke failed: \(store.errorMessage ?? "browser did not become ready")\n", stderr)
@@ -675,7 +710,7 @@ enum YTrayMain {
                 capturedThumbnail = store.runningInstances.first(where: { $0.id == original.id })?.thumbnailPath
                 if let capturedThumbnail,
                    FileManager.default.fileExists(atPath: capturedThumbnail) { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
             }
             guard let capturedThumbnail,
                   FileManager.default.fileExists(atPath: capturedThumbnail) else {
@@ -690,7 +725,7 @@ enum YTrayMain {
             for _ in 0..<60 {
                 history = store.historyInstances.first(where: { $0.id == original.id })
                 if history != nil { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
             }
             guard let history else {
                 fputs("launch state smoke failed: stopped instance did not enter history\n", stderr)
@@ -717,7 +752,7 @@ enum YTrayMain {
                     break
                 }
                 if store.errorMessage != nil { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
             }
             guard restoredReady, let restored = store.runningInstances.first,
                   restored.id == originalIdentity.0,
@@ -728,7 +763,7 @@ enum YTrayMain {
                 await cleanupLaunchStateSmoke(store: store, scratch: scratch, application: application)
                 return
             }
-            let restoredTitle = await ScreenshotService.currentPageTitle(
+            let restoredTitle = await BrowserDevTools.currentPageTitle(
                 debugPort: restored.debugPort,
                 attempts: 30
             )
@@ -755,24 +790,24 @@ enum YTrayMain {
 
         for _ in 0..<50 {
             if processIDs.allSatisfy({ Darwin.kill($0, 0) != 0 }) { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
         }
         for processID in processIDs where Darwin.kill(processID, 0) == 0 {
             Darwin.kill(processID, SIGTERM)
         }
         for _ in 0..<20 {
             if processIDs.allSatisfy({ Darwin.kill($0, 0) != 0 }) { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
         }
         for processID in processIDs where Darwin.kill(processID, 0) == 0 {
             Darwin.kill(processID, SIGKILL)
         }
         for _ in 0..<20 {
             if processIDs.allSatisfy({ Darwin.kill($0, 0) != 0 }) { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
         }
 
-        try? FileManager.default.removeItem(at: scratch)
+        removePreview(scratch)
         application.terminate(nil)
     }
 }

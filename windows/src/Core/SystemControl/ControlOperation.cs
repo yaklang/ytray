@@ -128,13 +128,7 @@ namespace YTray.Core.SystemControl
                 if (host.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) host = host.Substring(4);
                 return "打开 " + host;
             }
-            return tool switch {
-                "list_apps" => "查找应用", "list_windows" => "查找窗口", "system_status" => "检查状态",
-                "get_window_state" => "观察窗口", "get_desktop_state" => "观察桌面",
-                "launch_app" => "打开应用", "activate_window" => "切换窗口", "open_folder" => "打开目录",
-                "click" or "drag" or "set_window_bounds" or "type_text" or "press_key" or "scroll" => StepTitle(tool),
-                _ => tool
-            };
+            return McpToolTitles.Title(tool);
         }
 
         internal static string StepTitle(string? step) => step switch {

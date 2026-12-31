@@ -6,9 +6,12 @@ enum ManagerMetrics {
     static let controlHeight: CGFloat = 32
     static let pagePadding: CGFloat = 16
     static let sectionSpacing: CGFloat = 12
-    static let sidebarMinimumWidth: CGFloat = 220
-    static let sidebarWidth: CGFloat = 240
-    static let sidebarMaximumWidth: CGFloat = 320
+}
+
+extension Color {
+    static func managerAccent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.98, green: 0.45, blue: 0.14) : Color(red: 0.76, green: 0.25, blue: 0.05)
+    }
 }
 
 struct ManagerButtonStyle: ButtonStyle {
@@ -28,7 +31,9 @@ private struct ManagerButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
 
-    private var accent: Color { Color(red: 0.73, green: 0.35, blue: 0.10) }
+    @Environment(\.colorScheme) private var scheme
+    private var accent: Color { .managerAccent(scheme) }
+    private var ink: Color { scheme == .dark ? .black : .white }
     private var fill: Color {
         switch emphasis {
         case .primary: return accent.opacity(configuration.isPressed ? 0.8 : 1)
@@ -42,7 +47,7 @@ private struct ManagerButtonBody: View {
             .font(.system(size: 13, weight: .medium))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(emphasis == .primary ? Color.white : emphasis == .destructive ? .red : .primary)
+            .foregroundStyle(emphasis == .primary ? ink : emphasis == .destructive ? .red : .primary)
             .padding(.horizontal, iconOnly ? 0 : 12)
             .frame(width: iconOnly ? ManagerMetrics.controlHeight : nil, height: ManagerMetrics.controlHeight)
             .background(fill, in: RoundedRectangle(cornerRadius: 7))

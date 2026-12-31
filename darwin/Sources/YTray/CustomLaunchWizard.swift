@@ -1,6 +1,16 @@
 import AppKit
 import SwiftUI
 
+struct LaunchWizardInput {
+    var name = ""
+    var templateID: UUID?
+    var runtimeID: UUID?
+    var home: String?
+    var production = false
+    var testing = false
+    var network: LaunchNetwork?
+}
+
 struct CustomLaunchWizard: View {
     @ObservedObject var store: InstanceStore
     @Binding var isPresented: Bool
@@ -8,14 +18,27 @@ struct CustomLaunchWizard: View {
     @State private var draft: LaunchSettings
     @State private var pluginIDs: Set<UUID>
     @State private var rememberBrowser = true
-    @State private var usePresetProxy = false
+    @State private var network: LaunchNetwork
+    @State private var identity: LaunchWizardInput
+    private var template: IdentityTemplate? { store.templates.first { $0.id == identity.templateID } }
+    private var tags: [String] { [identity.production ? "生产" : nil, identity.testing ? "测试" : nil].compactMap { $0 } }
+    private var issue: String? {
+        if identity.templateID != nil && template == nil { return "模板已移除，请重新选择。" }
+        if let reason = template?.missingReference(runtimes: store.runtimes, proxies: store.settings.recentProxyPresets) { return reason }
+        return step == 0 ? nil : network.issue(in: store.settings)
+    }
 
-    init(store: InstanceStore, isPresented: Binding<Bool>, initialStep: Int = 0) {
+    init(store: InstanceStore, isPresented: Binding<Bool>, initialStep: Int = 0, input: LaunchWizardInput = LaunchWizardInput()) {
         self._step = State(initialValue: min(max(initialStep, 0), 3))
         self.store = store
         self._isPresented = isPresented
         var settings = store.settings
-        settings.proxyServer = ""
+        settings.applyProxy(nil)
+        settings.defaultRuntimeID = input.runtimeID ?? settings.defaultRuntimeID
+        settings.homeURL = input.home ?? settings.homeURL
+        self._identity = State(initialValue: input)
+        let selectedTemplate = store.templates.first { $0.id == input.templateID }
+        self._network = State(initialValue: input.network ?? LaunchNetwork(settings: settings, template: selectedTemplate))
         self._draft = State(initialValue: settings)
         self._pluginIDs = State(initialValue: Set(store.settings.defaultPluginIDs))
     }
@@ -24,15 +47,15 @@ struct CustomLaunchWizard: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("自定义启动").font(.title2.bold())
-                    Text("本次参数独立生效；浏览器选择可在确认页记住").font(.caption).foregroundStyle(.secondary)
+                    Text("新建身份 · 高级向导").font(.headline)
+                    Text("配置浏览器、模板、网络与插件").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button { isPresented = false } label: { Image(systemName: "xmark") }
                     .buttonStyle(ManagerButtonStyle(iconOnly: true))
                     .help("关闭自定义启动")
                     .accessibilityLabel("关闭自定义启动")
-            }.padding(16)
+            }.padding(.horizontal, 22).frame(height: 52)
             stepHeader.padding(.horizontal, 16).padding(.bottom, 12)
             Divider()
             Group {
@@ -40,20 +63,24 @@ struct CustomLaunchWizard: View {
                 case 0: ScrollView { runtimeStep }
                 case 1: networkStep
                 case 2: pluginStep
-                default: reviewStep
+                default: ScrollView { reviewStep }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(16)
             Divider()
             HStack {
+                if let issue { Text(issue).foregroundStyle(.red).lineLimit(2) }
                 Button("取消") { isPresented = false }.buttonStyle(ManagerButtonStyle())
+                    .accessibilityIdentifier("workspace.wizard.cancel")
                 Spacer()
                 if step > 0 { Button("上一步") { step -= 1 }.buttonStyle(ManagerButtonStyle()) }
                 if step < 3 {
-                    Button("下一步") { step += 1 }.buttonStyle(ManagerButtonStyle(emphasis: .primary)).disabled(step == 0 && draft.defaultRuntimeID == nil)
+                    Button("下一步") { step += 1 }.buttonStyle(ManagerButtonStyle(emphasis: .primary)).disabled((step == 0 && draft.defaultRuntimeID == nil) || issue != nil)
                 } else {
                     Button {
                         var settings = draft
-                        applySelectedNetwork(to: &settings)
+                        guard network.issue(in: store.settings) == nil else { return }
+                        settings.applyProxy(network.proxy(in: store.settings))
+                        template?.apply(to: &settings)
                         let selectedPluginIDs = effectivePluginIDs
                         settings.defaultPluginIDs = selectedPluginIDs
                         if rememberBrowser {
@@ -64,14 +91,14 @@ struct CustomLaunchWizard: View {
                             mode: .custom,
                             customSettings: settings,
                             customPluginIDs: selectedPluginIDs,
-                            launchUsesProxy: usePresetProxy
+                            launchUsesProxy: network != .direct, identityName: identity.name, tags: tags
                         )
                     } label: {
                         LaunchActionLabel(title: "启动实例", systemImage: "play.fill",
                                           isLoading: store.isLaunching && store.launchingMode == .custom)
                     }
                     .buttonStyle(ManagerButtonStyle(emphasis: .primary))
-                    .disabled(store.isLaunching)
+                    .disabled(store.isLaunching || issue != nil)
                 }
             }.padding(16)
         }
@@ -121,17 +148,29 @@ struct CustomLaunchWizard: View {
 
     private var runtimeStep: some View {
         VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                TextField("身份名称（留空自动命名）", text: $identity.name)
+                Toggle("生产", isOn: $identity.production).toggleStyle(.checkbox)
+                Toggle("测试", isOn: $identity.testing).toggleStyle(.checkbox)
+            }
+            Picker("环境模板", selection: $identity.templateID) {
+                Text("默认启动设置").tag(UUID?.none)
+                ForEach(store.templates) { item in Text(item.name).tag(Optional(item.id)) }
+            }.onChange(of: identity.templateID) { _, _ in
+                draft.defaultRuntimeID = template?.runtimeID ?? store.defaultRuntime?.id
+                draft.homeURL = template.flatMap { $0.homeURL.isEmpty ? nil : $0.homeURL } ?? store.settings.homeURL
+                network = LaunchNetwork(settings: store.settings, template: template)
+            }
             Text("选择本次使用的浏览器").font(.headline)
             if store.runtimes.isEmpty {
-                ContentUnavailableView("没有可用浏览器", systemImage: "globe", description: Text("请在“浏览器来源”中选择本地浏览器或安装新版本"))
+                ContentUnavailableView("没有可用浏览器", systemImage: "globe", description: Text("请在“浏览器”中选择本地浏览器或安装新版本"))
             } else {
                 ForEach(store.runtimes) { runtime in
                     Button {
                         draft.defaultRuntimeID = runtime.id
                     } label: {
                         HStack(spacing: 13) {
-                            Image(systemName: runtime.kind.symbol)
-                                .foregroundStyle(Brand.orange).font(.title2)
+                            RuntimeArtwork(runtime: runtime)
                             VStack(alignment: .leading) {
                                 HStack {
                                     Text(runtime.displayTitle).font(.headline)
@@ -143,7 +182,7 @@ struct CustomLaunchWizard: View {
                             Image(systemName: draft.defaultRuntimeID == runtime.id ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(draft.defaultRuntimeID == runtime.id ? Brand.orange : .secondary)
                         }.padding(10)
-                    }.buttonStyle(PlainHoverButtonStyle(cornerRadius: 11))
+                    }.buttonStyle(PlainHoverButtonStyle(cornerRadius: 11)).disabled(template?.runtimeID != nil)
                     // Keep the selected row adaptive. A fixed pale background makes
                     // macOS dark-mode primary text (white) effectively disappear.
                     .background(draft.defaultRuntimeID == runtime.id
@@ -189,13 +228,9 @@ struct CustomLaunchWizard: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                         GridRow {
-                            Text("网络模式")
-                            ManagerPicker(title: "网络模式",
-                                          selectedTitle: usePresetProxy ? "HTTP 代理" : "无代理（直连）",
-                                          selection: $usePresetProxy) {
-                                Text("无代理（直连）").tag(false)
-                                Text("HTTP 代理 · \(presetProxyAddress)").tag(true)
-                            }
+                            Text("网络")
+                            IdentityNetworkPicker(store: store, selection: $network)
+                                .disabled(template?.network == .direct || template?.network == .saved)
                         }
                         GridRow {
                             Text("启动地址")
@@ -229,11 +264,6 @@ struct CustomLaunchWizard: View {
                     ManagerToggleRow(title: "忽略证书错误", detail: "用于本地代理与网络调试", isOn: $draft.ignoreCertificateErrors)
                     Divider()
                     ManagerToggleRow(title: "测试模式", detail: "添加 --test-type 启动参数", isOn: $draft.useTestType)
-                    Label(usePresetProxy ? "使用预设代理 \(presetProxyAddress)" : "忽略系统代理，以直连方式启动",
-                          systemImage: usePresetProxy ? "network" : "network.slash")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 12)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -282,9 +312,12 @@ struct CustomLaunchWizard: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("确认本次启动配置").font(.headline)
             Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
+                reviewRow("身份名称", identity.name.isEmpty ? "自动命名" : identity.name)
+                reviewRow("标签", tags.isEmpty ? "无" : tags.joined(separator: " · "))
+                reviewRow("环境模板", template?.name ?? "默认启动设置")
                 reviewRow("浏览器", selectedRuntimeDescription)
                 reviewRow("启动地址", draft.homeURL)
-                reviewRow("网络", usePresetProxy ? "HTTP 代理 · \(presetProxyAddress)" : "直连（无代理）")
+                reviewRow("网络", network.title(in: store.settings))
                 reviewRow("调试", "127.0.0.1:\(draft.debugPort) 起自动避让")
                 reviewRow("Dock 角标", draft.dockBadge.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                           ? "自动分配" : draft.dockBadge.uppercased())
@@ -319,30 +352,6 @@ struct CustomLaunchWizard: View {
 
     private var effectivePluginIDs: [UUID] {
         selectedRuntimeSupportsPlugins ? Array(pluginIDs) : []
-    }
-
-    private var presetProxyAddress: String {
-        let value = draft.presetProxyServer.isEmpty
-            ? LaunchSettings.defaultPresetProxyServer
-            : draft.presetProxyServer
-        return value.replacingOccurrences(of: "http://", with: "")
-            .replacingOccurrences(of: "https://", with: "")
-    }
-
-    private func applySelectedNetwork(to settings: inout LaunchSettings) {
-        if usePresetProxy {
-            settings.proxyServer = (try? HTTPProxyAddress.build(
-                scheme: settings.presetProxyScheme,
-                host: settings.presetProxyHost,
-                port: settings.presetProxyPort
-            )) ?? settings.presetProxyServer
-            settings.proxyUsername = settings.presetProxyUsername
-            settings.proxyPassword = settings.presetProxyPassword
-        } else {
-            settings.proxyServer = ""
-            settings.proxyUsername = ""
-            settings.proxyPassword = ""
-        }
     }
 
     private func chooseProfileRoot() {

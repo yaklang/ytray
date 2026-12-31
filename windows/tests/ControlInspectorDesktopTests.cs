@@ -39,27 +39,13 @@ namespace YTray.Tests
                 Assert.Inconclusive("Run the independent desktop fixture with -Interactive");
             var executable = Environment.GetEnvironmentVariable("YTRAY_CONTROL_FIXTURE_EXE") ?? "";
             Assert.IsTrue(File.Exists(executable));
-            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var thread = new Thread(() => {
-                var dispatcher = Dispatcher.CurrentDispatcher;
-                dispatcher.BeginInvoke(new Action(async () => {
-                    try { await VerifyAsync(executable); completion.SetResult(true); }
-                    catch (Exception error) { completion.SetException(error); }
-                    finally { dispatcher.BeginInvokeShutdown(DispatcherPriority.Background); }
-                }));
-                Dispatcher.Run();
-            }) { IsBackground = true };
-            thread.SetApartmentState(ApartmentState.STA); thread.Start();
-            Assert.AreSame(completion.Task, await Task.WhenAny(completion.Task, Task.Delay(45000)), "Inspector desktop test timed out");
-            await completion.Task;
-            Assert.IsTrue(thread.Join(3000));
+            await WpfTestHost.RunAsync(_ => VerifyAsync(executable));
         }
 
         private static async Task VerifyAsync(string executable)
         {
-            var app = new App(initializeServices: false) { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            app.InitializeComponent();
-            ThemeManager.Initialize(AppThemePreference.Dark);
+            var app = Application.Current;
+            ThemeManager.SetPreference(AppThemePreference.Dark);
             var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "ytray-inspector-" + Guid.NewGuid().ToString("N"))).FullName;
             var statePath = Path.Combine(root, "fixture.json");
             using var controller = new SystemControlController(root);
@@ -324,7 +310,6 @@ namespace YTray.Tests
                 controller.Stop();
                 if (!fixture.HasExited) { fixture.Kill(); fixture.WaitForExit(3000); }
                 await controller.Trace.FlushAsync();
-                ThemeManager.Shutdown(); app.Shutdown();
                 Directory.Delete(root, true);
             }
         }

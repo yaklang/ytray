@@ -21,7 +21,6 @@ final class YTrayMCPController: ObservableObject {
     @Published var draftPort: String
     @Published private(set) var configuredPort: Int
     @Published private(set) var phase: MCPServerPhase = .stopped
-    @Published private(set) var didCopyConfiguration = false
     @Published private(set) var validationMessage: String?
 
     private let store: InstanceStore
@@ -113,39 +112,24 @@ final class YTrayMCPController: ObservableObject {
         phase = .stopped
     }
 
-    func copyConfiguration() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(configurationText, forType: .string)
-        didCopyConfiguration = true
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            self?.didCopyConfiguration = false
-        }
-    }
-
     var toolDefinitions: [[String: Any]] { router.toolDefinitions }
 
-    var configurationJSON: String {
-        let object: [String: Any] = ["mcpServers": ["ytray": [
-            "type": "http", "url": endpoint, "headers": ["Authorization": "Bearer " + token]
-        ]]]
-        let data = try! JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self)
+    var browserService: MCPClientConfig.Service {
+        .init(.browser, url: endpoint, token: token)
     }
 
-    var configurationText: String {
-        """
-        请在你当前的 AI 客户端中添加下面的 YTray MCP 服务。它使用 Streamable HTTP，仅在本机可访问。
+    func runningServices(computer: SystemControlController) -> [MCPClientConfig.Service] {
+        var result: [MCPClientConfig.Service] = []
+        if store.isMCPAvailable { result.append(.init(.identity, url: MCPServer.endpoint)) }
+        if phase == .running {
+            if isEnabled { result.append(browserService) }
+            if let service = computer.mcpService(port: configuredPort) { result.append(service) }
+        }
+        return result
+    }
 
-        URL: \(endpoint)
-        Authorization: Bearer \(token)
-
-        通用配置示例：
-        \(configurationJSON)
-
-        这个令牌可以读取并操作 YTray 打开的浏览器页面，请像密码一样保管。
-        """
+    var configurationJSON: String {
+        get throws { try MCPClientConfig.render([browserService], client: .cursor, preview: false) }
     }
 
     private func start() {
@@ -306,10 +290,14 @@ final class YTrayMCPRouter {
                     "name": "YTray", "title": "YTray 浏览器",
                     "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
                 ],
-                "instructions": "Use browser_open for web tasks, in the background. New tabs group by MCP session. Omit group fields unless the user requests a specific group. Specify task_id only to separate concurrent tasks. Reuse the returned instance and page. Actions include a fresh observation by default. Use its capture_id, nodes and text to continue or verify without redundant reads. If truncated, read only what is missing. Re-observe after navigation, errors or user handoff. Never repeat an uncertain write. Page changes do not prove persistence. Verify saves by reading back the stored record. For local files observe the target, request one authorized batch via browser_request_files, wait for its in-chat approval, then use browser_set_files in the same session. Do not approve, ask separately, or retry a denial. Never switch profiles or activate windows without permission.",
+                "instructions": "For an existing browser start with browser_list_pages {}. For new drafts open a fresh editor with new_draft=true. Check detail=editor before typing. After changes, use the returned observation.editors and draft_state when present. Read again for pending uploads, incomplete evidence or changes. Only start with a blank body and title. Use browser_type separately, format=markdown for rich bodies, plain Markdown for source. Stop writes on conflicts. For visible new tabs set background=false and verify observation.visibility. New tabs group by MCP session. Omit group fields unless the user requests a specific group. Specify task_id only to separate concurrent tasks. Reuse the returned instance and page. Actions include a fresh observation by default. Use its capture_id, nodes and text to continue or verify without redundant reads. If truncated, read only what is missing. Re-observe after navigation, errors or user handoff. Never repeat an uncertain write. Page changes do not prove persistence. Verify saves by reading back the stored record. For local files observe the target, request one authorized batch via browser_request_files, wait for its in-chat approval, then use browser_set_files in the same session. Do not approve, ask separately, or retry a denial. Never switch profiles or activate windows without permission.",
             ])
             let capabilities = params["capabilities"] as? [String: Any] ?? [:]
             guard let sessionID = fileApproval.open(version: version, capabilities: capabilities) else { return response }
+            if let info = params["clientInfo"] as? [String: Any], let name = info["name"] as? String {
+                let label = String(name.filter { !$0.isNewline }.prefix(40)).trimmingCharacters(in: .whitespaces)
+                if !label.isEmpty { fileApproval.client(sessionID)?.displayName = label }
+            }
             var responseHeaders = response.headers
             responseHeaders["Mcp-Session-Id"] = sessionID
             return MCPHTTPResponse(status: response.status, headers: responseHeaders, body: response.body)
@@ -318,9 +306,9 @@ final class YTrayMCPRouter {
         case "tools/list":
             return jsonRPCResult(id: id, result: ["tools": toolDefinitions])
         case "tools/call":
-            return await callTool(id: id, params: params, client: fileApproval.client(session) ?? BrowserUse.Client()) { origin, paths in
-                await self.store.systemControl.confirmFileAccess {
-                    await self.fileApproval.ask(session: session, accept: headers["accept"], events: events, origin: origin, paths: paths)
+            return await callTool(id: id, params: params, client: fileApproval.client(session) ?? BrowserUse.Client(persistent: false)) { origin, paths in
+                try await self.store.systemControl.confirmFileAccess {
+                    try await self.fileApproval.ask(session: session, accept: headers["accept"], events: events, origin: origin, paths: paths)
                 }
             }
         default:
@@ -342,23 +330,31 @@ final class YTrayMCPRouter {
             return objectSchema(properties: fields, required: required)
         }
         return [
-            tool(name: "browser_open", description: "Open HTTP(S) in a connected instance, in the background by default.",
-                 schema: actionSchema(properties: instanceIDProperty.merging(["url": string, "background": ["type": "boolean"],
+            tool(name: "browser_list_environments", description: "List saved templates for browser_open.", schema: objectSchema()),
+            tool(name: "browser_open", description: "Open HTTP(S) in a connected instance. Pass environment_id to launch a new identity from a saved template. For a visible new tab pass background=false and check observation.visibility. The default leaves the current tab selected.",
+                 schema: actionSchema(properties: instanceIDProperty.merging(["url": string, "environment_id": string, "background": ["type": "boolean", "default": true,
+                    "description": "false selects the new tab in its window. Use browser_focus only if the user requests foreground activation."],
+                    "new_draft": ["type": "boolean", "description": "Protect all subsequent browser actions in this MCP session for new drafts. Requires a persistent session. End the session to reset."],
+                    "switch_action_id": ["type": "string", "description": "Use only the switch_target returned by browser_click to attach the exact new editor tab once. Requires instance_id and the exact URL in switch_target."],
                     "task_id": ["type": "string", "minLength": 1, "maxLength": 96, "description": "Optional separate tab group within this session."],
                     "group_name": ["type": "string", "minLength": 1, "maxLength": 80, "description": "Create a task tab group."],
                     "group_id": ["type": "string", "description": "Reuse this tab group with its instance_id."]]) { a, _ in a },
                                       required: ["url"]), readOnly: false),
-            tool(name: "browser_observe", description: "Read the page and its same-origin frames. Use the latest capture_id and node_id.",
-                 schema: objectSchema(properties: ["page_id": string, "frame_id": ["type": "integer", "minimum": 0],
-                    "detail": ["type": "string", "enum": ["full", "summary", "interactive", "changes", "delta"],
-                               "description": "Default full. summary: text. interactive: controls. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view."],
+            tool(name: "browser_list_pages", description: "List shared tabs only. First call with {}. Restored background tabs may be absent. Never guess an ID. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", schema: objectSchema(properties: instanceIDProperty.merging(["group_id": string]) { a, _ in a })),
+            tool(name: "browser_list_instances", description: "List running YTray instances, pid for matching native windows and extension readiness.", schema: objectSchema()),
+            tool(name: "browser_observe", description: "Read the main document by default. A positive frame_id selects one listed same-origin child frame. Only the latest capture on this page is valid. Re-observe after switching frames.",
+                 schema: objectSchema(properties: ["page_id": string, "frame_id": ["type": "integer", "minimum": 0, "description": "Omit or use 0 for the main document. A positive ID selects a child frame from the previous observation."],
+                    "detail": ["type": "string", "enum": ["full", "summary", "interactive", "editor", "changes", "delta"],
+                               "description": "Default full. summary: text. interactive: controls. editor: title, body, images, formatting and empty/truncated flags. Report missing_formatting differences without repeating the paste. Activate click_only controls to reveal the real input. Check editable_body frames. If selection_active=true, changed_since_input=true or value_matches_view=false, check the original text and selection before doing anything else. With since_capture use changes for changed sections or delta for sparse node_patch. Resize prior nodes to length, then apply replace by zero-based index. Reset means use the new full view."],
                     "query": ["type": "string", "minLength": 1, "maxLength": 160,
                               "description": "Find matching controls and a short visible text excerpt now. Returns at most 24 controls, enabled first, plus matched_controls. Omit wait_for."],
                     "since_capture": ["type": "string", "description": "Latest capture_id for this page and frame in this session. A missing baseline returns a full view."],
                     "wait_for": ["type": "string", "minLength": 1, "maxLength": 160,
                                  "description": "Wait up to 3 seconds for visible text or an enabled control label. Returns wait_status ready or timeout and a fresh capture."]], required: ["page_id"])),
-            tool(name: "browser_click", description: "Click once. Use wait_for to wait for a visible change. When a link opens a tab, observation.page_id and text describe that tab. Check the returned observation before any extra read. Never replay an uncertain write.",
-                 schema: actionSchema(properties: node, required: nodeFields), readOnly: false),
+            tool(name: "browser_probe_toolbar", description: "Hover over unnamed editor toolbar buttons to find a visible tooltip such as 图片. No clicks. Use only when a normal query cannot find a named tool.",
+                 schema: objectSchema(properties: ["page_id": string, "query": string], required: ["page_id", "query"]), readOnly: false),
+            tool(name: "browser_click", description: "Click once. For an editor switch or draft, check the site and any draft ID. If switch_target is present, pass it unchanged to browser_open once. Opening just the URL duplicates the tab. Check the new page for editor_mode or saved content. For other links check observation.page_id. Never replay an uncertain click.",
+                 schema: actionSchema(properties: node.merging(["draft_only": ["type": "boolean", "description": "Draft editing only. Block publishing, deletion and resets. Native submit buttons must explicitly say Save draft. Stop if the action is unclear."]]) { current, _ in current }, required: nodeFields), readOnly: false),
             tool(name: "browser_fill", description: "Fill 2-4 fields from one capture. Supports text, multiline contenteditable and select by unique label. For multiple=true replace all choices with one label per line. No clicks. On partial, check checked_nodes, unconfirmed_nodes and optional stopped_at. Re-observe missing values. Never replay the batch.",
                  schema: actionSchema(properties: [
                     "page_id": string, "capture_id": string,
@@ -366,18 +362,18 @@ final class YTrayMCPRouter {
                                "items": objectSchema(properties: ["node_id": string, "text": ["type": "string", "maxLength": 8000]],
                                                      required: ["node_id", "text"])],
                  ], required: ["page_id", "capture_id", "fields"]), readOnly: false),
-            tool(name: "browser_type", description: "Prefer browser_fill for multiple fields. Replace or insert text. Append subsequent chunks at the end of long text. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For contenteditable use plain text with newlines. For a range slider pass an exact numeric text and check range_value.",
+            tool(name: "browser_type", description: "Outside new drafts prefer browser_fill for multiple fields. Replace or insert text. Append subsequent chunks at the end of long text. For select use a unique enabled option label. For multiple=true replace all choices with one label per line. For rich drafts use format=markdown. Preserve source line endings at chunk boundaries. Without a trailing newline, the caret may stay inside the last paragraph. Standalone whitespace appends are blocked in protected drafts. For a range slider pass an exact numeric text and check range_value.",
                  schema: actionSchema(properties: [
                     "page_id": string, "capture_id": string, "node_id": string, "text": ["type": "string", "maxLength": 8000],
+                    "format": ["type": "string", "enum": ["markdown"], "description": "Render Markdown in a rich text body. Use mode=replace on a blank body, then mode=append for further text. Omit input_method. Markdown does not support mode=insert. Omit images and any separate title. Check the editor readback."],
+                    "empty_only": ["type": "boolean"],
                     "mode": ["type": "string", "enum": ["replace", "insert", "append"]], "input_method": ["type": "string", "enum": ["native"]],
                  ], required: nodeFields + ["text"]), readOnly: false),
-            tool(name: "browser_list_instances", description: "List running YTray instances, pid for matching native windows and extension readiness.", schema: objectSchema()),
-            tool(name: "browser_list_pages", description: "List shared tabs. With group_id, resume a live group and see the latest retained action per page. Observe again before continuing. Never replay an uncertain write.", schema: objectSchema(properties: instanceIDProperty.merging(["group_id": string]) { a, _ in a })),
-            tool(name: "browser_request_files", description: "Ask the user once in this conversation via MCP form elicitation. Do not ask separately or retry a denied request. Request a batch of up to 12 nonempty files, 8 MiB total. Use absolute paths on the YTray computer. Returns file IDs for this page for up to 10 minutes, until navigation or a new batch. Does not upload.",
+            tool(name: "browser_request_files", description: "For new drafts require detail=editor with draft_state blank_body or body_present first. Each batch requires MCP form confirmation. Do not ask separately or retry a denied request. Request a batch of up to 12 nonempty files, 8 MiB total. Use absolute paths on the YTray computer. Returns file IDs for this page for up to 10 minutes, until navigation or a new batch. Grants access only. Do not open an upload dialog to request access. On confirmed expiry, recheck the page and request only outstanding files. Do not replay completed or uncertain deliveries.",
                  schema: objectSchema(properties: ["page_id": string, "capture_id": string,
                      "paths": ["type": "array", "items": string, "minItems": 1, "maxItems": 12]],
                      required: ["page_id", "capture_id", "paths"]), readOnly: false),
-            tool(name: "browser_set_files", description: "Deliver approved files to an observed file input, paste into an editor or drop onto a target. This may upload immediately. Verify before continuing or retrying.",
+            tool(name: "browser_set_files", description: "Deliver previously approved files. Use mode=paste for a rich editor body, input only for an observed file input or its associated control, drop for a drop target. A site may upload immediately. input_state describes the control after dispatch (retained, cleared, detached or changed), not upload success. Verify the site before continuing. Never resend based on selected=false. On editor_changed or editor_selection, inspect once and stop edits. Never append placeholder characters, renew or resend to bypass the guard.",
                  schema: actionSchema(properties: [
                      "page_id": string, "capture_id": string, "node_id": string,
                      "file_ids": ["type": "array", "items": string, "minItems": 1, "maxItems": 12],
@@ -425,13 +421,14 @@ final class YTrayMCPRouter {
                 ),
                 readOnly: false
             ),
-        ]
+        ].map(MCPToolTitles.localized)
     }
 
     private var instanceIDProperty: [String: [String: Any]] {
         ["instance_id": [
             "type": "string",
-            "description": "YTray instance UUID. May be omitted only when exactly one browser is running.",
+            "format": "uuid",
+            "description": "Copy the full instance UUID from browser_list_instances. A display number or badge is not an ID. Omit for the first browser_list_pages call.",
         ]]
     }
 
@@ -471,11 +468,20 @@ final class YTrayMCPRouter {
         guard let name = params["name"] as? String else {
             return jsonRPCError(id: id, code: -32602, message: "Missing tool name")
         }
+        let arguments = params["arguments"] as? [String: Any] ?? [:]
+        var identity = (arguments["instance_id"] as? String).flatMap(UUID.init(uuidString:))
+        var succeeded = false
+        defer {
+            store.recordBrowserActivity(instanceID: identity, clientID: client.activityID, clientName: client.displayName,
+                                        action: MCPToolTitles.title(name), succeeded: succeeded)
+        }
         do {
             guard params["arguments"] == nil || params["arguments"] is [String: Any] else {
                 throw MCPToolError.invalidArguments("arguments 必须为对象")
             }
-            let arguments = params["arguments"] as? [String: Any] ?? [:]
+            if let pageID = arguments["page_id"] as? String {
+                identity = browserUse.instanceID(forPage: pageID)
+            }
             guard let definition = toolDefinitions.first(where: { $0["name"] as? String == name }),
                   let schema = definition["inputSchema"] as? [String: Any] else {
                 return jsonRPCError(id: id, code: -32602, message: "Unknown tool: \(name)")
@@ -487,6 +493,13 @@ final class YTrayMCPRouter {
             switch name {
             case "list_instances":
                 output = ["instances": store.runningInstances.map(instanceSummary)]
+            case "browser_list_environments":
+                output = ["environments": store.environmentSummaries]
+            case "browser_open" where arguments["environment_id"] != nil:
+                let resolved = try await browserUse.prepareEnvironment(arguments, store: store)
+                identity = (resolved["instance_id"] as? String).flatMap(UUID.init(uuidString:))
+                output = try await browserUse.call(name, arguments: resolved, client: client,
+                                                   request: id as? AnyHashable, confirmFiles: confirmFiles)
             case "browser_list_instances":
                 output = ["instances": store.runningInstances.map { instance in
                     ["instance_id": instance.id.uuidString, "name": instance.name,
@@ -496,8 +509,9 @@ final class YTrayMCPRouter {
                 output = try await browserUse.call(method, arguments: arguments, client: client, request: id as? AnyHashable, confirmFiles: confirmFiles)
             case "get_cdp_info":
                 let instance = try selectedInstance(arguments)
-                let version = try await ScreenshotService.versionInfo(debugPort: instance.debugPort)
-                let targets = try await ScreenshotService.targets(debugPort: instance.debugPort).map { target in
+                identity = instance.id
+                let version = try await BrowserDevTools.versionInfo(debugPort: instance.debugPort)
+                let targets = try await BrowserDevTools.targets(debugPort: instance.debugPort).map { target in
                     [
                         "id": target.id ?? NSNull(),
                         "type": target.type,
@@ -518,11 +532,12 @@ final class YTrayMCPRouter {
                 ]
             case "get_page_content":
                 let instance = try selectedInstance(arguments)
+                identity = instance.id
                 let maximum = arguments["max_chars"] as? Int ?? 50_000
                 guard (1_000...200_000).contains(maximum) else {
                     throw MCPToolError.invalidArguments("max_chars 需为 1000–200000")
                 }
-                let content = try await ScreenshotService.pageContent(
+                let content = try await BrowserDevTools.pageContent(
                     debugPort: instance.debugPort,
                     maximumCharacters: maximum,
                     includeHTML: arguments["include_html"] as? Bool ?? false
@@ -530,11 +545,12 @@ final class YTrayMCPRouter {
                 output = ["instance_id": instance.id.uuidString, "page": content]
             case "evaluate_javascript":
                 let instance = try selectedInstance(arguments)
+                identity = instance.id
                 guard let expression = arguments["expression"] as? String,
                       !expression.isEmpty, expression.count <= 100_000 else {
                     throw MCPToolError.invalidArguments("expression 不能为空且不能超过 100000 字符")
                 }
-                let result = try await ScreenshotService.evaluateJavaScript(
+                let result = try await BrowserDevTools.evaluateJavaScript(
                     debugPort: instance.debugPort,
                     expression: expression
                 )
@@ -542,7 +558,16 @@ final class YTrayMCPRouter {
             default:
                 return jsonRPCError(id: id, code: -32602, message: "Unknown tool: \(name)")
             }
-            return jsonRPCResult(id: id, result: toolResult(output))
+            if let pageID = output["page_id"] as? String {
+                identity = browserUse.instanceID(forPage: pageID) ?? identity
+            }
+            let result = toolResult(output)
+            succeeded = result["isError"] as? Bool != true
+            return jsonRPCResult(id: id, result: result)
+        } catch let failure as MCPFileApproval.Failure {
+            return jsonRPCResult(id: id, result: toolResult(
+                ["code": failure.rawValue, "error": failure.localizedDescription], isError: true
+            ))
         } catch {
             return jsonRPCResult(id: id, result: toolResult(
                 ["error": error.localizedDescription],
@@ -596,7 +621,13 @@ final class YTrayMCPRouter {
             output["automatic_replay_allowed"] = false
             output["observation_available"] = output["observation"] != nil
         }
-        let data = (try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let data: Data
+        do {
+            guard JSONSerialization.isValidJSONObject(output) else { throw MCPToolError.unavailable("MCP 工具结果无法编码") }
+            data = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
+        } catch {
+            return ["content": [["type": "text", "text": error.localizedDescription]], "isError": true]
+        }
         return [
             "content": [["type": "text", "text": String(decoding: data, as: UTF8.self)]],
             "structuredContent": output,

@@ -6,6 +6,28 @@ import XCTest
 final class BrowserUseTests: XCTestCase {
     private typealias Object = [String: Any]
 
+    func testDraftScopeIsBoundToClient() async throws {
+        let client = BrowserUse.Client()
+        var open: Object = ["new_draft": true]
+        XCTAssertThrowsError(try BrowserUse.Client(persistent: false).protectDraft("open", &open, supported: true))
+        open["new_draft"] = true
+        try client.protectDraft("open", &open, supported: true)
+        XCTAssertNil(open["new_draft"])
+        var click: Object = ["draft_only": false]
+        try BrowserUse.Client().protectDraft("click", &click, supported: false)
+        XCTAssertEqual(click["draft_only"] as? Bool, false)
+        try client.protectDraft("click", &click, supported: true)
+        XCTAssertEqual(click["draft_only"] as? Bool, true)
+        var view: Object = ["detail": "editor"]
+        var write: Object = [:]
+        try client.protectDraft("observe", &view, supported: true)
+        try client.protectDraft("type", &write, supported: true)
+        XCTAssertNotNil(write["draft_scope"])
+        XCTAssertEqual(write["draft_scope"] as? String, view["draft_scope"] as? String)
+        XCTAssertThrowsError(try client.protectDraft("fill", &write, supported: true))
+        XCTAssertThrowsError(try client.protectDraft("type", &write, supported: false))
+    }
+
     private func connect(_ browser: BrowserUse, instance: UUID, hello: Object) throws -> (FileHandle, String) {
         var fds: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw CocoaError(.fileReadUnknown) }
@@ -309,7 +331,10 @@ final class BrowserUseTests: XCTestCase {
                 XCTAssertEqual(result["observation_error"] as? String, "target_unavailable")
                 XCTAssertNil(result["observation"])
             }
+            let shared = try await browser.call("browser_list_pages", arguments: [:])
+            XCTAssertTrue((shared["hint"] as? String)?.contains("Only shared tabs") == true)
             let list = try await browser.call("browser_list_pages", arguments: ["group_id": group])
+            XCTAssertNil(list["hint"])
             let info = (list["pages"] as? [Object])?.first { $0["page_id"] as? String == page }
             let last = try XCTUnwrap(info?["last_action"] as? Object)
             XCTAssertEqual(last["action_id"] as? String, action)
@@ -363,6 +388,44 @@ final class BrowserUseTests: XCTestCase {
         XCTAssertEqual(browser.tasks.first?["state"] as? String, "stopped")
     }
 
+    func testAutomaticGroupUsesOnlyTheSite() {
+        let editor = BrowserUse.automaticGroup("https://editor.csdn.net/md?draft=1")
+        XCTAssertEqual(editor.title, "YTray · editor.csdn.net")
+        XCTAssertEqual(editor.site, BrowserUse.automaticGroup("https://editor.csdn.net/content").site)
+        let other = BrowserUse.automaticGroup("https://mp.toutiao.com/")
+        XCTAssertEqual(other.title, "YTray · mp.toutiao.com")
+        XCTAssertNotEqual(editor.site, other.site)
+        XCTAssertEqual(BrowserUse.automaticGroup("https://notcsdn.net/path?draft=1").title, "YTray · notcsdn.net")
+    }
+
+    func testUnverifiedClickIsAnErrorInBothTheToolResultAndActivity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false, monitorProcesses: false)
+        let router = YTrayMCPRouter(store: store)
+        defer {
+            router.browserUse.close()
+            store.flushState()
+        }
+        let (peer, page) = try share(router.browserUse)
+        let observe = Task { try await router.browserUse.call("browser_observe", arguments: ["page_id": page]) }
+        try await respond(peer, method: "observe") { $0 }
+        let observation = try await observe.value
+        let capture = try XCTUnwrap(observation["capture_id"] as? String)
+        let args = ["page_id": page, "capture_id": capture, "node_id": "save"]
+        let rpc: Object = ["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": ["name": "browser_click", "arguments": args] as Object]
+        let body = try JSONSerialization.data(withJSONObject: rpc)
+        let click = Task { await router.handle(body: body) }
+        try await respond(peer, method: "click") { _ in ["status": "unverified"] }
+        let response = await click.value
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? Object)
+        let result = try XCTUnwrap(payload["result"] as? Object)
+        XCTAssertEqual((result["structuredContent"] as? Object)?["code"] as? String, "verification_unconfirmed")
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        XCTAssertEqual(store.activities.first?.succeeded, false)
+    }
+
     func testSplitFrameAndUnknownWriteNeedFreshSameSiteReadback() async throws {
         let browser = BrowserUse()
         defer { browser.close() }
@@ -395,7 +458,7 @@ final class BrowserUseTests: XCTestCase {
             let url = "https://" + site + "/drafts"
             let opening = Task { try await browser.call("browser_open", arguments: ["url": url, "observe_after": false]) }
             let openRequest = try await Task.detached { try BrowserEngineNativeHost.readFrame(channel) }.value
-            XCTAssertTrue(((openRequest["params"] as? Object)?["group_name"] as? String)?.hasPrefix("YTray · ") == true)
+            XCTAssertEqual((openRequest["params"] as? Object)?["group_name"] as? String, "YTray · " + site)
             let id = try XCTUnwrap(openRequest["id"] as? String)
             let (reader, readPage) = try connect(browser, instance: instance, hello: [
                 "type": "share", "version": 1, "verification_handoff": true, "action_evidence": true,
@@ -435,6 +498,33 @@ final class BrowserUseTests: XCTestCase {
         XCTAssertTrue(browser.tasks.isEmpty)
     }
 
+    func testDraftFileRequestRequiresCheckedBodyBeforeApproval() async throws {
+        let browser = BrowserUse()
+        defer { browser.close() }
+        let (peer, page) = try connect(browser, instance: UUID(), hello: [
+            "type": "share", "version": 1, "verification_handoff": true, "action_evidence": true,
+            "url": "https://example.test/editor", "title": "Editor", "file_transfer": true, "new_draft": true,
+        ])
+        let client = BrowserUse.Client()
+        var open: Object = ["new_draft": true]
+        try client.protectDraft("open", &open, supported: true)
+        for state in ["check_body", "blank_body", "check_result", "body_present", "read_only"] {
+            let read = Task { try await browser.call("browser_observe", arguments: ["page_id": page], client: client) }
+            try await respond(peer, method: "observe") { ["capture_id": $0["capture_id"]!, "draft_state": state] }
+            let view = try await read.value
+            var asked = false
+            let args: Object = ["page_id": page, "capture_id": view["capture_id"]!, "paths": ["/tmp/example.png"]]
+            do {
+                _ = try await browser.call("browser_request_files", arguments: args, client: client, confirmFiles: { _, _ in
+                    asked = true
+                    return false
+                })
+                XCTFail("No file was approved")
+            } catch MCPFileApproval.Failure.denied {} catch MCPToolError.invalidArguments(_) {}
+            XCTAssertEqual(asked, ["blank_body", "body_present"].contains(state), state)
+        }
+    }
+
     func testFileBatchAndDeliveryStayOnTheApprovedPage() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -459,7 +549,7 @@ final class BrowserUseTests: XCTestCase {
         let capture = try XCTUnwrap(observed["capture_id"] as? String)
         let args: Object = ["page_id": page, "capture_id": capture, "paths": [image.path]]
         do { _ = try await browser.call("browser_request_files", arguments: args, confirmFiles: confirm); XCTFail("Read after denial") }
-        catch MCPToolError.unavailable {}
+        catch MCPFileApproval.Failure.denied {}
         let client = BrowserUse.Client()
         let loading = Task { try await browser.call("browser_request_files", arguments: args, client: client, confirmFiles: confirm) }
         var received = Data()

@@ -16,15 +16,31 @@ namespace YTray.Core
     /// It loads thumbnails without WPF's URI cache/file lock, so overwriting the same preview
     /// path every few seconds is reflected immediately.
     /// </summary>
-    public sealed class BrowserInstancePresentation
+    public sealed class BrowserInstancePresentation : System.ComponentModel.INotifyPropertyChanged
     {
+        public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+        internal void RefreshTime() => PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(TimeLabel)));
+
+        private bool _recentMcp;
+        public bool RecentMcp
+        {
+            get => _recentMcp;
+            internal set
+            {
+                if (_recentMcp == value) return;
+                _recentMcp = value;
+                PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(RecentMcp)));
+            }
+        }
+
         public BrowserInstance Instance { get; }
         public ImageSource? ThumbnailSource { get; }
-        public bool HasThumbnail => ThumbnailSource != null;
-        public bool HasThumbnailArtifact { get; }
-        public bool IsThumbnailLoading { get; }
 
         public string Name => Instance.Name;
+        public bool IsRunning => Instance.Status == InstanceStatus.Running;
+        public string StateTitle => Instance.Status.Title();
+        public string TimeLabel => IsRunning ? Duration : LastUsed;
+        public string PageSummary => string.IsNullOrWhiteSpace(LastPageTitle) ? PageUrl : PageTitle;
         public string? LastPageTitle => Instance.LastPageTitle;
         public string? LastPageURL => Instance.LastPageURL;
         public int ProcessID => Instance.ProcessID;
@@ -39,17 +55,19 @@ namespace YTray.Core
             ? Instance.RuntimeName
             : (Instance.RuntimeKind?.Title() ?? "Chromium");
         public string RuntimeVersion => string.IsNullOrWhiteSpace(Instance.RuntimeVersion) ? "版本未知" : Instance.RuntimeVersion!;
-        public string RuntimeSourceTitle => (Instance.RuntimeSource ?? RuntimeSource.Local).Title();
+        public string RuntimeLabel => string.IsNullOrWhiteSpace(Instance.RuntimeVersion)
+            ? RuntimeTitle : RuntimeTitle + " " + RuntimeVersion.Split('.')[0];
         public string PageTitle => string.IsNullOrWhiteSpace(Instance.LastPageTitle) ? "新标签页" : Instance.LastPageTitle!;
         public string PageUrl => string.IsNullOrWhiteSpace(Instance.LastPageURL)
             ? (string.IsNullOrWhiteSpace(Instance.StartURL) ? "chrome://newtab" : Instance.StartURL)
             : Instance.LastPageURL!;
+        public InstanceStatus Status => Instance.Status;
+        public bool IsDirect => Instance.Mode != LaunchMode.Isolated && Instance.SettingsSnapshot != null && !UsesProxy;
         public bool UsesProxy => Instance.Mode != LaunchMode.Isolated && !string.IsNullOrWhiteSpace(Instance.SettingsSnapshot?.ProxyServer);
         public string NetworkBadgeLabel => Instance.Mode == LaunchMode.Isolated || Instance.SettingsSnapshot == null
             ? "默认网络"
             : (UsesProxy ? "HTTP 代理" : "直连");
         public Visibility ProxyAddressVisibility => UsesProxy ? Visibility.Visible : Visibility.Collapsed;
-        public string NetworkMode => Instance.Mode == LaunchMode.Isolated || Instance.SettingsSnapshot == null ? "启动网络：默认" : UsesProxy ? "启动代理" : "启动配置：直连";
         public string NetworkAddress => Instance.Mode == LaunchMode.Isolated || Instance.SettingsSnapshot == null ? "浏览器默认配置" : UsesProxy
             ? (Instance.SettingsSnapshot?.ProxyServer ?? "").Replace("http://", "").Replace("https://", "")
             : "直连";
@@ -58,35 +76,36 @@ namespace YTray.Core
         public string Duration => FormatDuration(DateTime.Now - Instance.StartedAt);
         public string LastUsed => FormatRelativeTime(DateTime.Now - Instance.StartedAt);
         public string ProfilePath => Instance.ProfilePath;
+        public string ShortProfilePath
+        {
+            get
+            {
+                var path = ProfilePath ?? "";
+                if (path.Length <= 24) return path;
+                var leaf = path.Substring(path.LastIndexOf('\\') + 1);
+                if (leaf.Length > 20) return "…\\" + leaf.Substring(0, 10) + "…" + leaf.Substring(leaf.Length - 9);
+                var parent = path.IndexOf('\\', path.Length - 22);
+                return "…" + path.Substring(parent < 0 ? path.Length - 21 : parent);
+            }
+        }
         public string AppUserModelIdText => string.IsNullOrWhiteSpace(Instance.AppUserModelId) ? "尚未分配" : Instance.AppUserModelId!;
-        public string PluginCount => $"插件 {(Instance.PluginIDs ?? new List<Guid>()).Count} 个";
 
         public bool CanCapture => !Instance.IsCapturing && !Instance.IsStopping;
         public bool CanStop => !Instance.IsStopping;
-        public string CaptureButtonText => Instance.IsCapturing ? "截图中…" : "截图";
         public string StopButtonText => Instance.IsStopping ? "正在停止…" : "停止";
         public string CaptureToolTip => Instance.IsCapturing ? "正在保存截图" : "保存当前页面截图";
         public string StopToolTip => Instance.IsStopping ? "正在停止浏览器" : "停止浏览器";
-        public string PreviewMessage => Instance.IsCapturing
-            ? "正在生成预览…"
-            : (!string.IsNullOrWhiteSpace(Instance.PreviewError)
-                ? Instance.PreviewError ?? "预览暂不可用"
-                : (IsThumbnailLoading
-                    ? "正在加载页面预览…"
-                    : (HasThumbnailArtifact && !HasThumbnail ? "预览图片加载失败" : "正在获取页面预览…")));
 
-        public BrowserInstancePresentation(BrowserInstance instance, BrowserRuntime? runtime = null)
+        public BrowserInstancePresentation(BrowserInstance instance, BrowserRuntime? runtime = null, bool listOnly = false)
         {
             Instance = instance ?? throw new ArgumentNullException(nameof(instance));
             IdentityBrush = BrowserIdentityColor.Brush(instance.DockBadge);
             IdentityForegroundBrush = BrowserIdentityColor.Brush(instance.DockBadge, foreground: true);
-            RuntimeIconSource = runtime == null ? null : BrowserIconSource.FromExecutable(runtime.ExecutablePath);
+            RuntimeIconSource = BrowserIconSource.ForRuntime(runtime);
+            if (listOnly) return;
             InstanceIconSource = BrowserIconSource.FromExecutableWithBadge(
                 runtime?.ExecutablePath ?? "", instance.DockBadge);
-            HasThumbnailArtifact = HasUsableThumbnailFile(instance.ThumbnailPath);
             ThumbnailSource = InstanceThumbnailImageSource.FromFile(instance.ThumbnailPath);
-            IsThumbnailLoading = ThumbnailSource == null
-                && InstanceThumbnailImageSource.IsLoading(instance.ThumbnailPath);
         }
 
         private static string FormatDuration(TimeSpan value)
@@ -105,11 +124,6 @@ namespace YTray.Core
             return DateTime.Now.Subtract(value).ToString("yyyy-MM-dd");
         }
 
-        private static bool HasUsableThumbnailFile(string? path)
-        {
-            try { return !string.IsNullOrWhiteSpace(path) && new FileInfo(path).Length > 0; }
-            catch { return false; }
-        }
     }
 
     internal static class InstanceThumbnailImageSource

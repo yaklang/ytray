@@ -17,7 +17,7 @@ final class MCPGatewayTests: XCTestCase {
         XCTAssertTrue(controller.applyPort())
         let configuration = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(controller.configurationJSON.utf8)) as? [String: Any])
         let servers = try XCTUnwrap(configuration["mcpServers"] as? [String: [String: Any]])
-        let authorization = try XCTUnwrap((servers["ytray"]?["headers"] as? [String: String])?["Authorization"])
+        let authorization = try XCTUnwrap((servers["ytray-browser"]?["headers"] as? [String: String])?["Authorization"])
         for restart in [false, true] {
             controller.setEnabled(true)
             XCTAssertEqual(controller.phase, .running)

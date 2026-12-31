@@ -3,6 +3,17 @@ import XCTest
 
 @MainActor
 final class SystemControlTests: XCTestCase {
+    func testStoppedControllerShowsCompleteDesktopCatalog() throws {
+        let (controller, fake, defaults) = try fixture()
+        defer { controller.stop(); defaults.removePersistentDomain(forName: fake.suite) }
+        XCTAssertEqual(controller.phase, .stopped)
+        let names = controller.mcpToolDefinitions.compactMap { $0["name"] as? String }
+        let native = DesktopNativeTools.definitions.compactMap { $0["name"] as? String }
+        XCTAssertEqual(Set(names), Set(native + ["system_status", "end_session"]))
+        XCTAssertEqual(names.count, 13)
+        XCTAssertEqual(fake.starts, 0)
+    }
+
     func testOriginRequiresExactSafeOrigin() throws {
         XCTAssertNil(try SystemControlController.normalizedOrigin(""))
         XCTAssertEqual(try SystemControlController.normalizedOrigin("https://EXAMPLE.com:443/"), "https://example.com")
@@ -63,11 +74,11 @@ final class SystemControlTests: XCTestCase {
 
         await restored.restoreIfEnabled()
         XCTAssertEqual(restoredBackend.starts, 0)
-        XCTAssertNil(restored.configurationJSON(port: 51373))
+        XCTAssertNil(try restored.configurationJSON(port: 51373))
         grants.screenRecording = true
         await restored.restoreIfEnabled()
         XCTAssertEqual(restored.phase, .running, restored.lastError)
-        XCTAssertEqual(restored.configurationJSON(port: 51373), configuration)
+        XCTAssertEqual(try restored.configurationJSON(port: 51373), configuration)
         XCTAssertNotEqual(restored.sessionID, sessionID)
         let reused = await restored.handleHTTP(request(token: token), port: 51373)
         XCTAssertEqual(reused.status, 200)
@@ -97,7 +108,7 @@ final class SystemControlTests: XCTestCase {
 
         try await controller.refreshAuthorization()
         XCTAssertEqual(controller.phase, .stopped)
-        XCTAssertNil(controller.configurationJSON(port: 51373))
+        XCTAssertNil(try controller.configurationJSON(port: 51373))
         XCTAssertEqual(fake.starts, 1)
         await controller.start()
         XCTAssertEqual(controller.phase, .running, controller.lastError)
@@ -204,7 +215,7 @@ final class SystemControlTests: XCTestCase {
         fake.validIdentity = false
         await controller.start()
         XCTAssertEqual(controller.phase, .failed)
-        XCTAssertNil(controller.configurationText(port: 51373))
+        XCTAssertNil(try controller.configurationJSON(port: 51373))
         fake.validIdentity = true
         await controller.start()
         XCTAssertEqual(controller.phase, .running, controller.lastError)
@@ -239,7 +250,7 @@ final class SystemControlTests: XCTestCase {
         }
         XCTAssertEqual(controller.phase, .stopped)
         XCTAssertEqual(fake.stops, stopsBeforeExpiry + 1)
-        XCTAssertNil(controller.configurationText(port: 51373))
+        XCTAssertNil(try controller.configurationJSON(port: 51373))
         let response = await controller.handleHTTP(request(token: token), port: 51373)
         XCTAssertEqual(response.status, 401)
         let calls = fake.calls.count
@@ -259,8 +270,10 @@ final class SystemControlTests: XCTestCase {
         let action = Task { try await controller.perform("list_apps") }
         try await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertTrue(controller.busy)
-        let approved = await controller.confirmFileAccess { XCTFail("Prompt interrupted a desktop operation"); return true }
-        XCTAssertFalse(approved)
+        do {
+            _ = try await controller.confirmFileAccess { XCTFail("Prompt interrupted a desktop operation"); return true }
+            XCTFail("Busy controller accepted a file request")
+        } catch MCPFileApproval.Failure.unavailable { }
         do { _ = try await controller.perform("list_windows"); XCTFail("Concurrent call admitted") } catch { }
         controller.stop()
         await controller.start()
@@ -347,7 +360,7 @@ final class SystemControlTests: XCTestCase {
             let enabled = await controller.enableIfAuthorized()
             XCTAssertFalse(enabled)
             XCTAssertEqual(fake.starts, 0)
-            XCTAssertNil(controller.configurationJSON(port: 51373))
+            XCTAssertNil(try controller.configurationJSON(port: 51373))
         }
         grants = ComputerControlPermissions(accessibility: true, screenRecording: true)
         let enabled = await controller.enableIfAuthorized()
@@ -358,7 +371,7 @@ final class SystemControlTests: XCTestCase {
         let servers = object["mcpServers"] as? [String: [String: Any]]
         XCTAssertEqual(servers?["ytray-system"]?["url"] as? String, "http://127.0.0.1:51373/system/mcp")
         controller.stop()
-        XCTAssertNil(controller.configurationJSON(port: 51373))
+        XCTAssertNil(try controller.configurationJSON(port: 51373))
     }
 
     func testFeedbackIsOneRedactedLifecyclePerPublicAction() async throws {
@@ -376,6 +389,9 @@ final class SystemControlTests: XCTestCase {
         let resultCount = fake.feedback.count
         _ = try await controller.perform("list_windows")
         XCTAssertEqual(fake.feedback.count, resultCount, "Readback must not create another input banner")
+        XCTAssertEqual(controller.recentActivity.first?.source, .system)
+        _ = try await controller.perform("list_windows", source: .mcp)
+        XCTAssertEqual(controller.recentActivity.first?.source, .mcp)
         controller.stop()
         XCTAssertNil(fake.feedback.last!)
     }
@@ -443,11 +459,8 @@ final class SystemControlTests: XCTestCase {
     }
 
     private func bearer(_ controller: SystemControlController) throws -> String {
-        let config = try XCTUnwrap(controller.configurationText(port: 51373)?.components(separatedBy: "\n").first)
-        let object = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any]
-        let servers = object?["mcpServers"] as? [String: [String: Any]]
-        let headers = servers?["ytray-system"]?["headers"] as? [String: String]
-        return String(try XCTUnwrap(headers?["Authorization"]).dropFirst(7))
+        let header = try XCTUnwrap(controller.mcpService(port: 51373)?.authorization)
+        return String(header.dropFirst("Bearer ".count))
     }
 
     private func request(token: String = "", method: String = "POST", origin: String? = nil, host: String = "127.0.0.1:51373", tool: String = "system_status") -> MCPHTTPRequest {

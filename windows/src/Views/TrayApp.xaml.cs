@@ -81,6 +81,7 @@ namespace YTray
 
         private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (e.PropertyName == nameof(InstanceStore.Activities)) return;
             var dispatcher = Application.Current?.Dispatcher;
             if (dispatcher == null || dispatcher.HasShutdownStarted || _statusRefreshScheduled) return;
             _statusRefreshScheduled = true;
@@ -122,28 +123,53 @@ namespace YTray
         {
             _notify.ContextMenuStrip = null;
             _menu?.Dispose();
-            _menu = new System.Windows.Forms.ContextMenuStrip();
-            _menu.Items.Add("无代理启动", null, (s, e) => LaunchFromTray(false));
-            _menu.Items.Add("使用 HTTP 代理启动", null, (s, e) => LaunchFromTray(true));
-            _menu.Items.Add("显示小组件", null, (s, e) => ShowWidget());
-            _menu.Items.Add("全部管理", null, (s, e) => ShowManager());
-            _menu.Items.Add("电脑控制…", null, (s, e) => ShowManager("system"));
-            _menu.Items.Add(_store.SystemControl.IsEnabled ? "关闭电脑控制" : "授权开启电脑控制", null, async (s, e) => {
-                try { await _store.SetComputerControlEnabledAsync(!_store.SystemControl.IsEnabled); BuildMenu(); }
-                catch (Exception error) { _notify.ShowBalloonTip(5000, "电脑控制", error.Message, System.Windows.Forms.ToolTipIcon.Info); }
-            });
             _controlEnabledInMenu = _store.SystemControl.IsEnabled;
-            _menu.Items.Add(_launchAtLogin.IsEnabled ? "关闭开机启动…" : "开启开机启动", null, (s, e) => ToggleLaunchAtLogin());
-            _menu.Items.Add("-");
-            var updateTitle = _updater.IsUpdateAvailable
-                ? $"安装 YTray v{_updater.AvailableVersion}…"
-                : "检查 YTray 更新…";
-            _menu.Items.Add(updateTitle, null, (s, e) => OpenUpdatePage());
-            _menu.Items.Add("-");
-            _menu.Items.Add("显示边缘小组件", null, (s, e) => _edgeDock.ShowDock());
-            _menu.Items.Add("-");
-            _menu.Items.Add("退出 YTray", null, (s, e) => Application.Current.Shutdown());
+            _menu = CreateMenu(_controlEnabledInMenu, _launchAtLogin.IsEnabled, _updater);
+            _menu.ItemClicked += MenuClicked;
             _notify.ContextMenuStrip = _menu;
+        }
+
+        private enum TrayCommand { Direct, Proxy, Widget, Manager, System, ToggleControl, Login, Updates, Dock, Quit }
+
+        internal static System.Windows.Forms.ContextMenuStrip CreateMenu(bool controlEnabled, bool loginEnabled, AppUpdateService updater)
+        {
+            var menu = new System.Windows.Forms.ContextMenuStrip();
+            void Add(TrayCommand command, string title) => menu.Items.Add(title).Tag = command;
+            Add(TrayCommand.Direct, "无代理启动");
+            Add(TrayCommand.Proxy, "使用代理启动");
+            Add(TrayCommand.Widget, "显示小组件");
+            Add(TrayCommand.Manager, "全部管理");
+            Add(TrayCommand.System, "电脑控制…");
+            Add(TrayCommand.ToggleControl, controlEnabled ? "关闭电脑控制" : "授权开启电脑控制");
+            Add(TrayCommand.Login, loginEnabled ? "关闭开机启动…" : "开启开机启动");
+            menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            Add(TrayCommand.Updates, updater.IsUpdateAvailable ? $"安装 YTray v{updater.AvailableVersion}…" : "检查 YTray 更新…");
+            menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            Add(TrayCommand.Dock, "显示边缘小组件");
+            menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            Add(TrayCommand.Quit, "退出 YTray");
+            return menu;
+        }
+
+        private async void MenuClicked(object? sender, System.Windows.Forms.ToolStripItemClickedEventArgs e)
+        {
+            try
+            {
+                switch (e.ClickedItem.Tag)
+                {
+                    case TrayCommand.Direct: LaunchFromTray(false); break;
+                    case TrayCommand.Proxy: LaunchFromTray(true); break;
+                    case TrayCommand.Widget: ShowWidget(); break;
+                    case TrayCommand.Manager: ShowManager(); break;
+                    case TrayCommand.System: ShowManager("system"); break;
+                    case TrayCommand.ToggleControl: await _store.SetComputerControlEnabledAsync(!_store.SystemControl.IsEnabled); break;
+                    case TrayCommand.Login: ToggleLaunchAtLogin(); break;
+                    case TrayCommand.Updates: OpenUpdatePage(); break;
+                    case TrayCommand.Dock: _edgeDock.ShowDock(); break;
+                    case TrayCommand.Quit: Application.Current.Shutdown(); break;
+                }
+            }
+            catch (Exception error) { _notify.ShowBalloonTip(5000, "YTray", error.Message, System.Windows.Forms.ToolTipIcon.Info); }
         }
 
         private void LaunchFromTray(bool usePresetProxy)
@@ -187,7 +213,7 @@ namespace YTray
         {
             if (_widget != null) return _widget;
             _widget = new WidgetView(_store, _launchAtLogin);
-            _widget.OpenManagerRequested += (s, e) => ShowManager();
+            _widget.OpenManagerRequested += ShowManager;
             return _widget;
         }
 
@@ -242,9 +268,8 @@ namespace YTray
 
         private void OpenUpdatePage()
         {
-            ShowManager("settings");
-            if (!_updater.IsUpdateAvailable && !_updater.IsBusy)
-                CrashGuard.Observe(_updater.CheckAsync(), "check-app-update-menu");
+            ShowManager();
+            _manager?.OpenUpdates();
         }
 
         private void OnUpdateBalloonClicked(object? sender, EventArgs e) => OpenUpdatePage();
@@ -253,17 +278,10 @@ namespace YTray
         {
             if (_launchAtLogin.IsEnabled)
             {
-                var choice = MessageBox.Show(
-                    "关闭后，登录 Windows 时 YTray 将不会自动进入系统托盘。",
-                    "确认关闭开机启动？",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning,
-                    MessageBoxResult.No
-                );
-                if (choice != MessageBoxResult.Yes) return;
+                if (!WorkspaceDialog.ConfirmDisableStartup()) return;
             }
             if (!_launchAtLogin.SetEnabled(!_launchAtLogin.IsEnabled))
-                MessageBox.Show(_launchAtLogin.ErrorMessage ?? "设置失败。", "YTray", MessageBoxButton.OK, MessageBoxImage.Warning);
+                WorkspaceDialog.Alert(null, _launchAtLogin.ErrorMessage ?? "设置失败。", "YTray");
         }
 
         private void OnManagerClosed(object? sender, EventArgs e)
