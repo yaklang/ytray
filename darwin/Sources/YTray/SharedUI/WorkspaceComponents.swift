@@ -8,6 +8,50 @@ enum WorkspaceStyle {
     static let insetSurface = Color(nsColor: .textBackgroundColor)
 }
 
+enum WorkspaceLayout {
+    case network, plugins, mcp
+
+    func usesColumns(in size: CGSize) -> Bool {
+        // Leave room below each page's non-scrolling controls for the two panes.
+        switch self {
+        case .network: return size.width >= 810 && size.height >= 480
+        case .plugins: return size.width >= 790 && size.height >= 480
+        case .mcp: return size.width >= 870 && size.height >= 620
+        }
+    }
+}
+
+/// A split workspace gives the remaining height to its scrollable panes.
+/// A small window scrolls the whole stack, without nested vertical lists.
+struct WorkspacePage<Content: View>: View {
+    let layout: WorkspaceLayout
+    @ViewBuilder let content: (CGSize, Bool) -> Content
+
+    var body: some View {
+        GeometryReader { bounds in
+            let split = layout.usesColumns(in: bounds.size)
+            VStack(alignment: .leading, spacing: 14) {
+                content(bounds.size, split)
+            }
+            .padding(WorkspaceStyle.inset)
+            .workspaceScroll(!split)
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder func workspaceScroll(_ enabled: Bool) -> some View {
+        if enabled {
+            ScrollView {
+                self.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        } else {
+            self
+        }
+    }
+}
+
 struct LibraryEmptyCard: View {
     let title: String
     let symbol: String

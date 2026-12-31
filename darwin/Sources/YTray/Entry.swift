@@ -416,6 +416,12 @@ enum YTrayMain {
         withExtendedLifetime(window) {}
     }
 
+    // CI's virtual display may be smaller than the preferred manager window.
+    // Let only the offscreen renderer extend past the visible screen bounds.
+    private final class PreviewWindow: NSWindow {
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+    }
+
     @MainActor
     private static func renderManager(application: NSApplication, output: String, section: String) {
         guard let destination = ManagerSection.allCases.first(where: {
@@ -429,6 +435,9 @@ enum YTrayMain {
         let store = renderStore(in: scratch)
         let navigation = ManagerNavigation()
         if destination != .settings { navigation.open(destination) }
+        if destination == .instances, CommandLine.arguments.contains("--show-detail"), let first = store.instances.first {
+            navigation.reveal(first.id)
+        }
         let launchAtLogin = LaunchAtLoginManager(
             backend: PreviewLaunchAtLoginBackend(),
             packagedApplication: true
@@ -451,7 +460,7 @@ enum YTrayMain {
             ? ManagerWindowMetrics.minimumSize : ManagerWindowMetrics.preferredSize
         hosting.frame = NSRect(origin: .zero, size: isSheet ? hosting.fittingSize : managerSize)
         hosting.appearance = renderAppearance
-        let window = NSWindow(
+        let window = PreviewWindow(
             contentRect: hosting.frame,
             styleMask: isSheet ? .borderless : [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -461,8 +470,13 @@ enum YTrayMain {
         window.contentView = hosting
         window.appearance = renderAppearance
         window.orderFrontRegardless()
+        if !isSheet { window.setContentSize(managerSize) }
         application.setActivationPolicy(.prohibited)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            guard isSheet || hosting.bounds.size == managerSize else {
+                fputs("Unexpected manager snapshot size: \(hosting.bounds.size), expected \(managerSize)\n", stderr)
+                exit(1)
+            }
             hosting.layoutSubtreeIfNeeded()
             guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
                 fputs("cannot allocate manager bitmap\n", stderr)
@@ -509,6 +523,23 @@ enum YTrayMain {
         let custom = BrowserPlugin(name: "示例本地调试插件", version: "1.0.0",
                                    path: scratch.appendingPathComponent("SampleExtension").path,
                                    manifestVersion: 3, pinToToolbar: false)
+        // Give the gallery the same asynchronous manifest-loading path as a
+        // real installation, including permissions too long for equal columns.
+        for plugin in [managed, custom] {
+            let directory = URL(fileURLWithPath: plugin.path, isDirectory: true)
+            let permissions = plugin.id == managed.id
+                ? ["activeTab", "alarms", "declarativeNetRequest", "storage", "tabs", "webRequestAuthProvider"]
+                : ["storage"]
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let manifest: [String: Any] = ["manifest_version": 3, "name": plugin.name,
+                                               "version": plugin.version, "permissions": permissions]
+                try JSONSerialization.data(withJSONObject: manifest).write(to: directory.appendingPathComponent("manifest.json"))
+            } catch {
+                fputs("Cannot prepare preview plugin: \(error)\n", stderr)
+                exit(1)
+            }
+        }
         store.plugins = [managed, custom]
         store.settings.defaultPluginIDs = [managed.id, custom.id]
         store.extensionManifest = ExtensionManifest(latest: managed.version, updatedAt: "2026-09-16", versions: [])

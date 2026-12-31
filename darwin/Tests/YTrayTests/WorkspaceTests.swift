@@ -3,6 +3,61 @@ import SwiftUI
 @testable import YTray
 
 final class WorkspaceTests: XCTestCase {
+    func testIdentityOverviewKeepsPreviewBesideDetailsAtDefaultWindowSize() {
+        // Both scrollbar styles, plus the full-width inspector opened from the compact list.
+        let layout = IdentityOverviewLayout()
+        for width: CGFloat in [682, 667, 609] {
+            let frames = layout.frames(width: width) { index, _ in index == 0 ? 286 : 304 }
+            let preview = frames[0], info = frames[1]
+            XCTAssertEqual(preview.minY, info.minY)
+            XCTAssertEqual(preview.maxY, info.maxY)
+            XCTAssertEqual(preview.height, 304)
+            XCTAssertEqual(preview.maxX + 12, info.minX)
+            XCTAssertEqual(info.maxX, width)
+            XCTAssertEqual(preview.width / (info.width + 12), 1.15, accuracy: 0.01)
+        }
+    }
+
+    func testIdentityOverviewStacksOnlyWhenTheInspectorIsTooNarrow() {
+        let frames = IdentityOverviewLayout().frames(width: 460) { index, width in
+            XCTAssertEqual(width, 460)
+            return index == 0 ? 310 : 304
+        }
+        XCTAssertEqual(frames[0], CGRect(x: 0, y: 0, width: 460, height: 310))
+        XCTAssertEqual(frames[1], CGRect(x: 0, y: 322, width: 460, height: 304))
+    }
+
+    func testWorkspacePanesUseAvailableSpaceAfterNavigationAndHeader() {
+        let preferred = CGSize(width: 1060, height: 752)
+        let compact = CGSize(width: 660, height: 548)
+        for layout in [WorkspaceLayout.network, .plugins, .mcp] {
+            XCTAssertTrue(layout.usesColumns(in: preferred))
+            XCTAssertFalse(layout.usesColumns(in: compact))
+            XCTAssertFalse(layout.usesColumns(in: CGSize(width: compact.width, height: preferred.height)))
+        }
+        let short = CGSize(width: preferred.width, height: compact.height)
+        XCTAssertTrue(WorkspaceLayout.plugins.usesColumns(in: short))
+        XCTAssertTrue(WorkspaceLayout.network.usesColumns(in: short))
+        XCTAssertFalse(WorkspaceLayout.mcp.usesColumns(in: short))
+    }
+
+    @MainActor
+    func testManagerSegmentsKeepIntrinsicWidthAndFitNarrowToolbars() {
+        let segments = ManagerSegments(title: "Mode", selection: .constant(0), options: [0, 1, 2]) {
+            ["Direct", "Use proxy", "Ask each time"][$0]
+        }
+        let host = NSHostingController(rootView: segments)
+        let normal = host.sizeThatFits(in: CGSize(width: 500, height: 60))
+        let wide = host.sizeThatFits(in: CGSize(width: 900, height: 60))
+        let narrow = host.sizeThatFits(in: CGSize(width: 140, height: 60))
+        XCTAssertEqual(normal.width, wide.width, accuracy: 1)
+        XCTAssertGreaterThan(normal.width, 140)
+        XCTAssertLessThanOrEqual(narrow.width, 140)
+        for size in [wide, normal, narrow] {
+            XCTAssertEqual(size.height, ManagerMetrics.controlHeight, accuracy: 1)
+        }
+    }
+
     @MainActor
     func testEnvironmentResolutionRejectsConflictsAndDoesNotExposeFlags() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

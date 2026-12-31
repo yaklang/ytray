@@ -87,9 +87,7 @@ struct TemplateEditor: View {
                     Text("每次随机").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 200)
             }
-            Picker("编辑", selection: $page) {
-                ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented)
+            ManagerSegments(title: "编辑", selection: $page, options: Page.allCases) { $0.rawValue }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
