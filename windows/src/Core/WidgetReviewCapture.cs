@@ -30,13 +30,9 @@ namespace YTray.Core
             };
             store.Runtimes.Add(runtime);
             store.Settings.DefaultRuntimeID = runtime.Id;
-            store.Settings.PresetProxyHost = "127.0.0.1";
-            store.Settings.PresetProxyScheme = ProxyScheme.Http;
-            store.Settings.PresetProxyPort = 8083;
-            store.Settings.PresetProxyUsername = store.Settings.PresetProxyPassword = store.Settings.PresetProxyRemark = "";
+            store.Settings.DefaultProxyId = null;
             store.Settings.PresetProxyCheckTarget = "";
             store.Settings.RecentProxyPresets.Clear();
-            store.IsProxyAdvancedExpanded = true;
             var titles = new[] { "页面内容自动缩略图", "页面内容自动缩略图", "登录页调试", "项目文档", "代理设置" };
             var colors = new[] { "#FF9F0A", "#0A84FF", "#32D74B", "#BF5AF2", "#64D2E3" };
             for (var index = 0; index < titles.Length; index++)
@@ -67,6 +63,7 @@ namespace YTray.Core
             ThemeManager.Initialize(AppThemePreference.Dark);
             var widget = new WidgetView(store, new LaunchAtLoginManager(new PreviewLaunchAtLoginBackend()))
             {
+                IsProxyAdvancedExpanded = true,
                 Left = 80, Top = 40, ShowActivated = true, ShowInTaskbar = preview,
             };
             widget.Show();
@@ -109,8 +106,9 @@ namespace YTray.Core
             }
             try
             {
+                var settings = new ManagerView(store, new LaunchAtLoginManager(new PreviewLaunchAtLoginBackend()));
+                widget.OpenManagerRequested += section => { settings.Show(); settings.NavigateTo(section!); };
                 widget.ComputerAdvancedButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                var settings = widget.ComputerSettingsWindow!;
                 await settings.Dispatcher.InvokeAsync(() => settings.UpdateLayout(), DispatcherPriority.ApplicationIdle);
                 SystemControl.ControlReviewCapture.Save(settings, Path.Combine(directory, "control-advanced-dark.png"));
                 ThemeManager.SetPreference(AppThemePreference.Light); settings.UpdateLayout();

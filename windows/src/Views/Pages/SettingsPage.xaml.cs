@@ -14,8 +14,8 @@ namespace YTray.Views.Pages
     {
         private readonly InstanceStore _store;
         private readonly LaunchAtLoginManager _launchAtLogin;
-        private bool _loadingControls;
-        private int _feedbackGeneration;
+        private readonly FormUpdate _update = new();
+        private readonly TimedFeedback _feedback = new();
 
         public SettingsPage(InstanceStore store, LaunchAtLoginManager? launchAtLogin = null)
         {
@@ -25,6 +25,41 @@ namespace YTray.Views.Pages
             Loaded += OnLoaded;
             Unloaded += OnUnloaded;
             Load();
+            foreach (var input in new[] { HomeUrlBox, DebugPortBox, FlagsBox })
+                input.LostKeyboardFocus += (_, __) =>
+                {
+                    if (_update.Active || !IsLoaded || string.IsNullOrWhiteSpace(HomeUrlBox.Text) ||
+                        !int.TryParse(DebugPortBox.Text, out var port) || port < 1024 || port > 65535) return;
+                    var settings = _store.Settings;
+                    if (settings.HomeURL != HomeUrlBox.Text.Trim() || settings.DebugPort != port || settings.AdditionalFlags != FlagsBox.Text)
+                        Commit();
+                };
+        }
+
+        private void Section_Changed(object sender, SelectionChangedEventArgs e)
+        {
+            if (Diagnostics == null || Sections.SelectedItem == null) return;
+            var selected = Sections.SelectedItem;
+            Visibility Show(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
+            General.Visibility = Show(selected == GeneralSection);
+            Updates.Visibility = Show(selected == GeneralSection || selected == UpdatesSection);
+            CheckUpdate.Visibility = Show(selected == UpdatesSection);
+            AppearanceHeading.Visibility = Show(selected == GeneralSection);
+            Appearance.Visibility = Show(selected == GeneralSection || selected == AppearanceSection);
+            Appearance.Margin = new Thickness(0, selected == GeneralSection ? 16 : 0, 0, 0);
+            Launch.Visibility = Show(selected == LaunchSection);
+            Isolation.Visibility = Show(selected == IsolationSection);
+            Diagnostics.Visibility = Show(selected == DiagnosticsSection);
+            SectionScroll.ScrollToHome();
+        }
+
+        private void Done_Click(object sender, RoutedEventArgs e) => (Window.GetWindow(this) as ManagerView)?.CloseSheet();
+
+        private void Logs_Click(object sender, RoutedEventArgs e) => (Window.GetWindow(this) as ManagerView)?.StatusLogs_Click(sender, e);
+
+        private void Update_Click(object sender, RoutedEventArgs e)
+        {
+            if (Window.GetWindow(this) is ManagerView manager && manager.CloseSheet()) manager.OpenUpdates();
         }
 
         private void OnLoaded(object sender, RoutedEventArgs e)
@@ -58,9 +93,7 @@ namespace YTray.Views.Pages
         private void SyncThemeSelection()
         {
             if (SystemThemeChoice == null) return;
-            _loadingControls = true;
-            UpdateThemeChoiceVisuals();
-            _loadingControls = false;
+            _update.Run(UpdateThemeChoiceVisuals);
             RefreshThemeDescription();
         }
 
@@ -91,7 +124,12 @@ namespace YTray.Views.Pages
 
         private void Load()
         {
-            _loadingControls = true;
+            _update.Run(LoadControls);
+            RefreshThemeDescription();
+        }
+
+        private void LoadControls()
+        {
             HomeUrlBox.Text = _store.Settings.HomeURL;
             DebugPortBox.Text = _store.Settings.DebugPort.ToString();
             AutoConnectYakitCheck.IsChecked = _store.Settings.AutoConnectYakit;
@@ -105,26 +143,15 @@ namespace YTray.Views.Pages
             SyncStartupControls();
             SyncEdgeDockControls();
             UpdateThemeChoiceVisuals();
-            _loadingControls = false;
-            RefreshThemeDescription();
         }
 
         private void StartupSwitch_Click(object sender, RoutedEventArgs e)
         {
-            if (_loadingControls) return;
+            if (_update.Active) return;
             if (_launchAtLogin.IsEnabled)
             {
-                var choice = MessageBox.Show(
-                    "关闭后，登录 Windows 时 YTray 将不会自动进入系统托盘。",
-                    "确认关闭开机启动？",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning,
-                    MessageBoxResult.No);
-                if (choice != MessageBoxResult.Yes)
-                {
-                    SyncStartupControls();
-                    return;
-                }
+                SyncStartupControls();
+                if (!WorkspaceDialog.ConfirmDisableStartup(Window.GetWindow(this))) return;
             }
             if (!_launchAtLogin.SetEnabled(!_launchAtLogin.IsEnabled))
                 ShowFeedback(_launchAtLogin.ErrorMessage ?? "开机启动设置失败", true);
@@ -135,7 +162,7 @@ namespace YTray.Views.Pages
 
         private void EdgeDockSwitch_Click(object sender, RoutedEventArgs e)
         {
-            if (_loadingControls) return;
+            if (_update.Active) return;
             var enabled = EdgeDockSwitch.IsChecked == true;
             _store.Settings.EdgeDockEnabled = enabled;
             _store.SaveSettings();
@@ -145,7 +172,7 @@ namespace YTray.Views.Pages
 
         private void DockSide_Click(object sender, RoutedEventArgs e)
         {
-            if (_loadingControls || !(sender is Button button)) return;
+            if (_update.Active || !(sender is Button button)) return;
             _store.Settings.EdgeDockOnLeft = string.Equals(button.Tag?.ToString(), "Left", StringComparison.OrdinalIgnoreCase);
             _store.SaveSettings();
             SyncEdgeDockControls();
@@ -163,7 +190,7 @@ namespace YTray.Views.Pages
 
         private void AutoUpdateSwitch_Click(object sender, RoutedEventArgs e)
         {
-            if (_loadingControls) return;
+            if (_update.Active) return;
             _store.Settings.CheckForAppUpdates = AutoUpdateSwitch.IsChecked == true;
             _store.SaveSettings();
             ShowFeedback(_store.Settings.CheckForAppUpdates ? "已开启自动检测更新" : "已关闭自动检测更新");
@@ -171,7 +198,7 @@ namespace YTray.Views.Pages
 
         private void BehaviorSwitch_Click(object sender, RoutedEventArgs e)
         {
-            if (_loadingControls) return;
+            if (_update.Active) return;
             _store.SetAutoConnectYakit(AutoConnectYakitCheck.IsChecked == true);
             _store.Settings.RestrictWebRTC = WebRTCCheck.IsChecked == true;
             _store.Settings.DisableNotifications = NotificationsCheck.IsChecked == true;
@@ -184,7 +211,7 @@ namespace YTray.Views.Pages
 
         private void ThemeChoice_Click(object sender, RoutedEventArgs e)
         {
-            if (_store == null || _loadingControls || !(sender is Button button)
+            if (_store == null || _update.Active || !(sender is Button button)
                 || !Enum.TryParse(button.Tag?.ToString(), out AppThemePreference preference)) return;
             _store.SetThemePreference(preference);
             ShowFeedback("主题已应用");
@@ -219,20 +246,22 @@ namespace YTray.Views.Pages
                 : $"当前固定为{(_store.Settings.ThemePreference == AppThemePreference.Dark ? "深色" : "浅色")}";
         }
 
-        private void Save_Click(object s, RoutedEventArgs e)
+        internal bool Commit()
         {
             var homeUrl = HomeUrlBox.Text.Trim();
             if (string.IsNullOrWhiteSpace(homeUrl))
             {
                 ShowFeedback("请输入起始地址", true);
+                LaunchSection.IsSelected = true;
                 HomeUrlBox.Focus();
-                return;
+                return false;
             }
             if (!int.TryParse(DebugPortBox.Text, out int port) || port < 1024 || port > 65535)
             {
                 ShowFeedback("调试端口应为 1024–65535", true);
+                LaunchSection.IsSelected = true;
                 DebugPortBox.Focus();
-                return;
+                return false;
             }
             _store.Settings.HomeURL = homeUrl;
             _store.Settings.DebugPort = port;
@@ -244,11 +273,12 @@ namespace YTray.Views.Pages
             _store.Settings.ColorizeBrowserInstances = ColorizeCheck.IsChecked == true;
             _store.Settings.AdditionalFlags = FlagsBox.Text;
             _store.SaveSettings();
-            ShowFeedback("设置已保存");
+            return true;
         }
 
         private void Reset_Click(object sender, RoutedEventArgs e)
         {
+            if (!WorkspaceDialog.Confirm(Window.GetWindow(this), "将恢复默认启动参数、隔离行为和主题。", "恢复默认设置", "恢复默认")) return;
             var defaults = new LaunchSettings(_store.Settings.DefaultRuntimeID);
             HomeUrlBox.Text = defaults.HomeURL;
             DebugPortBox.Text = defaults.DebugPort.ToString();
@@ -260,7 +290,7 @@ namespace YTray.Views.Pages
             ColorizeCheck.IsChecked = defaults.ColorizeBrowserInstances;
             FlagsBox.Text = defaults.AdditionalFlags;
             _store.SetThemePreference(AppThemePreference.System);
-            ShowFeedback("已恢复默认值，点击保存生效");
+            ShowFeedback("已恢复默认值");
         }
 
         private void RestoreFlags_Click(object sender, RoutedEventArgs e)
@@ -270,16 +300,8 @@ namespace YTray.Views.Pages
             ShowFeedback("已填入推荐参数");
         }
 
-        private async void ShowFeedback(string message, bool isError = false)
-        {
-            var generation = ++_feedbackGeneration;
-            SaveStatus.Text = message;
-            SaveStatus.Foreground = (Brush)FindResource(isError ? "DangerBrush" : "SuccessBrush");
-            SaveStatusBorder.Background = (Brush)FindResource(isError ? "DangerPaleBrush" : "SuccessPaleBrush");
-            SaveStatusBorder.Visibility = Visibility.Visible;
-            await System.Threading.Tasks.Task.Delay(2400);
-            if (generation == _feedbackGeneration && IsLoaded)
-                SaveStatusBorder.Visibility = Visibility.Collapsed;
-        }
+        private void ShowFeedback(string message, bool isError = false) =>
+            _feedback.Show(SaveStatusBorder, SaveStatus, message, 2400, isError ? "DangerBrush" : "SuccessBrush",
+                isError ? "DangerPaleBrush" : "SuccessPaleBrush");
     }
 }

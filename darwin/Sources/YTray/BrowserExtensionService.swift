@@ -5,64 +5,6 @@ struct ExtensionLoadingError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-struct BrowserDevToolsError: LocalizedError {
-    let code: Int
-    let message: String
-    var errorDescription: String? { message }
-    var isUnavailable: Bool {
-        code == -32601 || message.lowercased().hasPrefix("method not available")
-    }
-}
-
-/// Extension commands must go to the browser target, not a page WebSocket.
-enum BrowserDevTools {
-    static func socketURL(debugPort: Int) async throws -> URL {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.connectionProxyDictionary = [:]
-        configuration.timeoutIntervalForRequest = 3
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
-        guard (1...65_535).contains(debugPort),
-              let endpoint = URL(string: "http://127.0.0.1:\(debugPort)/json/version") else {
-            throw URLError(.badURL)
-        }
-        let (data, response) = try await session.data(from: endpoint)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let address = object["webSocketDebuggerUrl"] as? String else {
-            throw URLError(.badServerResponse)
-        }
-        return try validatedSocketURL(address, debugPort: debugPort)
-    }
-
-    static func validatedSocketURL(_ address: String, debugPort: Int) throws -> URL {
-        guard let url = URL(string: address), url.scheme == "ws", url.host == "127.0.0.1",
-              url.port == debugPort, url.user == nil, url.password == nil,
-              url.path.hasPrefix("/devtools/browser/"), url.path != "/devtools/browser/" else {
-            throw ExtensionLoadingError(message: "浏览器返回了无效的本地调试地址")
-        }
-        return url
-    }
-
-    static func send(socketURL: URL, method: String, parameters: [String: Any] = [:]) async throws -> [String: Any] {
-        try Task.checkCancellation()
-        let request = try JSONSerialization.data(withJSONObject: ["id": 1, "method": method, "params": parameters])
-        let messages = try await RawWebSocket.exchange(url: socketURL, message: request)
-        try Task.checkCancellation()
-        for data in messages {
-            guard let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  reply["id"] as? Int == 1 else { continue }
-            if let error = reply["error"] as? [String: Any] {
-                throw BrowserDevToolsError(code: error["code"] as? Int ?? 0,
-                                          message: error["message"] as? String ?? "扩展接口返回错误")
-            }
-            guard let result = reply["result"] as? [String: Any] else { break }
-            return result
-        }
-        throw ExtensionLoadingError(message: "浏览器没有返回扩展操作结果")
-    }
-}
-
 enum BrowserExtensionService {
     static func legacyLoadingExpected(runtimeKind: BrowserKind?, version: String?) -> Bool {
         let major = version?.split(separator: ".").first.flatMap { Int($0) }

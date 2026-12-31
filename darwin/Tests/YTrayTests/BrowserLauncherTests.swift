@@ -495,16 +495,18 @@ final class BrowserLauncherTests: XCTestCase {
 
         XCTAssertTrue(controller.isEnabled)
         XCTAssertEqual(controller.configuredPort, YTrayMCPController.defaultPort)
-        XCTAssertTrue(controller.configurationText.contains("Authorization: Bearer "))
-        XCTAssertTrue(controller.configurationText.contains("http://127.0.0.1:51373/mcp"))
-
+        XCTAssertTrue(controller.browserService.authorization?.hasPrefix("Bearer ") == true)
+        XCTAssertEqual(controller.browserService.url, "http://127.0.0.1:51373/mcp")
         controller.setEnabled(false)
+        controller.draftPort = "65536"
+        XCTAssertFalse(controller.applyPort())
+        XCTAssertEqual(controller.configuredPort, YTrayMCPController.defaultPort)
         controller.draftPort = "52123"
         XCTAssertTrue(controller.applyPort())
         let configuration = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(controller.configurationJSON.utf8)) as? [String: Any])
         let configuredServers = configuration["mcpServers"] as? [String: [String: Any]]
-        XCTAssertEqual(configuredServers?["ytray"]?["url"] as? String, controller.endpoint)
-        XCTAssertTrue((configuredServers?["ytray"]?["headers"] as? [String: String])?["Authorization"]?.hasPrefix("Bearer ") == true)
+        XCTAssertEqual(configuredServers?["ytray-browser"]?["url"] as? String, controller.endpoint)
+        XCTAssertTrue((configuredServers?["ytray-browser"]?["headers"] as? [String: String])?["Authorization"]?.hasPrefix("Bearer ") == true)
 
         let restored = YTrayMCPController(store: store, defaults: defaults)
         XCTAssertFalse(restored.isEnabled)
@@ -550,13 +552,14 @@ final class BrowserLauncherTests: XCTestCase {
         let toolsText = String(decoding: toolsResponse.body, as: UTF8.self)
         XCTAssertEqual(toolsResponse.status, 200)
         let desktop = DesktopNativeTools.definitions + [["name": "system_status"], ["name": "end_session"]]
-        for tool in router.toolDefinitions + desktop.map(MCPToolTitles.localized) {
+        for tool in MCPServer.tools + router.toolDefinitions + desktop.map(MCPToolTitles.localized) {
             let name = try XCTUnwrap(tool["name"] as? String)
             let meta = try XCTUnwrap(tool["_meta"] as? [String: Any], name)
             let titles = try XCTUnwrap(meta["yaklang.com/titleI18n"] as? [String: String], name)
             let en = try XCTUnwrap(titles["en"], name)
             let zh = try XCTUnwrap(titles["zh"], name)
             XCTAssertEqual(tool["title"] as? String, en, name)
+            XCTAssertEqual(MCPToolTitles.title(name), zh, name)
             XCTAssertFalse(zh.isEmpty || en.isEmpty || en == zh, name)
             if name == "browser_list_pages" { XCTAssertEqual(zh, "查看浏览器标签页") }
         }
@@ -618,10 +621,7 @@ final class BrowserLauncherTests: XCTestCase {
         let (_, unauthorizedResponse) = try await URLSession.shared.data(for: request)
         XCTAssertEqual((unauthorizedResponse as? HTTPURLResponse)?.statusCode, 401)
 
-        let authorization = try XCTUnwrap(controller.configurationText
-            .components(separatedBy: .newlines)
-            .first(where: { $0.hasPrefix("Authorization: ") }))
-            .replacingOccurrences(of: "Authorization: ", with: "")
+        let authorization = try XCTUnwrap(controller.browserService.authorization)
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
         request.setValue("2025-11-25", forHTTPHeaderField: "MCP-Protocol-Version")
         request.setValue("https://attacker.example", forHTTPHeaderField: "Origin")
@@ -670,10 +670,10 @@ final class BrowserLauncherTests: XCTestCase {
                 process.waitUntilExit()
             }
         }
-        let isReady = await ScreenshotService.waitUntilReady(debugPort: port, attempts: 60)
+        let isReady = await BrowserDevTools.waitUntilReady(debugPort: port, attempts: 60)
         XCTAssertTrue(isReady)
 
-        let content = try await ScreenshotService.pageContent(
+        let content = try await BrowserDevTools.pageContent(
             debugPort: port,
             maximumCharacters: 10_000,
             includeHTML: true
@@ -682,7 +682,7 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertTrue((content["text"] as? String)?.contains("opened by the user") ?? false)
         XCTAssertTrue((content["html"] as? String)?.contains("id=\"context\"") ?? false)
 
-        let evaluation = try await ScreenshotService.evaluateJavaScript(
+        let evaluation = try await BrowserDevTools.evaluateJavaScript(
             debugPort: port,
             expression: "document.querySelector('#context').textContent.toUpperCase()"
         )
@@ -721,13 +721,17 @@ final class BrowserLauncherTests: XCTestCase {
     }
 
     func testManagerWindowUsesAvailableScreenWithoutStartingAtMinimumWidth() {
-        XCTAssertEqual(
-            ManagerWindowMetrics.contentSize(for: NSRect(x: 0, y: 0, width: 1_440, height: 900)),
-            NSSize(width: 1_180, height: 760)
-        )
+        let spacious = ManagerWindowMetrics.contentSize(for: NSRect(x: 0, y: 0, width: 1_440, height: 900))
+        XCTAssertEqual(spacious, ManagerWindowMetrics.preferredSize)
+        XCTAssertGreaterThan(spacious.width, ManagerWindowMetrics.minimumSize.width)
+        XCTAssertGreaterThan(spacious.height, ManagerWindowMetrics.minimumSize.height)
         XCTAssertEqual(
             ManagerWindowMetrics.contentSize(for: NSRect(x: 0, y: 0, width: 1_024, height: 700)),
             NSSize(width: 976, height: 652)
+        )
+        XCTAssertEqual(
+            ManagerWindowMetrics.contentSize(for: NSRect(x: 0, y: 0, width: 800, height: 600)),
+            ManagerWindowMetrics.minimumSize
         )
     }
 
@@ -830,8 +834,63 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertEqual(store.runningInstances.count, 1)
     }
 
+    func testRestoreChecksProxyIdentityAndEndpointBeforeLoadingPassword() throws {
+        let saved = ProxyPreset(server: "http://one.example:8080", remark: "", username: "shared", password: "right")
+        let other = ProxyPreset(server: "http://two.example:8080", remark: "", username: "shared", password: "wrong")
+        var snapshot = LaunchSettings()
+        snapshot.applyProxy(saved)
+        var restored = try JSONDecoder().decode(LaunchSettings.self, from: JSONEncoder().encode(snapshot))
+        XCTAssertThrowsError(try restored.restoreProxyCredentials(from: [other]))
+        var changed = other
+        changed.id = saved.id
+        XCTAssertThrowsError(try restored.restoreProxyCredentials(from: [changed]))
+        try restored.restoreProxyCredentials(from: [other, saved])
+        XCTAssertEqual(restored.proxyPassword, saved.password)
+    }
+
+    func testNewIdentityNetworkPreference() throws {
+        let legacy = try JSONDecoder().decode(LaunchSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.newIdentityNetwork, .direct)
+        for choice in [IdentityNetwork.ask, .proxy] {
+            var settings = legacy
+            settings.newIdentityNetwork = choice
+            let data = try JSONEncoder().encode(settings)
+            XCTAssertEqual(try JSONDecoder().decode(LaunchSettings.self, from: data).newIdentityNetwork, choice)
+        }
+    }
+
+    func testIdentityTagsNetworkAndPersistedActivityMetadata() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        var identity = BrowserInstance(name: "管理员", runtimeID: UUID(), runtimeName: "Chrome",
+                                       mode: .quick, processID: 1, debugPort: 9222,
+                                       profilePath: "/tmp/profile", startURL: "about:blank")
+        let legacy = try decoder.decode(BrowserInstance.self, from: encoder.encode(identity))
+        XCTAssertNil(legacy.tags)
+        XCTAssertNil(legacy.nextNetwork)
+        let preset = UUID()
+        identity.tags = ["生产", "测试"]
+        identity.nextNetwork = .proxy(preset)
+        let restored = try decoder.decode(BrowserInstance.self, from: encoder.encode(identity))
+        XCTAssertTrue(restored.matches("生产"))
+        XCTAssertEqual(restored.pendingProxyID, preset)
+        let activity = IdentityActivity(instanceID: identity.id, badge: "A", action: "click", source: .mcp, category: .browser, succeeded: false,
+                                        clientID: UUID(), clientName: "Private client", step: 3)
+        let data = try encoder.encode(activity)
+        let saved = try decoder.decode(IdentityActivity.self, from: data)
+        XCTAssertEqual(saved.source, .mcp)
+        XCTAssertEqual(saved.category, .browser)
+        XCTAssertFalse(saved.succeeded)
+        let network = IdentityActivity(instanceID: nil, badge: "", action: "probe", category: .network)
+        XCTAssertNil(try decoder.decode(IdentityActivity.self, from: encoder.encode(network)).instanceID)
+        XCTAssertEqual(saved.action, activity.action)
+        XCTAssertEqual(saved.clientID, activity.clientID)
+        XCTAssertEqual(saved.clientName, activity.clientName)
+        XCTAssertEqual(saved.step, activity.step)
+    }
+
     @MainActor
-    func testHistoryKeepsNewestEntryPerDockBadgeAndCanClearAll() throws {
+    func testSleepingIdentitiesSurviveDuplicateBadgesAndReserveTheirLetters() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ytray-history-merge-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -860,7 +919,8 @@ final class BrowserLauncherTests: XCTestCase {
         try encoder.encode(state).write(to: directory.appendingPathComponent("state.json"))
 
         let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false)
-        XCTAssertEqual(store.historyInstances.map(\.name), ["新 A"])
+        XCTAssertEqual(store.historyInstances.map(\.id), [older.id, newest.id])
+        XCTAssertEqual(store.nextAvailableDockBadge(), "C")
         XCTAssertEqual(store.runningInstances.map(\.name), ["运行中 B"])
 
         store.removeAllHistory()
@@ -926,6 +986,31 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertNotNil(store.errorMessage)
     }
 
+    @MainActor
+    func testProxyReportIsScopedToMatchingPresetCredentialsAndTarget() throws {
+        XCTAssertEqual(HTTPProxyAddress.displayAddress("https://[::1]:9080"), "[::1]:9080")
+        XCTAssertEqual(HTTPProxyAddress.displayAddress("http://localhost:9090"), "localhost:9090")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { do { try FileManager.default.removeItem(at: directory) } catch { XCTFail(error.localizedDescription) } }
+        let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false)
+        var proxy = ProxyPreset(server: "https://localhost:9080", remark: "local")
+        store.saveProxyPreset(proxy, target: "")
+        store.selectProxyPreset(proxy)
+        let report = ProxyCheckReport(details: [ProxyCheckDetail(target: "https://example.test", isSuccess: true,
+                                                                 message: "OK", elapsedMilliseconds: 17)])
+        store.cacheProxyReport(report, for: proxy, target: "")
+        XCTAssertEqual(store.proxyCheckReport, report)
+        var snapshot = LaunchSettings()
+        snapshot.proxyServer = proxy.server
+        XCTAssertEqual(store.proxyReport(for: snapshot), report)
+        proxy.password = "new"
+        store.saveProxyPreset(proxy, target: "")
+        XCTAssertNil(store.proxyCheckReport)
+        XCTAssertNil(store.proxyReport(for: snapshot))
+        store.cacheProxyReport(report, for: proxy, target: "obsolete")
+        XCTAssertNil(store.proxyReports[proxy.id])
+    }
+
     func testHTTPProxyNormalizationOnlyAcceptsHTTPProxyAddresses() throws {
         XCTAssertEqual(try HTTPProxyAddress.normalize("127.0.0.1:8083"), "http://127.0.0.1:8083")
         XCTAssertEqual(try HTTPProxyAddress.normalize(" HTTPS://proxy.example:8443/ "), "https://proxy.example:8443")
@@ -947,6 +1032,72 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertEqual(endpoint.port, 8083)
     }
 
+    func testWorkspaceTemplateAndClientConfig() throws {
+        let template = IdentityTemplate(name: "测试", randomize: true, blockNotifications: false,
+                                        environment: BrowserEnvironment(webRTC: .restricted),
+                                        regionPool: ["Asia/Tokyo"], windowPool: ["1280×800"])
+        var settings = LaunchSettings()
+        settings.additionalFlags = "--lang=en-US\n--window-size=1024,768\n--disable-translate"
+        template.apply(to: &settings)
+        XCTAssertEqual(settings.additionalFlags, "--disable-translate\n--lang=ja-JP\n--window-size=1280,800")
+        XCTAssertFalse(settings.disableNotifications)
+        XCTAssertTrue(settings.restrictWebRTC)
+        XCTAssertFalse(LaunchSettings.validFlags("--proxy-server=localhost:1234"))
+        var proxy = ProxyPreset(server: "http://127.0.0.1:8011", remark: "已保存")
+        proxy.saved = true
+        settings.rememberProxy(proxy, templates: [])
+        for port in 8012...8019 {
+            settings.rememberProxy(ProxyPreset(server: "http://127.0.0.1:\(port)", remark: ""), templates: [])
+        }
+        let data = try JSONEncoder().encode(settings)
+        let restored = try JSONDecoder().decode(LaunchSettings.self, from: data)
+        XCTAssertEqual(restored.recentProxyPresets.last?.id, proxy.id)
+        XCTAssertEqual(restored.recentProxyPresets.count, 6)
+        let service = MCPClientConfig.Service(.browser, url: "http://127.0.0.1:1234/mcp", token: "test-only")
+        let entries = [MCPClientConfig.Service(.identity, url: MCPServer.endpoint), service,
+                       MCPClientConfig.Service(.computer, url: "http://127.0.0.1:1234/system/mcp", token: "system-only")]
+        let json = try MCPClientConfig.render(entries, client: .cursor, preview: false)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: [String: Any]])
+        XCTAssertEqual(Set(try XCTUnwrap(root["mcpServers"]).keys), ["ytray", "ytray-browser", "ytray-system"])
+        let toml = try MCPClientConfig.render(entries, client: .codexCLI, preview: true)
+        for entry in entries { XCTAssertTrue(toml.contains("[mcp_servers.\(entry.name)]")) }
+        for client in MCPClientConfig.Client.allCases {
+            let preview = try MCPClientConfig.render([service], client: client, preview: true)
+            XCTAssertFalse(preview.contains("test-only"))
+            XCTAssertTrue(preview.contains("ytray-browser"))
+            XCTAssertTrue(try MCPClientConfig.render([service], client: client, preview: false).contains("Bearer test-only"))
+        }
+    }
+
+    @MainActor
+    func testTemplateSurvivesProxyUpdatesRotationAndRestart() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false)
+        store.updatePresetProxyPort(8000)
+        XCTAssertNotNil(store.rememberPresetProxy())
+        let firstID = try XCTUnwrap(store.settings.recentProxyPresets.first?.id)
+        let template = IdentityTemplate(name: "调试", network: .saved, proxyID: firstID, homeURL: "about:blank")
+        store.saveTemplate(template)
+        store.updatePresetProxyRemark("修改后的备注")
+        XCTAssertNotNil(store.rememberPresetProxy())
+        XCTAssertEqual(firstID, store.settings.recentProxyPresets.first?.id)
+        for index in 1...6 {
+            store.updatePresetProxyPort(8000 + index)
+            XCTAssertNotNil(store.rememberPresetProxy())
+        }
+
+        let restored = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false)
+        XCTAssertEqual(restored.templates, [template])
+        let proxies = restored.settings.recentProxyPresets
+        XCTAssertEqual(proxies.count, 6)
+        XCTAssertEqual(proxies.last?.remark, "修改后的备注")
+        XCTAssertNil(template.missingReference(runtimes: [], proxies: proxies))
+        XCTAssertNotNil(template.missingReference(runtimes: [], proxies: []))
+        restored.removeTemplate(template)
+        XCTAssertTrue(restored.templates.isEmpty)
+    }
+
     @MainActor
     func testProxyPresetHistoryKeepsFiveRecentEntriesWithRemarks() {
         let directory = FileManager.default.temporaryDirectory
@@ -957,7 +1108,7 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertTrue(store.settings.ignoreCertificateErrors)
 
         for index in 1...6 {
-            store.updatePresetProxyServer("127.0.0.1:\(8_000 + index)")
+            store.updatePresetProxyPort(8_000 + index)
             store.updatePresetProxyRemark("代理 \(index)")
             store.updatePresetProxyUsername("user-\(index)")
             store.updatePresetProxyPassword("password-\(index)")
@@ -1004,7 +1155,7 @@ final class BrowserLauncherTests: XCTestCase {
             let store = InstanceStore(applicationDirectory: directory, discoverSystemBrowsers: false)
             store.runtimes = [runtime]
             store.selectDefaultRuntime(runtime)
-            store.updatePresetProxyServer("127.0.0.1:8083")
+            store.updatePresetProxyPort(8083)
             store.updatePresetProxyRemark("Yak MITM")
             store.updatePresetProxyUsername("yak-user")
             store.updatePresetProxyPassword("session-only-secret")
@@ -1042,33 +1193,70 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertEqual(preset.password, "")
     }
 
-    func testProxyProbeBuildsBasicAuthenticationAndInterpretsResponses() {
-        let request = ProxyConnectivityChecker.probeRequest(username: "yak", password: "secret")
+    func testInvalidProxyPortsReturnValidationFailure() async {
+        for number in [-1, 0, 65536, Int.max] {
+            let endpoint = ProxyEndpoint(scheme: .http, host: "127.0.0.1", port: number, server: "")
+            let result = await ProxyConnectivityChecker.check(endpoint: endpoint, username: "", password: "")
+            XCTAssertFalse(result.isSuccess)
+            XCTAssertNil(result.connectionMS)
+        }
+    }
+
+    func testProxyProbeBuildsBasicAuthenticationAndInterpretsResponses() throws {
+        let target = try ProxyConnectivityChecker.normalizeTarget("example.com")
+        let request = ProxyConnectivityChecker.probeRequest(target: target, username: "yak", password: "secret")
         let requestText = String(data: request, encoding: .utf8) ?? ""
         XCTAssertTrue(requestText.hasPrefix("CONNECT example.com:443 HTTP/1.1"))
         XCTAssertTrue(requestText.contains("Proxy-Authorization: Basic eWFrOnNlY3JldA=="))
 
-        let customTarget = try? XCTUnwrap(ProxyConnectivityChecker.normalizeTarget("baidu.com/search"))
-        let customRequest = customTarget.map {
-            ProxyConnectivityChecker.probeRequest(target: $0, username: "", password: "")
-        }
-        XCTAssertTrue(String(data: customRequest ?? Data(), encoding: .utf8)?
-            .hasPrefix("CONNECT baidu.com:443 HTTP/1.1") ?? false)
+        let customTarget = try ProxyConnectivityChecker.normalizeTarget("baidu.com/search")
+        let customRequest = ProxyConnectivityChecker.probeRequest(target: customTarget, username: "", password: "")
+        XCTAssertTrue(String(decoding: customRequest, as: UTF8.self).hasPrefix("CONNECT baidu.com:443 HTTP/1.1"))
 
-        XCTAssertEqual(
-            ProxyConnectivityChecker.interpretResponse(
-                Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8),
-                usedCredentials: true
-            ),
-            ProxyCheckResult(isSuccess: true, message: "检测成功 · 代理和认证可用")
-        )
-        XCTAssertEqual(
-            ProxyConnectivityChecker.interpretResponse(
-                Data("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".utf8),
-                usedCredentials: true
-            ),
-            ProxyCheckResult(isSuccess: false, message: "认证失败 · 请检查用户名和密码")
-        )
+        for line in ["HTTP/1.1 200 Connection established", "HTTP/1.1 200"] {
+            let response = ProxyConnectivityChecker.interpretResponse(
+                Data("\(line)\r\nProxy-Agent: example\r\n\r\n".utf8), usedCredentials: true)
+            XCTAssertTrue(response.isSuccess)
+            XCTAssertEqual(response.connectStatus, 200)
+            XCTAssertTrue(response.sentCredentials)
+        }
+        for usedCredentials in [true, false] {
+            let rejected = ProxyConnectivityChecker.interpretResponse(
+                Data("HTTP/1.1 407\r\n\r\n".utf8), usedCredentials: usedCredentials)
+            XCTAssertFalse(rejected.isSuccess)
+            XCTAssertEqual(rejected.connectStatus, 407)
+            XCTAssertEqual(rejected.sentCredentials, usedCredentials)
+        }
+        let invalid = ProxyConnectivityChecker.interpretResponse(
+            Data("invalid\r\nX-Test: 200 OK\r\n\r\n".utf8), usedCredentials: false)
+        XCTAssertFalse(invalid.isSuccess)
+        XCTAssertNil(invalid.connectStatus)
+    }
+
+    func testRefusedLocalProxyReturnsBeforeTheProbeDeadline() async throws {
+        let listener = try NWListener(using: .tcp, on: .any)
+        let ready = expectation(description: "listener ready")
+        let closed = expectation(description: "listener closed")
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready: ready.fulfill()
+            case .cancelled: closed.fulfill()
+            default: break
+            }
+        }
+        listener.newConnectionHandler = { $0.cancel() }
+        listener.start(queue: DispatchQueue(label: "ytray-tests.refused"))
+        await fulfillment(of: [ready], timeout: 2)
+        let port = try XCTUnwrap(listener.port).rawValue
+        listener.cancel()
+        await fulfillment(of: [closed], timeout: 2)
+        let endpoint = try HTTPProxyAddress.split("http://127.0.0.1:\(port)")
+        let target = try ProxyConnectivityChecker.normalizeTarget("http://example.test/")
+        let result = await ProxyConnectivityChecker.probe(endpoint: endpoint, username: "", password: "",
+                                                           target: target, timeout: 10, requestTarget: true)
+        XCTAssertFalse(result.isSuccess)
+        XCTAssertNil(result.tunnel)
+        XCTAssertLessThan(result.elapsedMilliseconds, 5000)
     }
 
     func testProxyTargetsNormalizeDomainsAndAnySuccessMakesReportSuccessful() throws {
@@ -1095,6 +1283,49 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertTrue(report.isSuccess)
         XCTAssertEqual(report.successCount, 1)
         XCTAssertEqual(report.message, "检测成功 · 1/3 个目标可访问")
+    }
+
+    func testHeadUsesEstablishedTunnelWithoutSendingProxyCredentialsToTarget() async throws {
+        let listener = try NWListener(using: .tcp, on: .any)
+        defer { listener.cancel() }
+        let queue = DispatchQueue(label: "ytray-tests.tunnel")
+        let ready = expectation(description: "ready")
+        let accepted = expectation(description: "one socket")
+        accepted.assertForOverFulfill = true
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.fulfill() }
+        }
+        listener.newConnectionHandler = { connection in
+            accepted.fulfill()
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                let connect = String(decoding: data ?? Data(), as: UTF8.self)
+                XCTAssertTrue(connect.hasPrefix("CONNECT example.test:80 HTTP/1.1"))
+                XCTAssertTrue(connect.contains("Proxy-Authorization: Basic "))
+                connection.send(content: Data("HTTP/1.1 200\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                        let head = String(decoding: data ?? Data(), as: UTF8.self)
+                        XCTAssertTrue(head.hasPrefix("HEAD /health?q=1 HTTP/1.1"))
+                        XCTAssertFalse(head.contains("Authorization"))
+                        connection.send(content: Data("HTTP/1.1 204\r\n\r\n".utf8),
+                                        completion: .contentProcessed { _ in connection.cancel() })
+                    }
+                })
+            }
+        }
+        listener.start(queue: queue)
+        await fulfillment(of: [ready], timeout: 2)
+        let endpoint = try HTTPProxyAddress.split("http://127.0.0.1:\(try XCTUnwrap(listener.port).rawValue)")
+        let target = try ProxyConnectivityChecker.normalizeTarget("http://example.test/health?q=1")
+        let detail = await ProxyConnectivityChecker.probe(endpoint: endpoint, username: "test", password: "only",
+                                                          target: target, timeout: 3, requestTarget: true)
+        await fulfillment(of: [accepted], timeout: 2)
+        XCTAssertEqual(detail.tunnel?.connectStatus, 200)
+        XCTAssertEqual(detail.tunnel?.sentCredentials, true)
+        XCTAssertEqual(detail.targetStatus, 204)
+        XCTAssertTrue(detail.isSuccess)
+        XCTAssertNotNil(detail.targetMS)
+        XCTAssertNil(detail.targetTLSMS)
     }
 
     func testProxyCheckerPerformsRealConnectAndDetectsAuthenticationFailure() async throws {
@@ -1142,7 +1373,8 @@ final class BrowserLauncherTests: XCTestCase {
             timeout: 2
         )
         XCTAssertFalse(rejected.isSuccess)
-        XCTAssertTrue(rejected.message.contains("认证失败"))
+        XCTAssertEqual(rejected.connectStatus, 407)
+        XCTAssertTrue(rejected.sentCredentials)
 
         let report = await ProxyConnectivityChecker.checkDefaultTargets(
             endpoint: endpoint,
@@ -1151,11 +1383,19 @@ final class BrowserLauncherTests: XCTestCase {
             customTarget: "internal.example.test/health",
             timeout: 2
         )
-        XCTAssertTrue(report.isSuccess)
+        // The listener accepts CONNECT, then closes without providing an HTTP target.
+        XCTAssertTrue(report.details.allSatisfy { $0.tunnel?.connectStatus == 200 })
+        XCTAssertFalse(report.isSuccess)
         XCTAssertEqual(report.details.count, 4)
-        XCTAssertEqual(report.successCount, 4)
+        XCTAssertEqual(report.successCount, 0)
         XCTAssertEqual(report.details.last?.target, "https://internal.example.test/health")
         listener.cancel()
+    }
+
+    func testExitDetailsRequireValidAddress() throws {
+        let data = Data(#"{"ip":"2001:db8::1","region":"上海","city":"上海","isp":"示例"}"#.utf8)
+        XCTAssertEqual(try ProxyConnectivityChecker.parseExit(data), "2001:db8::1 · 上海 · 示例")
+        XCTAssertThrowsError(try ProxyConnectivityChecker.parseExit(Data(#"{"ip":"invalid"}"#.utf8)))
     }
 
     func testProxyAuthenticationExtensionUsesRestrictedFilesAndLoadsInternally() throws {
@@ -1335,14 +1575,14 @@ final class BrowserLauncherTests: XCTestCase {
             ProxyAuthenticationExtension.remove(instanceID: instanceID, applicationDirectory: directory)
         }
 
-        let browserReady = await ScreenshotService.waitUntilReady(debugPort: debugPort)
+        let browserReady = await BrowserDevTools.waitUntilReady(debugPort: debugPort)
         XCTAssertTrue(browserReady)
         try await Task.sleep(nanoseconds: 900_000_000)
-        try await ScreenshotService.navigate(
+        try await BrowserDevTools.navigate(
             debugPort: debugPort,
             to: "http://ytray-auth.invalid/probe"
         )
-        let title = await ScreenshotService.currentPageTitle(debugPort: debugPort, attempts: 60)
+        let title = await BrowserDevTools.currentPageTitle(debugPort: debugPort, attempts: 60)
         await fulfillment(of: [authorizedProbe], timeout: 8)
         XCTAssertEqual(title, "Proxy Auth Ready")
     }

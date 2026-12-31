@@ -129,6 +129,9 @@ namespace YTray.Core
             }
         }
 
+        internal static bool IsValidCustomFlag(string flag) =>
+            flag.StartsWith("--", StringComparison.Ordinal) && !LaunchSettings.BlockedCustomPrefixes.Any(p => flag.StartsWith(p, StringComparison.Ordinal));
+
         internal static string BrowserUseFlags(string flags)
         {
             // Chromium can retain a stale native occlusion result after YTray moves
@@ -219,8 +222,7 @@ namespace YTray.Core
                 {
                     var flag = line.Trim();
                     if (string.IsNullOrEmpty(flag)) continue;
-                    if (!flag.StartsWith("--")) throw new YTrayException(YTrayError.InvalidFlag, flag);
-                    if (LaunchSettings.BlockedCustomPrefixes.Any(p => flag.StartsWith(p)))
+                    if (!IsValidCustomFlag(flag))
                         throw new YTrayException(YTrayError.InvalidFlag, flag);
                     arguments.Add(flag);
                 }
@@ -567,7 +569,7 @@ namespace YTray.Core
                 LastPageTitle = restoring?.LastPageTitle,
                 LastPageURL = restoring?.LastPageURL,
                 DockBadge = normalizedBadge,
-                SettingsSnapshot = settings.Clone(),
+                SettingsSnapshot = settings.Snapshot(),
                 PluginIDs = plugins.Select(p => p.Id).ToList(),
                 AppUserModelId = expectedAumid,
             };

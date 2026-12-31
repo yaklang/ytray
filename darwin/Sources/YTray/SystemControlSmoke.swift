@@ -254,7 +254,7 @@ func runSystemControlSmoke(application: NSApplication) {
                 status = steps.allSatisfy { $0["passed"] as? Bool == true } ? "passed" : "failed"
             }
             _ = try await call("12-end-session", "end_session")
-            check("paused access", controller.phase == .stopped && controller.configurationJSON(port: 51373) == nil, detail: "session ended and MCP access paused")
+            check("paused access", controller.phase == .stopped && controller.mcpService(port: 51373) == nil, detail: "session ended and MCP access paused")
         } catch {
             status = "failed"
             controller.stop()

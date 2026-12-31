@@ -23,8 +23,8 @@ Windows 原生实现（C# / WPF / .NET Framework 4.7.2），与 macOS 版本（`
 - 托盘图标 + 左键弹出小组件、右键菜单，小组件与启动向导使用正式 YTray Logo
 - A/B/C/D 实例主题色：橙 / 蓝 / 绿 / 紫，继续使用 E 品红、F 青绿并循环（与 macOS 相同）
 - 任务栏角标、实例列表、Profile 详情与小组件历史使用一致的身份色；设置可关闭新 Profile 自动主题
-- 预设 HTTP 代理配置（协议/Host/端口/认证/检测/历史）
-- 无代理启动 / 使用 HTTP 代理启动 / 自定义启动向导
+- 在「网络与代理」里设置新身份默认网络，可选直连、使用代理或每次询问。选择使用代理后可指定具体地址。
+- 新建身份与高级向导共用网络选择框，支持直连、选择已保存的代理或添加代理。托盘小组件里的代理选择不会更改新身份默认网络。
 - 每个 Chrome 实例使用独立 `--user-data-dir`，Cookie/缓存/登录态天然隔离
 - 独立调试端口（`--remote-debugging-port` 绑定 127.0.0.1）
 - 本地插件加载（`--load-extension`，仅 Chrome for Testing / Chromium / Edge）
@@ -41,7 +41,7 @@ Windows 原生实现（C# / WPF / .NET Framework 4.7.2），与 macOS 版本（`
 
 1. 首次在「MCP → 浏览器控制 MCP」开启服务，复制并导入完整配置，保留 `Authorization` 请求头。保持开启时，YTray 下次启动会恢复服务和同一配置。
 2. 从新版 YTray 启动或恢复带配套内置插件的浏览器实例。普通 HTTP(S) 标签页首次成为活动页时自动接入。直接在任务中说「用 A 实例的百度搜索 yaklang」，Agent 可按实例角标、标题或网址找到页面。外部浏览器可以从插件选择「共享此页」。
-3. `browser_open` 只传网址可复用唯一就绪的托管实例。仅有一个运行中的实例且插件正在重连时，等待原实例恢复。没有运行中的实例才启动默认浏览器。多个实例就绪时需要指定目标实例。标签页默认在后台打开。指定 `instance_id` 可选择已有实例，传入 `runtime_id` 或 `environment_id` 可新建独立实例。默认按 MCP 会话分组，可用 `task_id` 分隔同一会话的任务。显式建组可用 `group_name`，复用已有组传入 `instance_id` 和 `group_id`。调用返回就绪标签页的 `page_id` 和可用的观察结果。显式新建实例时可用 `use_proxy` 选择 YTray 的预设代理。客户端可为新开实例预留 70 秒的工具超时。
+3. `browser_open` 只传网址可复用唯一就绪的托管实例。仅有一个运行中的实例且插件正在重连时，等待原实例恢复。没有运行中的实例才启动默认浏览器。多个实例就绪时需要指定目标实例。标签页默认在后台打开。指定 `instance_id` 可选择已有实例，传入 `runtime_id` 或 `environment_id` 可新建独立实例。默认按 MCP 会话分组，可用 `task_id` 分隔同一会话的任务。显式建组可用 `group_name`，复用已有组传入 `instance_id` 和 `group_id`。调用返回就绪标签页的 `page_id` 和可用的观察结果。显式新建实例时可用 `use_proxy` 使用托盘小组件中配置的代理。客户端可为新开实例预留 70 秒的工具超时。
 4. `browser_focus` 可显示已接入的标签页。节点操作在可见目标页显示短时红框，`browser_observe` 的 `feedback` 会返回可见红框的颜色和位置。同一标签页刷新或同源跳转后，继续使用原页面 ID，先用 `browser_observe` 取得新快照。跨源跳转或页面操作打开新标签页时，可在插件里接入新页面。插件的「停止共享」可暂停当前标签页的控制。
 
 文件共享由支持 MCP 表单提问的客户端在对话中确认。长文本追加、文件授权和分配、按进程定位窗口与结果核验见 [Browser Use 与 Computer Use](../docs/browser-use.md)。
@@ -217,7 +217,7 @@ windows/
 
 - .NET 10 SDK 和 PowerShell 7.2+；不要求 Visual Studio，.NET Framework 4.7.2 引用程序集通过 NuGet 自动恢复
 - NuGet 包在构建时自动还原（Newtonsoft.Json / MSTest 等）
-- `-Package` 使用 Costura 嵌入 HandyControl / Newtonsoft.Json 等托管依赖，输出 `YTray.exe` 与很小的 `.exe.config`；不打包 .NET 运行时或外部电脑控制引擎
+- `-Package` 使用 Costura 嵌入 Newtonsoft.Json 等托管依赖，输出 `YTray.exe` 与很小的 `.exe.config`；不打包 .NET 运行时或外部电脑控制引擎
 - `-Package` 使用 Node.js 22 和 pnpm 从 `browser-extension/` 构建 Yakit Browser Agent 的企业版，校验并嵌入 EXE。
 - 正式版启动后会读取 YTray OSS `latest.json`；用户可在设置页查看下载进度，安装包通过大小与 SHA-256 校验后由 Inno Setup 静默替换并自动重启
 

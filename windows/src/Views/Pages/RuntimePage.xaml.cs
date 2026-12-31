@@ -24,14 +24,13 @@ namespace YTray.Views.Pages
         {
             public BrowserRuntime Runtime { get; set; } = null!;
             public bool IsDefault { get; set; }
-            public string SourceTitle => Runtime.Source.Title();
-            public ImageSource? IconSource => BrowserIconSource.FromExecutable(Runtime.ExecutablePath);
+            public string SourceTitle => Runtime.Source == RuntimeSource.Managed ? "YTray 托管" : Runtime.Source == RuntimeSource.System ? "系统" : "本地";
+            public Visibility ArchVisibility => string.IsNullOrEmpty(Runtime.Architecture) ? Visibility.Collapsed : Visibility.Visible;
+            public Visibility SetDefaultVisibility => IsAvailable && !IsDefault ? Visibility.Visible : Visibility.Collapsed;
+            public ImageSource? IconSource => BrowserIconSource.ForRuntime(Runtime);
             public Visibility DefaultVisibility => IsDefault ? Visibility.Visible : Visibility.Collapsed;
             public bool IsAvailable => File.Exists(Runtime.ExecutablePath);
-            public bool CanSetDefault => IsAvailable && !IsDefault;
             public Visibility InvalidVisibility => IsAvailable ? Visibility.Collapsed : Visibility.Visible;
-            public Visibility RemovableVisibility => Runtime.Source == RuntimeSource.System
-                ? Visibility.Collapsed : Visibility.Visible;
             public string RemoveTooltip => Runtime.Source == RuntimeSource.Managed
                 ? "卸载 Chrome for Testing" : "移除此浏览器记录";
         }
@@ -41,8 +40,9 @@ namespace YTray.Views.Pages
         private bool _subscribed;
         private bool _loadingManifest;
         private bool _refreshScheduled;
-        private int _feedbackGeneration;
+        private readonly TimedFeedback _feedback = new();
         private RuntimeRow? _selectedRow;
+        private string? _runtimeSignature;
 
         public RuntimePage(InstanceStore store)
         {
@@ -72,6 +72,7 @@ namespace YTray.Views.Pages
 
         private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (e.PropertyName == nameof(InstanceStore.Activities)) return;
             ScheduleRefresh();
         }
 
@@ -97,32 +98,32 @@ namespace YTray.Views.Pages
                 Runtime = runtime,
                 IsDefault = runtime.Id == defaultId,
             }).ToList();
-            RuntimeList.ItemsSource = rows;
-            RuntimeEmpty.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            RuntimeList.Visibility = rows.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-            var selectedId = _selectedRow?.Runtime.Id;
-            _selectedRow = selectedId.HasValue
-                ? rows.FirstOrDefault(row => row.Runtime.Id == selectedId.Value)
-                : null;
-            RuntimeList.SelectedItem = _selectedRow;
-            RefreshDetails();
-            RuntimeCountLabel.Text = rows.Count.ToString();
-            var current = _store.DefaultRuntime;
-            DefaultRuntimeLabel.Text = current == null ? "尚未选择默认浏览器" : $"默认 · {current.DisplayTitle} {current.VersionLabel}";
-            ProfileRootText.Text = _store.ResolveProfileRoot();
-            ProfileRootButton.ToolTip = _store.ResolveProfileRoot();
+            var signature = string.Join("|", rows.Select(r => $"{r.Runtime.Id}:{r.IsDefault}:{r.Runtime.Version}:{r.IsAvailable}:{r.Runtime.ExecutablePath}"));
+            if (signature != _runtimeSignature)
+            {
+                _runtimeSignature = signature;
+                RuntimeList.Children.RemoveRange(0, RuntimeList.Children.Count - 2);
+                var template = (DataTemplate)FindResource("RuntimeTile");
+                for (var index = 0; index < rows.Count; index++)
+                    RuntimeList.Children.Insert(index, new ContentPresenter { Content = rows[index], ContentTemplate = template });
+                RuntimeEmpty.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                _selectedRow = rows.FirstOrDefault(row => row.Runtime.Id == _selectedRow?.Runtime.Id);
+                RefreshDetails();
+            }
+            var profileRoot = _store.ResolveProfileRoot();
+            ProfileRootText.Text = profileRoot.Length > 48 ? "…" + profileRoot.Substring(profileRoot.Length - 46) : profileRoot;
+            ProfileRootButton.ToolTip = profileRoot;
             ResetProfileRootButton.Visibility = string.IsNullOrWhiteSpace(_store.Settings.ProfileRootPath)
                 ? Visibility.Collapsed : Visibility.Visible;
 
             InstallBtn.IsEnabled = !_store.IsInstalling && VersionCombo.SelectedItem != null;
             RefreshManifestBtn.IsEnabled = !_store.IsInstalling && !_loadingManifest;
             VersionCombo.IsEnabled = !_store.IsInstalling;
-            InstallBtn.Content = _store.IsInstalling ? $"安装中 {_store.InstallProgressPercent}%" : "安装此版本";
+            InstallBtn.Content = _store.IsInstalling ? $"安装中 {_store.InstallProgressPercent}%" : "安装";
 
             var showProgress = _store.IsInstalling || _store.InstallProgressPercent > 0 || !string.IsNullOrEmpty(_store.ErrorMessage);
             InstallProgressPanel.Visibility = showProgress ? Visibility.Visible : Visibility.Collapsed;
             InstallProgressBar.Value = _store.InstallProgressPercent;
-            InstallPercentLabel.Text = "";
             InstallStatus.Text = !string.IsNullOrEmpty(_store.ActivityMessage)
                 ? InstallPhase(_store.ActivityMessage)
                 : (_store.ErrorMessage ?? "");
@@ -253,16 +254,16 @@ namespace YTray.Views.Pages
             if (!(((FrameworkElement)sender).Tag is BrowserRuntime runtime)) return;
             if (runtime.Source == RuntimeSource.Managed)
             {
-                if (MessageBox.Show($"卸载 Chrome for Testing {runtime.VersionLabel}？\n\n浏览器程序文件会被删除，实例历史和用户数据不会删除。",
-                        "YTray", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
+                if (!WorkspaceDialog.Confirm(Window.GetWindow(this), $"卸载 Chrome for Testing {runtime.VersionLabel}？\n\n浏览器程序文件会被删除，实例历史和用户数据不会删除。",
+                        "卸载浏览器", "卸载浏览器")) return;
                 ShowFeedback(_store.UninstallRuntime(runtime)
                     ? $"Chrome for Testing {runtime.VersionLabel} 已卸载"
                     : (_store.ErrorMessage ?? "卸载失败"));
             }
             else
             {
-                if (MessageBox.Show($"移除 {runtime.DisplayTitle}？\n\n只会移除 YTray 中的浏览器记录，不会删除浏览器文件、实例历史或用户数据。",
-                        "YTray", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+                if (!WorkspaceDialog.Confirm(Window.GetWindow(this), $"移除 {runtime.DisplayTitle}？\n\n只会移除 YTray 中的浏览器记录，不会删除浏览器文件、实例历史或用户数据。",
+                        "移除浏览器", "移除浏览器")) return;
                 ShowFeedback(_store.RemoveRuntime(runtime)
                     ? $"{runtime.DisplayTitle} 记录已移除"
                     : (_store.ErrorMessage ?? "移除失败"));
@@ -280,15 +281,15 @@ namespace YTray.Views.Pages
                 if (path == null) return;
                 if (!_store.SetProfileRoot(path, out var error))
                 {
-                    MessageBox.Show(error, "无法使用数据目录", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    WorkspaceDialog.Alert(Window.GetWindow(this), error, "无法使用数据目录");
                     return;
                 }
             }
             catch (Exception ex)
             {
                 CrashGuard.Record("pick-profile-root", ex);
-                MessageBox.Show("无法打开目录选择器：" + ex.Message,
-                    "YTray", MessageBoxButton.OK, MessageBoxImage.Warning);
+                WorkspaceDialog.Alert(Window.GetWindow(this), "无法打开目录选择器：" + ex.Message,
+                    "YTray");
                 return;
             }
             Refresh();
@@ -299,7 +300,7 @@ namespace YTray.Views.Pages
         {
             if (!_store.SetProfileRoot(null, out var error))
             {
-                MessageBox.Show(error, "无法恢复默认目录", MessageBoxButton.OK, MessageBoxImage.Warning);
+                WorkspaceDialog.Alert(Window.GetWindow(this), error, "无法恢复默认目录");
                 return;
             }
             Refresh();
@@ -308,7 +309,11 @@ namespace YTray.Views.Pages
 
         private void OpenFolder_Click(object sender, RoutedEventArgs e)
         {
-            if (!(((FrameworkElement)sender).Tag is BrowserRuntime runtime)) return;
+            if (sender is FrameworkElement { Tag: BrowserRuntime runtime }) OpenFolder(runtime);
+        }
+
+        private void OpenFolder(BrowserRuntime runtime)
+        {
             var directory = Path.GetDirectoryName(runtime.ExecutablePath);
             if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
             {
@@ -331,26 +336,32 @@ namespace YTray.Views.Pages
             }
         }
 
-        private void RuntimeSelection_Changed(object sender, SelectionChangedEventArgs e)
+        private void Tiles_SizeChanged(object sender, SizeChangedEventArgs e)
         {
-            _selectedRow = RuntimeList.SelectedItem as RuntimeRow;
-            RefreshDetails();
+            var width = e.NewSize.Width;
+            if (width > 0) RuntimeList.ItemWidth = Math.Floor(width / WorkspaceLayout.TileColumns(width));
         }
 
-        private void RuntimeRow_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        private void More_Click(object sender, RoutedEventArgs e)
         {
-            if (!(sender is ListBoxItem item) || !item.IsSelected) return;
-            for (var source = e.OriginalSource as DependencyObject; source != null;
-                 source = ParentOf(source))
-                if (source is Button) return;
-            RuntimeList.SelectedItem = null;
-            e.Handled = true;
-        }
-
-        private static DependencyObject? ParentOf(DependencyObject source)
-        {
-            if (source is FrameworkContentElement content) return content.Parent;
-            return (source as FrameworkElement)?.Parent ?? VisualTreeHelper.GetParent(source);
+            if (sender is not Button button || button.DataContext is not RuntimeRow row) return;
+            var menu = new ContextMenu { PlacementTarget = button };
+            void Item(string title, RoutedEventHandler click, bool enabled = true)
+            {
+                var item = new MenuItem { Header = title, Tag = row.Runtime, IsEnabled = enabled };
+                item.Click += click;
+                menu.Items.Add(item);
+            }
+            Item("启动新身份", LaunchRuntime_Click, row.IsAvailable && !_store.IsLaunching);
+            Item("打开所在文件夹", OpenFolder_Click);
+            Item(_selectedRow?.Runtime.Id == row.Runtime.Id ? "收起详情" : "查看详情", (_, __) =>
+            {
+                _selectedRow = _selectedRow?.Runtime.Id == row.Runtime.Id ? null : row;
+                RefreshDetails();
+                if (_selectedRow != null) RuntimeDetails.BringIntoView();
+            });
+            if (row.Runtime.Source != RuntimeSource.System) Item(row.RemoveTooltip + "…", Remove_Click);
+            menu.IsOpen = true;
         }
 
         private void RefreshDetails()
@@ -364,26 +375,15 @@ namespace YTray.Views.Pages
             DetailCommand.Text = runtime == null ? "—" : $"\"{runtime.ExecutablePath}\" --remote-debugging-port={_store.Settings.DebugPort}";
             var show = runtime == null ? Visibility.Collapsed : Visibility.Visible;
             RuntimeDetails.Visibility = show;
-            DetailsGapRow.Height = show == Visibility.Visible ? new GridLength(13) : new GridLength(0);
-            DetailsRow.Height = show == Visibility.Visible ? new GridLength(145) : new GridLength(0);
         }
 
         private void OpenSelectedFolder_Click(object sender, RoutedEventArgs e)
         {
-            if (_selectedRow == null) return;
-            var proxy = new Button { Tag = _selectedRow.Runtime };
-            OpenFolder_Click(proxy, e);
+            if (_selectedRow != null) OpenFolder(_selectedRow.Runtime);
         }
 
-        private async void ShowFeedback(string text)
-        {
-            var generation = ++_feedbackGeneration;
-            DefaultFeedbackText.Text = text;
-            DefaultFeedbackBorder.Visibility = Visibility.Visible;
-            await System.Threading.Tasks.Task.Delay(2400);
-            if (generation == _feedbackGeneration && IsLoaded)
-                DefaultFeedbackBorder.Visibility = Visibility.Collapsed;
-        }
+        private void ShowFeedback(string text) =>
+            _feedback.Show(DefaultFeedbackBorder, DefaultFeedbackText, text, 2400);
 
         private void RefreshManifest_Click(object sender, RoutedEventArgs e) =>
             CrashGuard.Observe(LoadManifestAsync(), "refresh-runtime-manifest");

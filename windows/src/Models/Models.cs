@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
@@ -49,14 +50,6 @@ namespace YTray.Models
             _ => k.ToString(),
         };
 
-        // Windows has no SF Symbols; these are rough glyph stand-ins used by custom controls.
-        public static string Glyph(this BrowserKind k) => k switch
-        {
-            BrowserKind.Edge => "\uE950", // wave
-            BrowserKind.Chromium => "\uE73C", // circle hex
-            _ => "\uE774", // globe
-        };
-
         public static BrowserKind Infer(string? name, string? path) =>
             Infer(name, path, null, null, null);
 
@@ -97,6 +90,8 @@ namespace YTray.Models
 
     public class BrowserRuntime : IEquatable<BrowserRuntime>
     {
+        internal BrowserRuntime PersistenceCopy() => (BrowserRuntime)MemberwiseClone();
+
         public Guid Id { get; set; } = Guid.NewGuid();
         public string Name { get; set; } = "";
         public string Version { get; set; } = "";
@@ -125,16 +120,54 @@ namespace YTray.Models
         public override string ToString() => $"{DisplayTitle} {VersionLabel}";
     }
 
-    public class BrowserPlugin : IEquatable<BrowserPlugin>
+    public class BrowserPlugin : IEquatable<BrowserPlugin>, INotifyPropertyChanged
     {
+        internal BrowserPlugin PersistenceCopy()
+        {
+            var copy = (BrowserPlugin)MemberwiseClone();
+            copy.PropertyChanged = null;
+            return copy;
+        }
+
         public Guid Id { get; set; } = Guid.NewGuid();
         public string Name { get; set; } = "";
         public string Version { get; set; } = "";
         public string Path { get; set; } = "";
         public string IconPath { get; set; } = "";
         public int ManifestVersion { get; set; }
-        public bool Enabled { get; set; } = true;
-        public bool? PinToToolbar { get; set; }
+        private bool _enabled = true;
+        private bool? _pinned;
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public bool Enabled
+        {
+            get => _enabled;
+            set
+            {
+                if (_enabled == value) return;
+                _enabled = value;
+                if (!value) PinToToolbar = false;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Enabled)));
+            }
+        }
+
+        public bool? PinToToolbar
+        {
+            get => _pinned;
+            set
+            {
+                var pinned = Enabled ? value : false;
+                if (_pinned == pinned) return;
+                _pinned = pinned;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PinToToolbar)));
+            }
+        }
+
+        public void SetPinned(bool pinned)
+        {
+            if (pinned) Enabled = true;
+            PinToToolbar = pinned;
+        }
         public DateTime CreatedAt { get; set; } = DateTime.Now;
 
         public bool Equals(BrowserPlugin? other) => other != null && Id == other.Id;
@@ -150,6 +183,9 @@ namespace YTray.Models
         public string Username { get; set; } = "";
         public string Password { get; set; } = "";
         public DateTime LastUsedAt { get; set; } = DateTime.Now;
+
+
+        [JsonIgnore] public string MenuTitle => string.IsNullOrWhiteSpace(Remark) ? Server : $"{Remark} · {Server}";
 
         public ProxyPreset() { }
 
@@ -258,17 +294,6 @@ namespace YTray.Models
         Custom,
     }
 
-    public static class LaunchModeExtensions
-    {
-        public static string Title(this LaunchMode m) => m switch
-        {
-            LaunchMode.Quick => "快速启动",
-            LaunchMode.Isolated => "快速启动",
-            LaunchMode.Custom => "自定义启动",
-            _ => m.ToString(),
-        };
-    }
-
     public enum AppThemePreference
     {
         System,
@@ -276,10 +301,12 @@ namespace YTray.Models
         Dark,
     }
 
+    public enum IdentityNetwork { Direct, Proxy, Ask }
+
     public class LaunchSettings
     {
         public bool CheckForAppUpdates { get; set; } = true;
-        public const int CurrentConfigurationVersion = 5;
+        public const int CurrentConfigurationVersion = 6;
         public const int CertificateDefaultMigrationVersion = 2;
         public const string DefaultPresetProxyServer = "http://127.0.0.1:8083";
 
@@ -292,13 +319,33 @@ namespace YTray.Models
         public string ProxyUsername { get; set; } = "";
         [JsonIgnore]
         public string ProxyPassword { get; set; } = "";
-        public string PresetProxyServer { get; set; } = DefaultPresetProxyServer;
-        public ProxyScheme PresetProxyScheme { get; set; } = ProxyScheme.Http;
-        public string PresetProxyHost { get; set; } = "127.0.0.1";
-        public int PresetProxyPort { get; set; } = 8083;
-        public string PresetProxyUsername { get; set; } = "";
-        public string PresetProxyPassword { get; set; } = "";
-        public string PresetProxyRemark { get; set; } = "";
+        // Launch snapshots keep the selected endpoint, never the preset library or its secrets.
+        public Guid? ProxyPresetId { get; set; }
+        // The tray's quick launch editor can change independently of the new identity form.
+        public Guid? DefaultProxyId { get; set; }
+        public Guid? NewIdentityProxyId { get; set; }
+        [JsonIgnore] public ProxyPreset? NewIdentityProxy => NewIdentityNetwork == IdentityNetwork.Proxy
+            ? RecentProxyPresets.FirstOrDefault(item => item.Id == NewIdentityProxyId) : null;
+        [JsonIgnore] public IdentityNetwork NewIdentityNetwork { get; set; }
+
+        [JsonProperty("NewIdentityNetwork")]
+        private string NetworkPreference
+        {
+            get => NewIdentityNetwork.ToString();
+            set => NewIdentityNetwork = Enum.TryParse<IdentityNetwork>(value, true, out var parsed)
+                && Enum.IsDefined(typeof(IdentityNetwork), parsed) ? parsed : IdentityNetwork.Direct;
+        }
+
+        private readonly ProxyPreset _localProxy = new ProxyPreset(DefaultPresetProxyServer, "");
+        [JsonIgnore] public ProxyPreset DefaultProxy =>
+            RecentProxyPresets.FirstOrDefault(p => p.Id == DefaultProxyId) ?? _localProxy;
+        [JsonIgnore] public string PresetProxyServer => DefaultProxy.Server;
+        [JsonIgnore] public ProxyScheme PresetProxyScheme => HTTPProxyAddress.Split(PresetProxyServer).Scheme;
+        [JsonIgnore] public string PresetProxyHost => HTTPProxyAddress.Split(PresetProxyServer).Host;
+        [JsonIgnore] public int PresetProxyPort => HTTPProxyAddress.Split(PresetProxyServer).Port;
+        [JsonIgnore] public string PresetProxyUsername => DefaultProxy.Username;
+        [JsonIgnore] public string PresetProxyPassword => DefaultProxy.Password;
+        [JsonIgnore] public string PresetProxyRemark => DefaultProxy.Remark;
         public string PresetProxyCheckTarget { get; set; } = "";
         public List<ProxyPreset> RecentProxyPresets { get; set; } = new List<ProxyPreset>();
         public int DebugPort { get; set; } = 9222;
@@ -321,6 +368,7 @@ namespace YTray.Models
         public bool LaunchAtLoginSetupCompleted { get; set; }
         public bool McpAutoStart { get; set; } = true;
         public bool ComputerControlEnabled { get; set; }
+        public bool ShowControlBanner { get; set; } = true;
         public bool BrowserUseEnabled { get; set; }
 
         public static readonly string[] BlockedCustomPrefixes =
@@ -343,6 +391,15 @@ namespace YTray.Models
         /// Returns an ownership-safe snapshot. Launch workflows may edit this copy without
         /// mutating the global settings or a historical instance through a shared reference.
         /// </summary>
+        public LaunchSettings Snapshot()
+        {
+            var copy = Clone();
+            copy.RecentProxyPresets.Clear();
+            copy.DefaultProxyId = null;
+            copy.NewIdentityProxyId = null;
+            return copy;
+        }
+
         public LaunchSettings Clone()
         {
             return new LaunchSettings
@@ -353,13 +410,10 @@ namespace YTray.Models
                 ProxyServer = ProxyServer ?? "",
                 ProxyUsername = ProxyUsername ?? "",
                 ProxyPassword = ProxyPassword ?? "",
-                PresetProxyServer = PresetProxyServer ?? DefaultPresetProxyServer,
-                PresetProxyScheme = PresetProxyScheme,
-                PresetProxyHost = PresetProxyHost ?? "127.0.0.1",
-                PresetProxyPort = PresetProxyPort,
-                PresetProxyUsername = PresetProxyUsername ?? "",
-                PresetProxyPassword = PresetProxyPassword ?? "",
-                PresetProxyRemark = PresetProxyRemark ?? "",
+                NewIdentityNetwork = NewIdentityNetwork,
+                ProxyPresetId = ProxyPresetId,
+                DefaultProxyId = DefaultProxyId,
+                NewIdentityProxyId = NewIdentityProxyId,
                 PresetProxyCheckTarget = PresetProxyCheckTarget ?? "",
                 RecentProxyPresets = (RecentProxyPresets ?? new List<ProxyPreset>())
                     .Where(preset => preset != null)
@@ -389,6 +443,7 @@ namespace YTray.Models
                 LaunchAtLoginSetupCompleted = LaunchAtLoginSetupCompleted,
                 McpAutoStart = McpAutoStart,
                 ComputerControlEnabled = ComputerControlEnabled,
+                ShowControlBanner = ShowControlBanner,
                 BrowserUseEnabled = BrowserUseEnabled,
                 CheckForAppUpdates = CheckForAppUpdates,
             };
@@ -416,7 +471,7 @@ namespace YTray.Models
         public static string Title(this InstanceStatus s) => s switch
         {
             InstanceStatus.Running => "运行中",
-            InstanceStatus.Stopped => "已停止",
+            InstanceStatus.Stopped => "休眠",
             InstanceStatus.Failed => "启动失败",
             _ => s.ToString(),
         };
@@ -440,6 +495,16 @@ namespace YTray.Models
 
     public class BrowserInstance : IEquatable<BrowserInstance>
     {
+        internal BrowserInstance PersistenceCopy()
+        {
+            var copy = (BrowserInstance)MemberwiseClone();
+            copy.SettingsSnapshot = SettingsSnapshot?.Snapshot();
+            copy.Tags = Tags?.ToList() ?? new List<string>();
+            copy.PluginIDs = PluginIDs?.ToList() ?? new List<Guid>();
+            copy.NextPluginIDs = NextPluginIDs?.ToList();
+            return copy;
+        }
+
         [JsonIgnore]
         public string EngineTargetSummary => SettingsSnapshot?.EngineTarget == null || SettingsSnapshot.EngineTarget.Mode == "legacy" ? "接入：原有连接设置"
             : SettingsSnapshot.EngineTarget.Mode == "auto" ? "待选择接入应用"
@@ -477,6 +542,15 @@ namespace YTray.Models
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public LaunchSettings? SettingsSnapshot { get; set; }
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public List<string> Tags { get; set; } = new List<string>();
+        // Null keeps the current launch configuration. Guid.Empty explicitly selects a direct connection.
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public Guid? NextProxyId { get; set; }
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public List<Guid>? NextPluginIDs { get; set; }
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public string? NextFlags { get; set; }
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public List<Guid> PluginIDs { get; set; } = new List<Guid>();
         /// <summary>Windows-specific: resolved AppUserModelID used for taskbar grouping.</summary>
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
@@ -496,8 +570,53 @@ namespace YTray.Models
         public override int GetHashCode() => Id.GetHashCode();
     }
 
+    [Newtonsoft.Json.JsonConverter(typeof(Newtonsoft.Json.Converters.StringEnumConverter))]
+    public enum ActivitySource { User, Mcp, System }
+
+    [Newtonsoft.Json.JsonConverter(typeof(Newtonsoft.Json.Converters.StringEnumConverter))]
+    public enum ActivityCategory { Other, Launch, Sleep, Network, Screenshot, SystemControl, Browser }
+
+    internal sealed class BrowserSession
+    {
+        public Guid InstanceId { get; }
+        public Guid ClientId { get; }
+        public string ClientName { get; }
+        public string Action { get; }
+        public DateTime Timestamp { get; }
+        public int Step { get; }
+
+        internal BrowserSession(Guid identity, Guid client, string name, string action, DateTime timestamp, int step)
+        {
+            InstanceId = identity;
+            ClientId = client;
+            ClientName = name;
+            Action = action;
+            Timestamp = timestamp;
+            Step = step;
+        }
+    }
+
+    public sealed class IdentityActivity
+    {
+        internal IdentityActivity PersistenceCopy() => (IdentityActivity)MemberwiseClone();
+
+        public Guid Id { get; set; } = Guid.NewGuid();
+        public Guid? InstanceId { get; set; }
+        public ActivitySource Source { get; set; }
+        public ActivityCategory Category { get; set; }
+        public bool Succeeded { get; set; } = true;
+        public string Badge { get; set; } = "";
+        public DateTime Timestamp { get; set; } = DateTime.Now;
+        public string Action { get; set; } = "";
+        // Browser session identity and step numbering share the same in-memory lifetime.
+        [JsonIgnore] public Guid? ClientId { get; set; }
+        [JsonIgnore] public string? ClientName { get; set; }
+        [JsonIgnore] public int Step { get; set; }
+    }
+
     public class PersistedState
     {
+        public List<IdentityActivity> Activities { get; set; } = new List<IdentityActivity>();
         public List<BrowserEnvironment> BrowserEnvironments { get; set; } = new List<BrowserEnvironment>();
         public List<BrowserRuntime> Runtimes { get; set; } = new List<BrowserRuntime>();
         public List<BrowserPlugin> Plugins { get; set; } = new List<BrowserPlugin>();
@@ -520,20 +639,6 @@ namespace YTray.Models
     {
         public string Version { get; set; } = "";
         public List<MirrorArtifact> Artifacts { get; set; } = new List<MirrorArtifact>();
-
-        [JsonIgnore]
-        public string PlatformLabel
-        {
-            get
-            {
-                var labels = (Artifacts ?? new List<MirrorArtifact>())
-                    .Where(artifact => !string.IsNullOrWhiteSpace(artifact.OS) && !string.IsNullOrWhiteSpace(artifact.Arch))
-                    .Select(artifact => artifact.OS + "-" + artifact.Arch)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                return labels.Count == 0 ? "Windows" : string.Join(" / ", labels);
-            }
-        }
 
         public override string ToString() => string.IsNullOrWhiteSpace(Version) ? "未知版本" : Version;
     }

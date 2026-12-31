@@ -3,6 +3,16 @@ import XCTest
 @testable import YTray
 
 final class BrowserExtensionServiceTests: XCTestCase {
+    func testPageSocketRequiresLocalDebugEndpoint() throws {
+        let valid = try XCTUnwrap(URL(string: "ws://127.0.0.1:9222/devtools/page/123"))
+        XCTAssertTrue(CDPWebSocket.isLocalEndpoint(valid))
+        for address in ["ws://localhost:9222/devtools/page/123", "ws://127.0.0.1:9222/elsewhere",
+                        "ws://user@127.0.0.1:9222/devtools/page/id", "ws://127.0.0.1/devtools/browser/id"] {
+            let url = try XCTUnwrap(URL(string: address))
+            XCTAssertThrowsError(try CDPWebSocket(url: url))
+        }
+    }
+
     private let id = String(repeating: "a", count: 32)
     private let path = "/tmp/ytray-extension-protocol"
     private var unavailable: BrowserDevToolsError { .init(code: -32601, message: "Method not found") }

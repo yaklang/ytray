@@ -46,7 +46,13 @@ namespace YTray
             var args = Environment.GetCommandLineArgs();
             var repairControl = false;
             try { repairControl = Core.SystemControl.ControlElevation.CompleteHandoff(e.Args); }
-            catch (Exception error) { MessageBox.Show(error.Message, "修复控制权限", MessageBoxButton.OK, MessageBoxImage.Information); Shutdown(1); return; }
+            catch (Exception error)
+            {
+                ThemeManager.SetPreference(AppThemePreference.System);
+                Views.WorkspaceDialog.Alert(null, error.Message, "修复控制权限", false);
+                Shutdown(1);
+                return;
+            }
             string? designCaptureDirectory = null;
             bool captureSitePreviewOnly = false;
             bool startupLaunch = false;
@@ -153,10 +159,12 @@ namespace YTray
             catch (Exception error) { DiagnosticLog.Error("browser-engine.host.register", error); }
             _controlElevation = new Core.SystemControl.ControlElevation(Dispatcher, () => Shutdown());
             _store.ConfirmLaunchWithoutPlugins = Views.ExtensionLaunchDialog.Confirm;
-            _store.ConfirmExtensionEnabled = reason => MessageBox.Show(
-                reason + "\n\n处理完成后点“确定”重新验证，点“取消”返回原有的启动选项。YTray 不会更改浏览器权限。",
-                "恢复会话时需要检查扩展", MessageBoxButton.OKCancel, MessageBoxImage.Information, MessageBoxResult.Cancel) == MessageBoxResult.OK;
-            _nativeControl = new NativeControlServer(_store);
+            _store.ConfirmExtensionEnabled = reason => Views.WorkspaceDialog.Confirm(null, reason + "\n\n处理完成后点“重新验证”，点“取消”返回原有的启动选项。YTray 不会更改浏览器权限。",
+                "恢复会话时需要检查扩展", "重新验证");
+            AppUpdateService.Shared.ConfirmPortableInstall = () => Views.WorkspaceDialog.Confirm(null,
+                "当前为便携版。更新将安装到本机应用目录，保留实例和配置。原便携目录不会删除。", "更新 YTray？", "安装更新");
+            _nativeControl = new NativeControlServer(_store, () => Views.WorkspaceDialog.Confirm(null,
+                "开启后，已授权的客户端可以读取窗口、截图并操作当前桌面。", "允许 Memfit 启用电脑控制？", "允许开启"));
             _nativeControl.Start();
             var initialTheme = _store.Settings.ThemePreference;
             // Non-persistent rendering override used by visual smoke tests and support diagnostics.
@@ -182,22 +190,14 @@ namespace YTray
             );
             if (firstLaunchOutcome == FirstLaunchAtLoginOutcome.Enabled)
             {
-                MessageBox.Show(
-                    "已默认开启开机启动。以后登录 Windows 时，YTray 会自动进入系统托盘；不会自动打开浏览器。你可以在“开机启动”页面随时管理。",
-                    "YTray 开机启动",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information
-                );
+                Views.WorkspaceDialog.Alert(null, "已默认开启开机启动。以后登录 Windows 时，YTray 会自动进入系统托盘；不会自动打开浏览器。你可以在“设置 → 通用”中随时管理。",
+                    "YTray 开机启动", false);
             }
             else if (firstLaunchOutcome == FirstLaunchAtLoginOutcome.Failed)
             {
-                MessageBox.Show(
-                    "暂时无法自动开启开机启动。这个问题不影响其他功能；你可以稍后在 YTray 的“开机启动”页面重试。\n\n" +
+                Views.WorkspaceDialog.Alert(null, "暂时无法自动开启开机启动。这个问题不影响其他功能；你可以稍后在 YTray 的“设置 → 通用”中重试。\n\n" +
                     (_launchAtLogin.ErrorMessage ?? ""),
-                    "YTray 开机启动",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning
-                );
+                    "YTray 开机启动");
             }
             // A login launch stays in the tray. A normal launch opens the manager immediately.
             if (!startupLaunch || target != TrayOpenTarget.Manager) ShowTrayTarget(target);
@@ -221,9 +221,7 @@ namespace YTray
 
         private static void VerifyStandalone(string markerPath)
         {
-            // App.InitializeComponent has already resolved HandyControl's merged WPF resource
-            // dictionaries before OnStartup. Resolve one of our styles as an explicit smoke
-            // assertion, then exercise Newtonsoft.Json so both embedded dependencies are loaded.
+            // Verify the application resources and the embedded JSON dependency.
             if (Current.TryFindResource("YTrayButton") == null)
                 throw new InvalidOperationException("WPF resources were not loaded.");
             if (string.IsNullOrWhiteSpace(markerPath))

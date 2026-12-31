@@ -15,6 +15,8 @@ final class BrowserUse {
     }
 
     final class Client {
+        let activityID = UUID()
+        var displayName = "客户端"
         private let persistent: Bool
         private(set) var newDraft = false
 
@@ -239,6 +241,37 @@ final class BrowserUse {
 
     private func reference() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    func instanceID(forPage id: String) -> UUID? { peers[id]?.instance }
+
+    func prepareEnvironment(_ arguments: Object, store: InstanceStore) async throws -> Object {
+        guard let environment = arguments["environment_id"] as? String,
+              arguments["instance_id"] == nil, arguments["group_id"] == nil, arguments["switch_action_id"] == nil,
+              let address = arguments["url"] as? String, Peer.origin(of: address) != nil else {
+            throw MCPToolError.invalidArguments("environment_id 仅适用于新身份，请提供 HTTP(S) 地址并移除现有身份或分组参数")
+        }
+        guard !store.isLaunching else { throw MCPToolError.unavailable("正在启动另一个身份") }
+        try Task.checkCancellation()
+        // The extension opens the requested URL once, after it attaches to this exact identity.
+        let configuration = try store.automationConfiguration(environmentID: environment, runtimeID: nil,
+                                                             useProxy: false, url: "about:blank")
+        store.launch(mode: .quick, customSettings: configuration, launchUsesProxy: !configuration.proxyServer.isEmpty)
+        guard let id = store.launchingInstanceID else {
+            throw MCPToolError.unavailable(store.errorMessage ?? "无法启动模板身份")
+        }
+        for _ in 0..<150 {
+            try Task.checkCancellation()
+            guard store.runningInstances.contains(where: { $0.id == id }) else { break }
+            if connected(id) && store.launchingInstanceID != id {
+                var input = arguments
+                input.removeValue(forKey: "environment_id")
+                input["instance_id"] = id.uuidString
+                return input
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw MCPToolError.unavailable(store.errorMessage ?? "模板身份未连接浏览器控制插件，请检查身份状态")
     }
 
     func connected(_ id: UUID) -> Bool { peers[id.uuidString] != nil }

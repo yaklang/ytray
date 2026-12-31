@@ -17,6 +17,17 @@ namespace YTray.Core
         private static readonly Dictionary<string, ImageSource> Cache =
             new Dictionary<string, ImageSource>(StringComparer.OrdinalIgnoreCase);
 
+        public static ImageSource ForRuntime(Models.BrowserRuntime? runtime)
+        {
+            var icon = runtime == null ? null : FromExecutable(runtime.ExecutablePath);
+            if (icon != null) return icon;
+            // A missing installation must not borrow the logo of another browser.
+            var globe = new DrawingImage(new GeometryDrawing(null, new Pen(Brushes.SlateGray, 1.4),
+                Geometry.Parse("M 10,1 A9,9 0 1 0 10.01,1 M1,10 H19 M10,1 C4,6 4,14 10,19 C16,14 16,6 10,1")));
+            globe.Freeze();
+            return globe;
+        }
+
         public static ImageSource? FromExecutable(string executablePath)
         {
             if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath)) return null;

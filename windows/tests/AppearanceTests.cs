@@ -1,9 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -23,21 +21,14 @@ namespace YTray.Tests
         [TestMethod]
         public void ExistingWidgetControlsAndSettingsFollowThemeChanges()
         {
-            Exception? failure = null;
-            var thread = new Thread(() =>
+            WpfTestHost.Run(directory =>
             {
-                var directory = Path.Combine(Path.GetTempPath(), "ytray-appearance-" + Guid.NewGuid());
-                App? application = null;
+                var application = Application.Current;
                 WidgetView? widget = null;
                 Window? settingsWindow = null;
-                InstanceStore? store = null;
+                using var store = new InstanceStore(directory, false, false);
                 try
                 {
-                    application = new App(initializeServices: false) { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-                    application.InitializeComponent();
-                    SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
-                    ThemeManager.Initialize(AppThemePreference.Light);
-                    store = new InstanceStore(directory, false, false);
                     store.Settings.ColorizeBrowserInstances = false;
                     foreach (var badge in new[] { "A", "B", "C", "D" })
                         store.Instances.Add(new BrowserInstance { Name = "Profile " + badge, DockBadge = badge });
@@ -49,14 +40,32 @@ namespace YTray.Tests
                     settingsWindow.Show();
                     Assert.IsFalse(settings.ColorizeCheck.IsChecked == true);
                     settings.ColorizeCheck.IsChecked = true;
-                    var save = Descendants(settings).OfType<Button>().Single(b => Equals(b.Content, "保存设置"));
-                    save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert.IsTrue(settings.Commit());
                     Assert.IsTrue(store.Settings.ColorizeBrowserInstances);
+
+                    var primary = Descendants(settings).OfType<Button>()
+                        .Single(button => button.Style == application.FindResource("PagePrimary"));
+                    foreach (var (property, key) in new[] { (UIElement.IsMouseOverProperty, "AccentHoverBrush"),
+                        (ButtonBase.IsPressedProperty, "AccentPressedBrush") })
+                    {
+                        var trigger = primary.Template.Triggers.OfType<Trigger>().Single(t => t.Property == property);
+                        foreach (var setter in trigger.Setters.OfType<Setter>())
+                            Assert.AreEqual(key, ((DynamicResourceExtension)setter.Value).ResourceKey);
+                    }
+                    Color ResourceColor(string key) => ((SolidColorBrush)application.FindResource(key + "Brush")).Color;
+                    var statusColors = new[] { "AccentFill", "AccentHover", "AccentPressed", "BrandOrange", "Success", "Danger" };
+                    var lightColors = statusColors.ToDictionary(key => key, ResourceColor);
 
                     // Reuse the same open controls, including materialized templates and a popup.
                     foreach (var theme in new[] { AppThemePreference.Dark, AppThemePreference.Light, AppThemePreference.Dark, AppThemePreference.System })
                     {
                         ThemeManager.SetPreference(theme);
+                        foreach (var key in statusColors)
+                        {
+                            Assert.AreEqual(application.FindResource(key + "Color"), ResourceColor(key));
+                            Assert.AreEqual(ThemeManager.IsDark, lightColors[key] != ResourceColor(key), key);
+                        }
+                        Assert.AreEqual(ResourceColor("AccentFill"), ((SolidColorBrush)primary.Background).Color);
                         widget.CancelPendingDismiss();
                         widget.SchemeCombo.IsDropDownOpen = true;
                         widget.Dispatcher.Invoke(() => widget.UpdateLayout(), DispatcherPriority.ApplicationIdle);
@@ -72,27 +81,28 @@ namespace YTray.Tests
                     }
                     Assert.AreEqual(4, Descendants(widget).OfType<Button>().Count(b => Equals(b.ToolTip, "聚焦窗口")));
                     VerifyComboBoxHitArea(settingsWindow);
-                    settingsWindow.Hide();
-                    widget.Hide();
-                    WidgetLayoutVerification.Run(directory);
-                    ExtensionFallbackVerification.Run(directory);
-                    ControlUiVerification.Run(store);
                 }
-                catch (Exception ex) { failure = ex; }
-                finally
-                {
-                    settingsWindow?.Close(); widget?.Close(); store?.Dispose();
-                    ThemeManager.Shutdown(); application?.Shutdown();
-                    if (Directory.Exists(directory)) Directory.Delete(directory, true);
-                }
+                finally { settingsWindow?.Close(); widget?.Close(); }
             });
-            thread.SetApartmentState(ApartmentState.STA);
-            thread.Start();
-            Assert.IsTrue(thread.Join(TimeSpan.FromSeconds(180)), "WPF theme/launch regression test timed out");
-            if (failure != null) throw new AssertFailedException(failure.ToString());
         }
 
-        private static IEnumerable<DependencyObject> Descendants(DependencyObject parent)
+        [TestMethod]
+        public void WidgetLayoutAndActions() => WpfTestHost.Run(WidgetLayoutVerification.Run);
+
+        [TestMethod]
+        public void ExtensionLaunchFallback() => WpfTestHost.Run(ExtensionFallbackVerification.Run);
+
+        [TestMethod]
+        public void ControlAccessAndToolContrast() => WpfTestHost.Run(directory =>
+        {
+            using var store = new InstanceStore(directory, false, false);
+            ControlUiVerification.Run(store);
+        });
+
+        [TestMethod]
+        public void WorkspacePagesFollowThemeChanges() => WpfTestHost.Run(WorkspaceThemeVerification.Run);
+
+        internal static IEnumerable<DependencyObject> Descendants(DependencyObject parent)
         {
             for (var index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
             {

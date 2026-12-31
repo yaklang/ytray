@@ -27,7 +27,7 @@ namespace YTray.Core.BrowserUse
                 ["description"] = "Copy the full instance UUID from browser_list_instances or browser_list_pages. A display number or badge is not an ID." },
             ["environment_id"] = String("Saved environment ID from browser_list_environments. Applies only when creating an instance."),
             ["runtime_id"] = String("Browser runtime ID from browser_list_runtimes. Starts a new profile."),
-            ["use_proxy"] = new JObject { ["type"] = "boolean", ["description"] = "Use the YTray preset proxy when starting a new instance. Defaults to false." },
+            ["use_proxy"] = new JObject { ["type"] = "boolean", ["description"] = "Use the proxy configured in the YTray quick launch widget when starting a new instance. Defaults to false." },
             ["background"] = new JObject { ["type"] = "boolean", ["default"] = true, ["description"] = "false selects the new tab in its window. Use browser_focus only if the user requests foreground activation." },
             ["group_name"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 80, ["description"] = "Create a task tab group with this title." },
             ["task_id"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 96, ["description"] = "Optional separate tab group within this session." },

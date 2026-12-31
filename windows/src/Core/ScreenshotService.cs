@@ -29,6 +29,7 @@ namespace YTray.Core
 
         public struct PageState
         {
+            public string? TargetId;
             public string Title;
             public string URL;
         }
@@ -112,12 +113,12 @@ namespace YTray.Core
             throw new YTrayException(YTrayError.LaunchFailed, "浏览器没有确认恢复页面");
         }
 
-        public static async Task<string> CaptureAsync(int debugPort, Guid instanceId, string outputDirectory)
+        public static async Task<string> CaptureAsync(int debugPort, Guid instanceId, string outputDirectory, string? targetId = null)
         {
             Directory.CreateDirectory(outputDirectory);
-            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
             var path = Path.Combine(outputDirectory, $"{stamp}-{instanceId.ToString().Substring(0, 8)}.png");
-            await CaptureCoreAsync(debugPort, path, "png", null, 4);
+            await CaptureCoreAsync(debugPort, path, "png", null, 4, targetId);
             return path;
         }
 
@@ -131,7 +132,7 @@ namespace YTray.Core
             return outputURL;
         }
 
-        private static async Task CaptureCoreAsync(int debugPort, string outputPath, string format, int? quality, int attempts)
+        private static async Task CaptureCoreAsync(int debugPort, string outputPath, string format, int? quality, int attempts, string? targetId = null)
         {
             var lastError = "调试端口尚未就绪";
             for (int i = 0; i < attempts; i++)
@@ -139,7 +140,8 @@ namespace YTray.Core
                 try
                 {
                     var targets = await PageTargetsAsync(debugPort) ?? throw new YTrayException(YTrayError.ScreenshotFailed, "没有可截图的页面");
-                    var target = await VisiblePageAsync(debugPort, targets) ?? targets.Find(t => t.type == "page" && t.WebSocketDebuggerUrl != null);
+                    var target = targetId != null ? targets.Find(t => t.type == "page" && t.id == targetId)
+                        : await VisiblePageAsync(debugPort, targets) ?? targets.Find(t => t.type == "page" && t.WebSocketDebuggerUrl != null);
                     if (target?.WebSocketDebuggerUrl == null) throw new YTrayException(YTrayError.ScreenshotFailed, "没有可截图的页面");
                     var uri = new Uri(target.WebSocketDebuggerUrl);
                     var p = new Dictionary<string, object> { ["format"] = format, ["captureBeyondViewport"] = false, ["fromSurface"] = true };
@@ -263,6 +265,21 @@ namespace YTray.Core
         {
             var targets = await PageTargetsAsync(port);
             return targets?.Any(t => t.type == "page" && IsBrowserUseBootstrap(t.url, instance)) == true;
+        }
+
+        internal static async Task ActivatePageAsync(int port, string targetId)
+        {
+            if (port < 1 || port > 65535 || !Regex.IsMatch(targetId, @"\A[A-Za-z0-9_-]+\z"))
+                throw new InvalidOperationException("标签页地址无效");
+            using var result = await Http.GetAsync($"http://127.0.0.1:{port}/json/activate/{targetId}");
+            if (!result.IsSuccessStatusCode) throw new InvalidOperationException("该标签页已关闭或不可用");
+        }
+
+        internal static async Task<IReadOnlyList<PageState>?> OpenPagesAsync(int port)
+        {
+            var targets = await PageTargetsAsync(port);
+            return targets?.Where(t => t.type == "page" && PageUrlForHistory(t.url) != null)
+                .Select(t => new PageState { TargetId = t.id, Title = t.title ?? "", URL = t.url ?? "" }).ToList();
         }
 
         private static async Task<List<CdpTarget>?> PageTargetsAsync(int debugPort)

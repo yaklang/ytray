@@ -29,17 +29,16 @@ namespace YTray.Core
     {
         // Dedicated fixture state makes CI review useful even without installed browsers or
         // existing profiles. No live user state, startup registration or browser process is touched.
-        internal static InstanceStore CreateReviewStore(string directory)
+        internal static InstanceStore CreateReviewStore(string directory, IEnumerable<Uri>? probeTargets = null)
         {
-            var store = new InstanceStore(directory, discoverSystemBrowsers: false, runMaintenance: false);
+            var store = new InstanceStore(directory, discoverSystemBrowsers: false, runMaintenance: false, probeTargets: probeTargets);
             store.Instances.Clear();
             store.Runtimes.Clear();
-            var executable = SystemBrowserDiscovery.Discover().FirstOrDefault()?.ExecutablePath
-                ?? Process.GetCurrentProcess().MainModule!.FileName;
             var runtime = new BrowserRuntime
             {
                 Name = "Chrome for Testing", Version = "146.0.7680.0", Architecture = "windows",
-                ExecutablePath = executable, Source = RuntimeSource.Local, BrowserKind = BrowserKind.ChromeForTesting,
+                Source = RuntimeSource.Local, BrowserKind = BrowserKind.ChromeForTesting,
+                ExecutablePath = Path.Combine(directory, "browsers", "chrome.exe"),
             };
             store.Runtimes.Add(runtime);
             store.Settings.DefaultRuntimeID = runtime.Id;
@@ -48,6 +47,7 @@ namespace YTray.Core
                 new ProxyPreset("http://127.0.0.1:8083", "本地调试"),
                 new ProxyPreset("http://127.0.0.1:8080", "测试环境"),
             };
+            store.Settings.DefaultProxyId = store.Settings.RecentProxyPresets[0].Id;
             for (var index = 0; index < 6; index++)
             {
                 var badge = DockBadgeLabel.DefaultLabel(index + 1);
@@ -95,17 +95,8 @@ namespace YTray.Core
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr FindWindow(string? className, string? windowName);
-
-        [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
-
         [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
-
-        [DllImport("user32.dll")]
-        private static extern bool EndMenu();
 
         public static async Task<IReadOnlyList<CaptureItem>> CaptureAsync(InstanceStore store, string outputDirectory,
             bool sitePreviewOnly = false)
@@ -135,7 +126,7 @@ namespace YTray.Core
                     await CaptureControlStudioAsync(store, outputDirectory, captures);
                     await CaptureFloatingAsync(store, outputDirectory, captures);
                     CaptureIdentityIcons(outputDirectory, captures);
-                    await CaptureTrayContextMenuAsync(outputDirectory, captures);
+                    await CaptureTrayContextMenuAsync(store, outputDirectory, captures);
                     await WidgetReviewCapture.RunAsync(Path.Combine(outputDirectory, "widget-parity"), preview: false);
                     foreach (var state in new[] { "dark-expanded", "dark-collapsed", "light-expanded", "dark-empty" })
                         captures.Add(new CaptureItem
@@ -177,27 +168,16 @@ namespace YTray.Core
             manager.Activate();
             await SettleAsync(manager, 480);
 
-            manager.NavQuick.IsSelected = true;
-            await SettleAsync(manager, 360);
-            const string overviewRelative = "main/dark-overview-runtime-center.png";
-            CaptureWindow(manager, Path.Combine(root, overviewRelative));
-            captures.Add(new CaptureItem { RelativePath = overviewRelative, Caption = "运行中心 · 深色" });
-
             manager.NavInstances.IsSelected = true;
-            await SettleAsync(manager, 420);
+            await SettleAsync(manager, 360);
+            const string overviewRelative = "main/dark-instances.png";
+            CaptureWindow(manager, Path.Combine(root, overviewRelative));
+            captures.Add(new CaptureItem { RelativePath = overviewRelative, Caption = "全部身份 · 深色" });
+
             if (manager.ContentFrame.Content is InstancesPage instancesPage)
             {
-                var candidate = instancesPage.RunningList.Items.Count > 0
-                    ? instancesPage.RunningList.Items[0]
-                    : (instancesPage.HistoryList.Items.Count > 0 ? instancesPage.HistoryList.Items[0] : null);
-                if (candidate != null)
-                {
-                    if (instancesPage.RunningList.Items.Contains(candidate))
-                        instancesPage.RunningList.SelectedItem = candidate;
-                    else
-                        instancesPage.HistoryList.SelectedItem = candidate;
-                    await SettleAsync(manager, 720);
-                }
+                instancesPage.SelectIdentity(store.HistoryInstances.FirstOrDefault()?.Id);
+                await SettleAsync(manager, 360);
             }
             const string detailRelative = "main/dark-instances-detail.png";
             CaptureWindow(manager, Path.Combine(root, detailRelative));
@@ -239,15 +219,16 @@ namespace YTray.Core
 
             var pages = new[]
             {
-                new MainPageCapture { Slug = "overview-runtime-center", Caption = "运行中心", Select = w => w.NavQuick },
-                new MainPageCapture { Slug = "instances", Caption = "浏览器实例", Select = w => w.NavInstances },
-                new MainPageCapture { Slug = "browser-environments", Caption = "环境模板", Select = w => w.NavEnvironment },
-                new MainPageCapture { Slug = "browser-sources", Caption = "浏览器来源", Select = w => w.NavRuntimes },
-                new MainPageCapture { Slug = "proxy-and-launch", Caption = "网络与代理", Select = w => w.NavLaunch },
-                new MainPageCapture { Slug = "plugins", Caption = "本地插件", Select = w => w.NavPlugins },
-                new MainPageCapture { Slug = "mcp", Caption = "MCP", Select = w => w.NavMcp },
-                new MainPageCapture { Slug = "system-control", Caption = "电脑控制", Select = w => w.NavSystem },
-                new MainPageCapture { Slug = "settings", Caption = "设置", Select = w => w.NavSettings },
+                new MainPageCapture { Slug = "instances", Caption = "全部身份", Select = w => w.NavInstances },
+                new MainPageCapture { Slug = "running", Caption = "运行中", Select = w => w.NavRunning },
+                new MainPageCapture { Slug = "sleeping", Caption = "休眠", Select = w => w.NavSleeping },
+                new MainPageCapture { Slug = "runtimes", Caption = "浏览器", Select = w => w.NavRuntimes },
+                new MainPageCapture { Slug = "network", Caption = "网络与代理", Select = w => w.NavLaunch },
+                new MainPageCapture { Slug = "plugins", Caption = "插件", Select = w => w.NavPlugins },
+                new MainPageCapture { Slug = "templates", Caption = "环境模板", Select = w => w.NavEnvironment },
+                new MainPageCapture { Slug = "mcp", Caption = "MCP 接入", Select = w => w.NavMcp },
+                new MainPageCapture { Slug = "system", Caption = "电脑控制", Select = w => w.NavSystem },
+                new MainPageCapture { Slug = "activity", Caption = "活动", Select = w => w.NavActivity },
             };
 
             foreach (var theme in new[] { AppThemePreference.Light, AppThemePreference.Dark })
@@ -259,80 +240,62 @@ namespace YTray.Core
                 foreach (var page in pages)
                 {
                     page.Select(manager).IsSelected = true;
-                    await SettleAsync(manager, page.Slug == "browser-sources" ? 750 : 260);
+                    await SettleAsync(manager, page.Select(manager) == manager.NavRuntimes ? 750 : 260);
+                    if (manager.ContentFrame.Content is PluginsPage plugins) await plugins.Loading;
                     var relative = $"main/{themeName}-{page.Slug}.png";
                     CaptureWindow(manager, Path.Combine(root, relative));
                     captures.Add(new CaptureItem { RelativePath = relative, Caption = $"{page.Caption} · {ThemeCaption(theme)}" });
 
-                    if (page.Slug == "instances"
-                        && manager.ContentFrame.Content is InstancesPage instancesPage)
+                    if (page.Select(manager) == manager.NavInstances)
                     {
-                        var detailCandidate = instancesPage.RunningList.Items.Count > 0
-                            ? instancesPage.RunningList.Items[0]
-                            : (instancesPage.HistoryList.Items.Count > 0 ? instancesPage.HistoryList.Items[0] : null);
-                        if (detailCandidate != null)
-                        {
-                            if (instancesPage.RunningList.Items.Contains(detailCandidate))
-                                instancesPage.RunningList.SelectedItem = detailCandidate;
-                            else
-                                instancesPage.HistoryList.SelectedItem = detailCandidate;
-                            await SettleAsync(manager, 260);
-                            relative = $"main/{themeName}-instances-detail.png";
-                            CaptureWindow(manager, Path.Combine(root, relative));
-                            captures.Add(new CaptureItem
-                            {
-                                RelativePath = relative,
-                                Caption = $"浏览器实例 · 详情 · {ThemeCaption(theme)}",
-                            });
-                        }
-                    }
-
-                    if (page.Slug == "overview-runtime-center"
-                        && manager.ContentFrame.Content is QuickLaunchPage overviewPage)
-                    {
-                        overviewPage.SelectNetworkMode(false);
-                        await SettleAsync(manager, 180);
-                        relative = $"main/{themeName}-overview-network-menu.png";
+                        manager.OpenNew();
+                        await SettleAsync(manager, 260);
+                        relative = $"main/{themeName}-new-identity.png";
                         CaptureWindow(manager, Path.Combine(root, relative));
-                        captures.Add(new CaptureItem
-                        {
-                            RelativePath = relative,
-                            Caption = $"运行中心 · 直连模式 · {ThemeCaption(theme)}",
-                        });
-                        overviewPage.SelectNetworkMode(true);
+                        captures.Add(new CaptureItem { RelativePath = relative, Caption = $"新建身份 · {ThemeCaption(theme)}" });
+                        manager.CloseSheet();
+                    }
+                    if (manager.ContentFrame.Content is McpPage)
+                    {
+                        manager.ShowTools(null);
+                        await SettleAsync(manager, 260);
+                        relative = $"main/{themeName}-tool-catalog.png";
+                        CaptureWindow(manager, Path.Combine(root, relative));
+                        captures.Add(new CaptureItem { RelativePath = relative, Caption = $"MCP 工具清单 · {ThemeCaption(theme)}" });
+                        manager.CloseSheet();
                     }
 
-                    if (page.Slug == "browser-sources" && manager.ContentFrame.Content is RuntimePage runtimePage)
+                    if (manager.ContentFrame.Content is RuntimePage runtimePage)
                     {
                         await WaitForVersionsAsync(runtimePage);
                         if (runtimePage.VersionCombo.Items.Count > 0)
                         {
                             runtimePage.VersionCombo.IsDropDownOpen = true;
                             await SettleAsync(manager, 320);
-                            relative = $"main/{themeName}-browser-sources-version-menu.png";
+                            relative = $"main/{themeName}-runtimes-version-menu.png";
                             CaptureScreen(WindowBounds(manager), Path.Combine(root, relative));
                             captures.Add(new CaptureItem
                             {
                                 RelativePath = relative,
-                                Caption = $"浏览器来源 · 版本下拉 · {ThemeCaption(theme)}",
+                                Caption = $"浏览器 · 版本下拉 · {ThemeCaption(theme)}",
                             });
                             runtimePage.VersionCombo.IsDropDownOpen = false;
                         }
                     }
                 }
 
-                manager.ThemePopup.IsOpen = true;
+                manager.NavigateTo("settings");
                 await SettleAsync(manager, 300);
-                var popupRelative = $"main/{themeName}-theme-menu.png";
-                CaptureScreen(WindowBounds(manager), Path.Combine(root, popupRelative));
-                captures.Add(new CaptureItem { RelativePath = popupRelative, Caption = $"标题栏主题菜单 · {ThemeCaption(theme)}" });
-                manager.ThemePopup.IsOpen = false;
+                var popupRelative = $"main/{themeName}-settings.png";
+                CaptureWindow(manager, Path.Combine(root, popupRelative));
+                captures.Add(new CaptureItem { RelativePath = popupRelative, Caption = $"设置 · {ThemeCaption(theme)}" });
 
-                manager.UpdatePopup.IsOpen = true;
+                if (!manager.CloseSheet()) throw new InvalidOperationException("无法关闭设置页面");
+                manager.VersionButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await SettleAsync(manager, 300);
                 popupRelative = $"main/{themeName}-update-center.png";
-                CaptureWpfElement((FrameworkElement)manager.UpdatePopup.Child, Path.Combine(root, popupRelative));
-                captures.Add(new CaptureItem { RelativePath = popupRelative, Caption = $"标题栏更新通知 · {ThemeCaption(theme)}" });
+                CaptureScreen(WindowBounds(manager), Path.Combine(root, popupRelative));
+                captures.Add(new CaptureItem { RelativePath = popupRelative, Caption = $"版本与更新 · {ThemeCaption(theme)}" });
                 manager.UpdatePopup.IsOpen = false;
             }
 
@@ -352,7 +315,7 @@ namespace YTray.Core
             var stepNames = new[]
             {
                 new { Slug = "runtime", Caption = "选择浏览器" },
-                new { Slug = "launch-parameters", Caption = "启动与调试参数" },
+                new { Slug = "network", Caption = "网络与参数" },
                 new { Slug = "plugins", Caption = "选择插件" },
                 new { Slug = "review", Caption = "确认配置" },
             };
@@ -400,20 +363,6 @@ namespace YTray.Core
             {
                 ApplyPreviewTheme(store, theme);
                 var themeName = theme == AppThemePreference.Dark ? "dark" : "light";
-
-                var mcpWindow = new SystemMcpWindow(store.SystemControl)
-                {
-                    WindowStartupLocation = WindowStartupLocation.Manual,
-                    Left = 220,
-                    Top = 100,
-                    Topmost = true,
-                };
-                mcpWindow.Show();
-                await SettleAsync(mcpWindow, 300);
-                var mcpRel = $"studio/{themeName}-system-mcp-window.png";
-                CaptureWindow(mcpWindow, Path.Combine(root, mcpRel));
-                captures.Add(new CaptureItem { RelativePath = mcpRel, Caption = $"MCP 接入与函数目录 · {ThemeCaption(theme)}" });
-                mcpWindow.Close();
 
                 var traceWindow = ControlTraceWindow.CreateDesignPreview(store.SystemControl);
                 traceWindow.WindowStartupLocation = WindowStartupLocation.Manual;
@@ -568,8 +517,7 @@ namespace YTray.Core
             using (var graphics = Drawing.Graphics.FromImage(sheet))
             using (var font = new Drawing.Font("Segoe UI", 11))
             using (var baseIcon = BrowserProcessIcon.ExtractLargeIcon(
-                SystemBrowserDiscovery.Discover().FirstOrDefault()?.ExecutablePath
-                    ?? Process.GetCurrentProcess().MainModule!.FileName))
+                typeof(App).Assembly.Location))
             {
                 for (var theme = 0; theme < 2; theme++)
                 {
@@ -594,7 +542,7 @@ namespace YTray.Core
             captures.Add(new CaptureItem { RelativePath = relative, Caption = "A–F / AA / ZZ · 16/32/64px · 明暗任务栏" });
         }
 
-        private static async Task CaptureTrayContextMenuAsync(string root, List<CaptureItem> captures)
+        private static async Task CaptureTrayContextMenuAsync(InstanceStore store, string root, List<CaptureItem> captures)
         {
             const string relative = "floating/system-tray-context-menu.png";
             var screen = Forms.Screen.PrimaryScreen ?? Forms.Screen.AllScreens[0];
@@ -604,9 +552,8 @@ namespace YTray.Core
                 Location = new Drawing.Point(screen.WorkingArea.Right - 420, screen.WorkingArea.Bottom - 430),
                 Size = new Drawing.Size(2, 2), Opacity = 0.01
             };
-            using var menu = new Forms.ContextMenuStrip();
-            foreach (var title in new[] { "无代理启动", "使用 HTTP 代理启动", "显示小组件", "全部管理", "电脑控制…", "关闭开机启动…", "-", "显示边缘小组件", "-", "退出 YTray" })
-                menu.Items.Add(title);
+            var login = new LaunchAtLoginManager(new PreviewLaunchAtLoginBackend());
+            using var menu = TrayApp.CreateMenu(store.SystemControl.IsEnabled, login.IsEnabled, AppUpdateService.Shared);
             anchor.Show();
             try {
                 menu.Show(anchor, Drawing.Point.Empty);
@@ -722,21 +669,6 @@ namespace YTray.Core
                 CrashGuard.Record("design-capture-wpf-visual", ex);
                 return false;
             }
-        }
-
-        private static void CaptureWpfElement(FrameworkElement element, string outputPath)
-        {
-            element.UpdateLayout();
-            var dpi = VisualTreeHelper.GetDpi(element);
-            var bitmap = new RenderTargetBitmap(
-                Math.Max(1, (int)Math.Round(element.ActualWidth * dpi.DpiScaleX)),
-                Math.Max(1, (int)Math.Round(element.ActualHeight * dpi.DpiScaleY)),
-                96d * dpi.DpiScaleX, 96d * dpi.DpiScaleY, PixelFormats.Pbgra32);
-            bitmap.Render(element);
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(bitmap));
-            using (var stream = File.Create(outputPath)) encoder.Save(stream);
         }
 
         private static bool IsNearlyBlack(Drawing.Bitmap bitmap)

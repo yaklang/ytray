@@ -54,3 +54,9 @@ ytray-design-review/
 
 windows/.dependencies/
 windows/development/FodyWeavers.xsd
+
+# Local Windows builds and package-manager links at the repository root
+/YTray.exe
+/YTray-compat.exe
+/pnpm
+/pnpx

@@ -12,6 +12,8 @@ namespace YTray.Core.BrowserUse
     // a Chrome group name. Clients without a session get a fresh scope per call.
     internal sealed class BrowserUseClient
     {
+        internal Guid ActivityId { get; } = Guid.NewGuid();
+        internal string DisplayName { get; set; } = "客户端";
         internal DateTimeOffset Expires;
         internal bool CanAsk;
         internal volatile bool NewDraft;

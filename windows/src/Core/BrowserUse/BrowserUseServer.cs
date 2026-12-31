@@ -398,6 +398,12 @@ namespace YTray.Core.BrowserUse
                     };
                     result["instructions"] = (string?)result["instructions"] + " " + BrowserUseTools.HandoffInstructions;
                     newSession = _elicitation.OpenSession(parameters["capabilities"] as JObject ?? new JObject(), negotiated);
+                    if (newSession != null && parameters["clientInfo"] is JObject info && info["name"]?.Type == JTokenType.String
+                        && _elicitation.TouchSession(newSession) is BrowserUseClient opened)
+                    {
+                        var name = new string(((string)info["name"]!).Where(c => !char.IsControl(c)).Take(40).ToArray()).Trim();
+                        if (name.Length > 0) opened.DisplayName = name;
+                    }
                     break;
                 case "ping": result = new JObject(); break;
                 case "tools/list": result = new JObject { ["tools"] = BrowserUseTools.Definitions.DeepClone() }; break;
@@ -419,6 +425,7 @@ namespace YTray.Core.BrowserUse
                     }
                     try { result = await CallToolAsync(parameters, client, AskFiles, cancellation, waitSignal?.Task).ConfigureAwait(false); }
                     finally { if (waitSignal != null) client.Waits.TryRemove(key, out _); }
+                    RecordToolActivity(parameters, result, client);
                     if (result["structuredContent"] is JObject content && content["observation"] is JObject inline)
                         client.Project(inline, "full", null);
                     if (streaming)
@@ -533,6 +540,23 @@ namespace YTray.Core.BrowserUse
                 handoff["code"] = "task_stopped";
                 handoff["message"] = "The user stopped this task. Do not continue.";
             }
+        }
+
+        private void RecordToolActivity(JObject parameters, JObject result, BrowserUseClient client)
+        {
+            if (_dispatcher == null || _dispatcher.HasShutdownStarted) return;
+            var args = parameters["arguments"] as JObject;
+            var content = result["structuredContent"] as JObject;
+            var pageId = args?["page_id"] ?? content?["page_id"];
+            Guid? id = null;
+            if (pageId?.Type == JTokenType.String && _sessions.TryGetValue((string)pageId!, out var page) && page.Managed)
+                id = page.InstanceId;
+            else if (Guid.TryParse((args?["instance_id"] ?? content?["instance_id"])?.ToString(), out var instance))
+                id = instance;
+            var name = parameters["name"]?.Type == JTokenType.String ? (string?)parameters["name"] : null;
+            var action = McpToolTitles.Title(name ?? "MCP");
+            var succeeded = result["isError"]?.Value<bool>() != true;
+            _dispatcher.BeginInvoke(new Action(() => _store?.RecordBrowserActivity(id, client.ActivityId, client.DisplayName, action, succeeded)));
         }
 
         private async Task<JObject> CallToolAsync(JObject parameters, BrowserUseClient client,

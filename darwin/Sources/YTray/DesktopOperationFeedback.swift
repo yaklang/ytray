@@ -26,6 +26,8 @@ struct DesktopOperationFeedback: Identifiable, Equatable {
         var isWorking: Bool { self == .preparing || self == .running }
     }
     let id: UUID
+    var timestamp = Date()
+    var source: ActivitySource = .system
     let summary: String
     let context: String
     let windowID: Int?
